@@ -3,6 +3,8 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -76,12 +78,48 @@ type trustState struct {
 	// skew.
 	start time.Time
 	skew  time.Duration
-	// notBefore is the time (unix nanoseconds) a datagram's version 2
-	// header must have been signed at or after: the start less the skew,
-	// whatever the system's clock reads now and however long the receiver
-	// has run; 0 (any time) for the zero start. Worked out when one of
-	// the two is set, not for each datagram.
-	notBefore int64
+	// notes (server.state_dir): where the receiver notes, for each of its
+	// keys, what is to outlive it (KeyNote). Nil: nothing is noted.
+	notes func(KeyID) KeyNote
+	// notBefore[i] is the time (unix nanoseconds) a datagram's version 2
+	// header signed with keys[i] must have been signed at or after: the
+	// start less the skew, or one second past the time the receiver
+	// before this one noted for the key, whichever is later; whatever the
+	// system's clock reads now and however long the receiver has run. 0:
+	// any time. Worked out when one of them is set, not for each
+	// datagram.
+	notBefore []int64
+	// newest[i] is where the newest signed time taken with keys[i] is
+	// noted (KeyNote.Newest). Nil: nothing is noted.
+	newest []*atomic.Uint64
+}
+
+// KeyID names a signing key in a note that outlives the process, without
+// giving the key away: the first bytes of an HMAC made with the key.
+type KeyID [16]byte
+
+// KeyIDOf returns the KeyID of key.
+func KeyIDOf(key []byte) KeyID {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("nvelox PROXY v2 replay note v1"))
+	var id KeyID
+	copy(id[:], m.Sum(nil))
+	return id
+}
+
+// KeyNote is what a receiver notes for one of its keys, to outlive it. A
+// receiver keeps the counters it took in memory, and its start is read
+// from a clock that may have been set back before it: what the receiver
+// before it took after that time would be new to it. With the note, a
+// receiver takes no datagram signed with the key at or before the newest
+// time the receiver before it took one of.
+type KeyNote struct {
+	// Newest is the newest signed time (unix seconds) of the datagram
+	// headers this receiver took with the key: it raises it.
+	Newest *atomic.Uint64
+	// Floor is the newest time the receiver before this one noted for the
+	// key (0: none).
+	Floor uint64
 }
 
 // current returns the state of p; of a Trust that NewTrust did not build
@@ -100,9 +138,24 @@ func (p *Trust) set(change func(s *trustState)) {
 	s := p.current()
 	change(&s)
 	s.start = s.start.Round(0)
-	s.notBefore = 0
+	var started int64
 	if !s.start.IsZero() {
-		s.notBefore = s.start.UnixNano() - int64(s.skew)
+		started = s.start.UnixNano() - int64(s.skew)
+	}
+	s.notBefore, s.newest = make([]int64, len(s.keys)), nil
+	if s.notes != nil {
+		s.newest = make([]*atomic.Uint64, len(s.keys))
+	}
+	for i, k := range s.keys {
+		s.notBefore[i] = started
+		if s.notes == nil {
+			continue
+		}
+		note := s.notes(KeyIDOf(k))
+		s.newest[i] = note.Newest
+		if past := int64(note.Floor+1) * int64(time.Second); note.Floor != 0 && past > started {
+			s.notBefore[i] = past
+		}
 	}
 	p.state.Store(&s)
 }
@@ -134,6 +187,13 @@ func (p *Trust) SetStart(at time.Time) {
 // (accept_proxy_clock_skew).
 func (p *Trust) SetClockSkew(d time.Duration) {
 	p.set(func(s *trustState) { s.skew = d })
+}
+
+// SetNotes sets where this receiver notes what is to outlive it
+// (server.state_dir): of is asked for each key the receiver has, now and
+// whenever its keys are set. Nil: nothing is noted.
+func (p *Trust) SetNotes(of func(KeyID) KeyNote) {
+	p.set(func(s *trustState) { s.notes = of })
 }
 
 // Start returns when this receiver began, by the system's clock as read
@@ -209,15 +269,28 @@ func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, data
 	if datagram && !h.TransportProtocol.IsDatagram() || !datagram && !h.TransportProtocol.IsStream() {
 		return Count{}, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
 	}
-	var notBefore int64
+	var notBefore []int64
 	if datagram {
 		notBefore = s.notBefore
 	}
-	c, err := verifyFrom(h, s.keys, payload, now, ends, notBefore)
+	c, key, err := verifyFrom(h, s.keys, payload, now, ends, notBefore)
 	if err == nil && !c.Counted && p.counted.Load() {
 		return Count{}, ErrSignatureUncounted
 	}
+	if err == nil && datagram && c.Counted && s.newest != nil {
+		raise(s.newest[key], c.Time)
+	}
 	return c, err
+}
+
+// raise makes *n at least to.
+func raise(n *atomic.Uint64, to uint64) {
+	for {
+		cur := n.Load()
+		if to <= cur || n.CompareAndSwap(cur, to) {
+			return
+		}
+	}
 }
 
 // Enabled reports whether any peer is trusted.

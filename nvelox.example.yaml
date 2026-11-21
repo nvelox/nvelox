@@ -23,6 +23,26 @@ server:
   # writes, e.g. /run/nvelox.pid); a clean stop removes it when the process
   # still may. Read at start: a reload does not move it.
   # pid_file: "/run/nvelox.pid"
+  # state_dir: a directory of nvelox's own, in which it notes what must
+  # outlive a restart: for each listener that takes signed PROXY headers
+  # from relays, and each of its keys, the newest signed time of the
+  # datagrams it took (udp listeners, and HTTP/3 through a relay). The
+  # nvelox that starts next takes no datagram signed with that key at or
+  # before that time: a copy of one taken before the restart does not pass,
+  # whatever the clocks did meanwhile. Left out: nothing is noted, and a
+  # restart goes by the clock alone (see accept_proxy_clock_skew).
+  #   The directory must be there, belong to the user nvelox runs as (`user`)
+  #   or to root, and be writable by nobody else (chmod 700); one nvelox
+  #   uses it at a time; in a container it is a volume that outlives the
+  #   container. Notes that cannot be read stop the start.
+  #   A nvelox that is killed leaves notes that reach 5 s ahead: the next
+  #   one refuses its relays' datagrams signed in those seconds.
+  #   Where the newest time noted is ahead of the clock at a start (the clock
+  #   was set back, or a relay's runs ahead), that listener's relays are
+  #   refused until the clock has passed it, restart or not, and the start
+  #   log says so. A new key ends that at once (accept_proxy_key_file).
+  #   Read at start: a reload does not move it.
+  # state_dir: "/var/lib/nvelox"
   # workers: how many event loops run, and with them how many CPU cores
   # nvelox uses for traffic. Left out: one per CPU core the process may use.
   # `workers: 4` on a 16-core machine leaves the other cores to whatever

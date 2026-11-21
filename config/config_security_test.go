@@ -149,6 +149,20 @@ func TestValidation_UnimplementedServerKeysRejected(t *testing.T) {
 		cfg.Server.Workers = n
 		wantErr(t, validate(cfg), "server.workers", "not a number of event loops")
 	}
+	// server.state_dir is a directory's path from the root: what is noted
+	// there must be found again whatever directory nvelox starts from.
+	for _, d := range []string{"", "/var/lib/nvelox", "/"} {
+		cfg := baseCfg(l)
+		cfg.Server.StateDir = d
+		if err := validate(cfg); err != nil {
+			t.Fatalf("server.state_dir %q must load: %v", d, err)
+		}
+	}
+	for _, d := range []string{"state", "./state", "../state", "var/lib/nvelox"} {
+		cfg := baseCfg(l)
+		cfg.Server.StateDir = d
+		wantErr(t, validate(cfg), "server.state_dir", "path from the root")
+	}
 	cfg := baseCfg(l)
 
 	// server.pid_file is implemented: it loads, and without a warning.

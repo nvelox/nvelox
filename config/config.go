@@ -137,6 +137,28 @@ type ServerConfig struct {
 	//
 	// (core/pidfile.)
 	PidFile string `yaml:"pid_file"`
+	// A directory of nvelox's own, in which it notes what must outlive a
+	// restart: for each listener that takes signed PROXY headers from
+	// relays, and each of its keys, the newest signed time of the
+	// datagrams it took (udp listeners, and HTTP/3 through a relay). The
+	// nvelox that starts next takes no datagram signed with that key at or
+	// before that time: a copy of one taken before the restart does not
+	// pass, whatever the clocks did meanwhile. Empty (the default):
+	// nothing is noted, and a restart goes by the clock alone
+	// (accept_proxy_clock_skew). A path from the root. The directory must
+	// be there, belong to the user nvelox runs as (server.user) or to
+	// root, and be writable by nobody else; one nvelox uses it at a time;
+	// in a container it is a volume that outlives the container. Notes
+	// that cannot be read stop the start. A nvelox that is killed leaves
+	// notes that reach 5 s ahead: the next one refuses its relays'
+	// datagrams signed in those seconds. Where the newest time noted is
+	// ahead of the clock at the start (the clock was set back, or a
+	// relay's runs ahead), the listener's relays are refused until the
+	// clock has passed it, restart or not; a new key ends that. Read at
+	// start: a reload does not move it.
+	//
+	// (core/replaystate.)
+	StateDir string `yaml:"state_dir,omitempty"`
 	// How many event loops nvelox runs, and so how many CPU cores it uses
 	// for traffic: 1 to 1024. 0 (the default): one for each CPU core the
 	// process may use. Read at start: a reload does not change it.
@@ -1637,6 +1659,11 @@ func rejectUnimplementedServerKeys(cfg *Config) error {
 	}
 	if w := cfg.Server.Workers; w < 0 || w > MaxWorkers {
 		return fmt.Errorf("server.workers: %d is not a number of event loops (1 to %d; leave it out for one per CPU core)", w, MaxWorkers)
+	}
+	// A path from the root: what nvelox notes there must be found again
+	// after a restart, whatever directory it is started from.
+	if d := cfg.Server.StateDir; d != "" && !filepath.IsAbs(d) {
+		return fmt.Errorf("server.state_dir %q: want a directory's path from the root", d)
 	}
 	return nil
 }

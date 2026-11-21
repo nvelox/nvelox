@@ -81,6 +81,9 @@ type Engine struct {
 	// for as long as this one runs (proxy.Trust.SetStart). A reload keeps
 	// it.
 	started time.Time
+	// notes is the open server.state_dir (replaynotes.go); nil when it is
+	// not set, and before openState.
+	notes *replayNotes
 
 	// UDP session limits (see udpsession.go). Set from code constants in
 	// NewEngine — deliberately not configurable; tests lower them.
@@ -138,6 +141,10 @@ type ListenerConfig struct {
 	// port) and rangeIndex this listener's place among them: a udp range
 	// with at least as many ports as event loops gets one socket per port.
 	rangeSize, rangeIndex int
+	// noteName is the listener's name as the configuration gives it (the
+	// ports of a range share it, as they share their PROXY trust): what
+	// server.state_dir notes for the listener is kept under it.
+	noteName string
 
 	access     *l4Access
 	clientAuth *tlsutil.ClientAuth
@@ -161,8 +168,19 @@ func (e *Engine) Ready() <-chan struct{} { return e.ready }
 // queue meanwhile; a UDP datagram's session waits in OnOpen.
 func (e *Engine) HoldServing() { e.serveGate = servegate.New() }
 
-// Serve lets the sockets Start bound serve (after HoldServing).
-func (e *Engine) Serve() { e.serveGate.Open() }
+// Serve lets the sockets Start bound serve (after HoldServing). Before it
+// does, it opens server.state_dir: as the user nvelox serves as, and before
+// a datagram is taken. An error means nothing is served.
+func (e *Engine) Serve() error {
+	e.reloadMu.Lock()
+	err := e.openState()
+	e.reloadMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("server.state_dir: %w", err)
+	}
+	e.serveGate.Open()
+	return nil
+}
 
 // runDone is closed when Start's context ends (nil before Start).
 func (e *Engine) runDone() <-chan struct{} {
@@ -201,11 +219,15 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 // beginTrust sets the start of the engine as the start of every listener's
-// PROXY trust (proxy.Trust.SetStart).
+// PROXY trust (proxy.Trust.SetStart), and gives each where it notes what
+// is to outlive the process, once server.state_dir is open (openState).
 func (e *Engine) beginTrust(listeners []*ListenerConfig) {
 	for _, l := range listeners {
 		if t := l.proxyTrust.shared(); t != nil {
 			t.SetStart(e.started)
+			if e.notes != nil {
+				t.SetNotes(e.notes.of(l.noteName))
+			}
 		}
 	}
 }
@@ -294,6 +316,22 @@ func (e *Engine) Start(ctx context.Context) error {
 	// sent after this moment.
 	e.started = time.Now().Round(0)
 	e.beginTrust(e.Listeners)
+	// server.state_dir: opened here when nothing holds the serving back;
+	// otherwise by Serve, as the user nvelox serves as. A start that
+	// fails gives the directory up again.
+	if e.serveGate == nil {
+		if err := e.openState(); err != nil {
+			return fmt.Errorf("server.state_dir: %w", err)
+		}
+	}
+	bound := false
+	defer func() {
+		// (This start still holds reloadMu here.)
+		if n := e.notes; n != nil && !bound {
+			e.notes = nil
+			n.close()
+		}
+	}()
 
 	// 0. Refuse to start on anything that would fail open: an unparseable
 	// access list or client CA, a backend_tls config that cannot be built,
@@ -475,6 +513,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	// Reloads may run from here on. A dynamic denylist add also ends what
 	// the blocked client has open (denyclose.go).
 	startupLocked = false
+	bound = true
 	e.reloadMu.Unlock()
 	stopDenyClose := denylist.Default.OnAdd(e.closeDenylisted)
 	defer stopDenyClose()
@@ -528,6 +567,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	if e.udpFast != nil {
 		e.udpFast.stop()
 	}
+	// No datagram is taken any more: server.state_dir gets the times as
+	// they are.
+	e.closeState()
 
 	// Drain active L4 connections
 	drainTimeout := e.DrainTimeout
@@ -940,6 +982,7 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 
 		base := ListenerConfig{
 			Name:            l.Name,
+			noteName:        l.Name,
 			Protocol:        l.Protocol,
 			ZeroCopy:        l.ZeroCopy,
 			Backend:         l.Backend,

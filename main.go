@@ -171,7 +171,12 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 		if n := core.EventLoops(); n > 0 {
 			logging.Info("[SERVER] %d event loops", n)
 		}
-		engine.Serve()
+		// server.state_dir is opened here, by the user nvelox serves as:
+		// a directory that cannot be used, or notes that cannot be read,
+		// stop the start before anything is served.
+		if err := engine.Serve(); err != nil {
+			return err
+		}
 	case err, ok := <-errCh:
 		if ok && err != nil && err != context.Canceled {
 			return fmt.Errorf("engine stopped: %v", err)
@@ -216,6 +221,9 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 					}
 					if newCfg.Server.PidFile != cfg.Server.PidFile {
 						logging.Warn("server.pid_file changed (%q -> %q): it is read at start, restart nvelox to apply it", cfg.Server.PidFile, newCfg.Server.PidFile)
+					}
+					if newCfg.Server.StateDir != cfg.Server.StateDir {
+						logging.Warn("server.state_dir changed (%q -> %q): it is read at start, restart nvelox to apply it", cfg.Server.StateDir, newCfg.Server.StateDir)
 					}
 					if err := engine.Reload(newCfg); err != nil {
 						logging.Error("Config reload failed (apply): %v — keeping current config", err)
