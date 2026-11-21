@@ -95,6 +95,35 @@ func TestReadNamedFile_SecondLookOnlyWithoutProc(t *testing.T) {
 	}
 }
 
+// An open that a signal interrupts is tried again, the lookup and the open
+// for reading alike: before the name was looked up once, package os opened
+// the file and did so.
+func TestReadNamedFile_InterruptedOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(path, []byte("regular"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	real := sysOpen
+	defer func() { sysOpen = real }()
+	// Each of the two opens is interrupted twice before it gets through.
+	interrupted := map[int]int{}
+	sysOpen = func(p string, flags int, perm uint32) (int, error) {
+		kind := flags & unix.O_PATH
+		if interrupted[kind] < 2 {
+			interrupted[kind]++
+			return -1, unix.EINTR
+		}
+		return real(p, flags, perm)
+	}
+	b, err := ReadNamedFile(path)
+	if err != nil || string(b) != "regular" {
+		t.Fatalf("with a signal in each open, twice: read %q, err %v; want the file", b, err)
+	}
+	if interrupted[unix.O_PATH] != 2 || interrupted[0] != 2 {
+		t.Fatalf("the lookup was interrupted %d times and the open for reading %d times, want 2 each: the test shows nothing", interrupted[unix.O_PATH], interrupted[0])
+	}
+}
+
 // A name that is a link to a regular file is read (certificates are often
 // links); one that is a link to a FIFO is refused without the FIFO being
 // opened.

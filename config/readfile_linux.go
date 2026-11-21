@@ -16,6 +16,23 @@ import (
 // variable for the tests, which have no system without /proc.)
 var procFD = func(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 
+// sysOpen is the open system call. (A variable for the tests, which have a
+// signal arrive in it.)
+var sysOpen = unix.Open
+
+// openAgain is sysOpen, tried again for as long as a signal interrupts it:
+// a filesystem that waits for an answer (a network one, FUSE) hands the
+// interruption on, and the opens of package os, which these replace, try
+// again too.
+func openAgain(path string, flags int) (int, error) {
+	for {
+		fd, err := sysOpen(path, flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
 // openNamedFile opens path for reading once what the name gives is known
 // to be a regular file of maxNamedFile bytes at most, and looks the name up
 // once only. The lookup takes an O_PATH descriptor, which opens nothing (no
@@ -24,7 +41,7 @@ var procFD = func(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 // through /proc/self/fd, which reaches the same file without walking the
 // name again. Where /proc is not there, the portable way (openChecked).
 func openNamedFile(path string) (*os.File, error) {
-	pfd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	pfd, err := openAgain(path, unix.O_PATH|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -38,7 +55,7 @@ func openNamedFile(path string) (*os.File, error) {
 		return nil, err
 	}
 	link := procFD(pfd)
-	fd, err := unix.Open(link, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	fd, err := openAgain(link, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC)
 	if err == unix.ENOENT {
 		// "No such file" is what this open says where /proc is not
 		// mounted: the link itself is not there then, and the portable
