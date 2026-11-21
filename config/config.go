@@ -408,6 +408,8 @@ type Listener struct {
 	// ahead at the start and set right afterwards, the relays' datagrams
 	// are refused until the clock has passed the time it showed at the
 	// start, or until nvelox is restarted. Needs accept_proxy_key_file.
+	// Refused on a tcp listener, and on an http or https listener whose
+	// address serves no http3.
 	AcceptProxyClockSkew string `yaml:"accept_proxy_clock_skew,omitempty"`
 	// AcceptProxyKeys is loaded from AcceptProxyKeyFile by Load.
 	AcceptProxyKeys [][]byte `yaml:"-"`
@@ -1453,6 +1455,11 @@ func validate(cfg *Config) error {
 			if l.AcceptProxyKeyFile == "" {
 				return fmt.Errorf("listener %s: accept_proxy_clock_skew needs accept_proxy_key_file: only a signed header carries a time", l.Name)
 			}
+			// It is looked at for datagrams only. (An https listener
+			// takes it where its address serves HTTP/3: validateBindGroups.)
+			if l.Protocol == "tcp" || l.Protocol == "http" {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew applies to datagrams (udp listeners, and https listeners with http3): a connection's header is bound to its connection", l.Name)
+			}
 		}
 		if len(l.AcceptProxyInterfaces) > 0 {
 			if l.Protocol != "udp" {
@@ -2056,6 +2063,27 @@ func validateBindGroups(listeners []Listener) error {
 		}
 		if hasSNI && hasHTTPS {
 			return fmt.Errorf("bind %s: cannot mix sni_routes (passthrough) and https (termination) on the same port", bind)
+		}
+	}
+
+	// Rule: accept_proxy_clock_skew is looked at for datagrams only, which
+	// reach an https address through HTTP/3. Where no listener of the
+	// address has http3 it would do nothing: refused, for an address with
+	// one listener as for one with several (whose sites must agree on it,
+	// so a site without http3 carries it beside one with http3).
+	for key, sites := range groups {
+		if sites[0].Protocol != "https" {
+			continue
+		}
+		http3 := false
+		for _, s := range sites {
+			http3 = http3 || s.HTTP3
+		}
+		for _, s := range sites {
+			if s.AcceptProxyClockSkew != "" && !http3 {
+				return fmt.Errorf("bind %s: listener %s sets accept_proxy_clock_skew, but no listener of this address has http3: it applies to datagrams (udp listeners, and https listeners with http3)",
+					key.bind, s.Name)
+			}
 		}
 	}
 

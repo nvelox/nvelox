@@ -517,6 +517,15 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 		"clock skew, past the signature's window": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 30001ms\n"),
 			`accept_proxy_clock_skew "30001ms": want a duration from 0s to 30s`},
 		"clock skew without a key file": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_clock_skew: 2s\n"), "accept_proxy_clock_skew needs accept_proxy_key_file"},
+		// It is looked at for datagrams: where none reaches the check, it
+		// would be a setting that looks set and does nothing.
+		"clock skew on a tcp listener": {"listeners:\n  - name: l\n    bind: \":7005\"\n    protocol: tcp\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l: accept_proxy_clock_skew applies to datagrams"},
+		"clock skew on an http listener": {"listeners:\n  - name: l\n    bind: \":7006\"\n    protocol: http\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l: accept_proxy_clock_skew applies to datagrams"},
+		"clock skew on an https listener without http3": {"listeners:\n  - name: l\n    bind: \":7007\"\n    protocol: https\n    backend: b\n" +
+			"    tls:\n      cert: \"" + good + "\"\n      key: \"" + good + "\"\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l sets accept_proxy_clock_skew, but no listener of this address has http3"},
 		"interfaces on tcp": {"listeners:\n  - name: l\n    bind: \":7002\"\n    protocol: tcp\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_interfaces: [\"eth1\"]\n" +
 			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "applies to udp listeners"},
 		"interfaces without trust": {udp("    accept_proxy_interfaces: [\"eth1\"]\n"), "needs accept_proxy_from"},
@@ -531,6 +540,14 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 		if _, err := load(c.extra); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err %v, want %q", name, err, c.want)
 		}
+	}
+	// An https listener with http3 takes the skew: its relays' datagrams
+	// are checked.
+	cfg, err = load("listeners:\n  - name: l\n    bind: \":7008\"\n    protocol: https\n    http3: true\n    backend: b\n" +
+		"    tls:\n      cert: \"" + good + "\"\n      key: \"" + good + "\"\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+		"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n")
+	if err != nil || cfg.Listeners[0].ClockSkew() != 5*time.Second {
+		t.Errorf("clock skew on an https listener with http3: err %v, skew %v; want it taken", err, cfg.Listeners[0].ClockSkew())
 	}
 }
 
