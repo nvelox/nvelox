@@ -52,6 +52,49 @@ func fifoWriter(t *testing.T, path string) (opens *atomic.Int64, stop func()) {
 	}
 }
 
+// The name is looked up a second time only where /proc is not there. The
+// open through /proc can also fail with "no such file" for the file's own
+// sake (its filesystem says so for a file it showed a moment ago): that
+// was taken for a system without /proc, and the file was opened by its
+// name after all, which someone who can write its directory may have
+// changed meanwhile.
+func TestReadNamedFile_SecondLookOnlyWithoutProc(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cert.pem")
+	if err := os.WriteFile(path, []byte("regular"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	real := procFD
+	defer func() { procFD = real }()
+
+	// /proc is there, and the file's own open says "no such file": a link
+	// that is there and leads nowhere stands for it.
+	gone := filepath.Join(dir, "gone")
+	procFD = func(fd int) string {
+		link := filepath.Join(dir, "fd-there")
+		os.Remove(link)
+		if err := os.Symlink(gone, link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	if b, err := ReadNamedFile(path); err == nil || !os.IsNotExist(err) {
+		t.Fatalf("the file's own open said \"no such file\": read %q, err %v; want that error, and no second look by the name", b, err)
+	}
+
+	// No /proc: the link itself is not there. The portable way reads it.
+	procFD = func(fd int) string { return filepath.Join(dir, "no-proc", "self", "fd", "7") }
+	if b, err := ReadNamedFile(path); err != nil || string(b) != "regular" {
+		t.Fatalf("without /proc: read %q, err %v; want the file, the portable way", b, err)
+	}
+
+	// And as it is: read through /proc.
+	procFD = real
+	if b, err := ReadNamedFile(path); err != nil || string(b) != "regular" {
+		t.Fatalf("with /proc: read %q, err %v", b, err)
+	}
+}
+
 // A name that is a link to a regular file is read (certificates are often
 // links); one that is a link to a FIFO is refused without the FIFO being
 // opened.
