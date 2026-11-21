@@ -144,6 +144,9 @@ func TestH3Pins_ClockSetBack(t *testing.T) {
 					continue
 				}
 				copies++
+				if _, kept := p.pins().pins[relay]; !kept {
+					t.Fatalf("the clock set back by %d s: the pin went %d s after its datagram, while the header it took passes its time check", back, c.since-500)
+				}
 				if reason := p.take(relay, d, c.now()); reason != proxy.RefusedReplayed {
 					t.Fatalf("the clock set back by %d s: %d s after its datagram (by the clock that cannot be set), a copy that passes its time check: %q, want %q",
 						back, c.since-500, reason, proxy.RefusedReplayed)

@@ -488,6 +488,16 @@ func TestReplayNotes(t *testing.T) {
 	if _, changed := times(replayNoteAhead); changed {
 		t.Fatal("written, and nothing taken since: the notes count as changed")
 	}
+	// The file is written while the notes change, and left alone while
+	// they do not.
+	written, err := os.Stat(filepath.Join(dir, "proxy-replay.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.save(replayNoteAhead)
+	if again, err := os.Stat(filepath.Join(dir, "proxy-replay.json")); err != nil || !os.SameFile(written, again) {
+		t.Fatalf("nothing taken since the last write, and the file was written again (%v)", err)
+	}
 	if got, changed := times(0); !changed || got["relay"+keyA] != 1010 || got["relay"+keyB] != 1007 {
 		t.Fatalf("at a stop: %v (changed: %v); want the times as they are, 1010 and 1007", got, changed)
 	}
