@@ -700,7 +700,7 @@ func (e *Engine) Reload(cfg *config.Config) error {
 			continue
 		}
 		if !slices.Equal(running.AcceptProxyFrom, l.AcceptProxyFrom) || !slices.Equal(running.proxyInterfaces, l.proxyInterfaces) {
-			logging.Warn("[RELOAD] listener %s: accept_proxy_from or accept_proxy_interfaces changed; restart nvelox to apply that (until then it keeps its current PROXY trust and keys)", l.Name)
+			logging.Warn("[RELOAD] listener %s: accept_proxy_from or accept_proxy_interfaces changed; restart nvelox to apply that (until then it keeps its current PROXY trust, keys, replay window and clock skew)", l.Name)
 			continue
 		}
 		keys := l.proxyTrust.shared().Keys()
