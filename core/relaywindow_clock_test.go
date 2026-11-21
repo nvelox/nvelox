@@ -721,11 +721,14 @@ func TestRelayWindows_FloorsAreBounded(t *testing.T) {
 	}
 }
 
-// The windows that were there when the clocks were set back go on: their
-// sockets' datagrams are taken by their counters, also after a pause of
+// A window that carries no floor (no window of its relay's address had
+// gone when it was made) goes on when the clocks are set back: its
+// socket's datagrams are taken by their counters, also after a pause of
 // more than relayWindowKeep, with other sessions meanwhile or without. (A
 // window that went in the pause would leave its header's time as the floor
-// of the next, which the relay's set-back clock is not past.)
+// of the next, which the relay's set-back clock is not past.) A window
+// that does carry a floor:
+// TestRelayWindows_ALiveSessionAfterTheClocksWereSetBack.
 func TestRelayWindows_SocketsGoOnAfterTheClocksWereSetBack(t *testing.T) {
 	const relaySocket = "192.0.2.1:4000"
 	for _, others := range []bool{false, true} {
@@ -747,6 +750,60 @@ func TestRelayWindows_SocketsGoOnAfterTheClocksWereSetBack(t *testing.T) {
 				others, ws.floorOf(d.ends.Relay))
 		}
 	}
+}
+
+// What the floors cost. After the clocks of nvelox and of a relay are set
+// back, that relay's datagrams are refused wherever a window carries a
+// floor the clock is not yet past: on its new sockets, and in a session
+// that goes on, when that session's window was made after another window
+// of the relay's address had gone (on a relay that has run for a while,
+// most were). What such a window refuses may be a copy of a header taken
+// in the time the clock went back over: the two cannot be told apart. The
+// session's datagrams pass again once the clock has passed the floor.
+func TestRelayWindows_ALiveSessionAfterTheClocksWereSetBack(t *testing.T) {
+	const gone, live = "192.0.2.1:4000", "192.0.2.1:4001"
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	// A window of the relay's address takes a header and goes: the
+	// header's time stays as the floor of the address.
+	if !stRelayedAt(t, gone, c.wall, 1).arrives(&ws, c) {
+		t.Fatal("the datagram was not taken")
+	}
+	c.pass(int64((relayWindowKeep+proxy.SignatureWindow)/time.Second) + 1)
+	stOtherSocket(&ws, c)
+	peer := netip.MustParseAddrPort(live)
+	floor := ws.floorOf(peer)
+	if floor != stSignedAt {
+		t.Fatalf("the floor of the relay's address is %d, want %d, the time of the header its window that went had taken", floor, stSignedAt)
+	}
+	// Five minutes later another socket of that relay begins a session,
+	// which goes on: its window carries the floor.
+	c.pass(300)
+	w := ws.attach(peer, c.now())
+	counter := uint64(10)
+	next := func() bool {
+		counter++
+		return w.take(stRelayedAt(t, live, c.wall, counter).count)
+	}
+	if !next() {
+		t.Fatal("the clocks running on: a datagram of the session was refused")
+	}
+	// Both clocks, the receiver's and the relay's, are set back an hour:
+	// to before the floor.
+	c.pass(1)
+	c.set(-3600)
+	if next() {
+		t.Fatal("the clocks set back an hour: a datagram of the running session, signed before the floor of its relay's address, was taken; a copy from the time the clock went back over would be taken too")
+	}
+	c.wall = int64(floor)
+	if next() {
+		t.Fatal("the clock at the floor: a datagram of the session was taken; a header of that very second was taken by the window that went")
+	}
+	c.wall = int64(floor) + 1
+	if !next() {
+		t.Fatal("the clock past the floor: a datagram of the running session was refused")
+	}
+	ws.detach(w, c.now())
 }
 
 // A clock set forward and back again takes no window with it

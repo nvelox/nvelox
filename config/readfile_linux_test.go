@@ -212,6 +212,6 @@ func TestReadNamedFile_SwappedNameNeverOpensAFIFO(t *testing.T) {
 		t.Fatalf("the FIFO was opened %d times in %d reads of a name swapped with a link to it", n, reads)
 	}
 	if refused == 0 || refused == reads {
-		t.Logf("every read reached the same file (%d of %d refused): the swap may not have been seen", refused, reads)
+		t.Fatalf("every read reached the same file (%d of %d refused): the swap was never seen, the test showed nothing", refused, reads)
 	}
 }

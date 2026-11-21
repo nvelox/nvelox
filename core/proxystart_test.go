@@ -8,6 +8,7 @@ package core
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,6 +127,60 @@ func udpTestReplayWindow_AfterRestart(t *testing.T) {
 	}
 }
 
+// What still passes once after a restart, as the docs say: a copy whose
+// signed time is not before the new start. Here the relay's clock runs
+// twenty seconds ahead of nvelox's. (The same holds for what nvelox took
+// after the time its own clock showed at the start: when that clock was
+// set back before the restart.) The copy is taken once: the new nvelox
+// then holds its counter.
+func TestReplayWindow_AfterRestartSignedPastTheNewStart(t *testing.T) {
+	stUDPEngines(t, udpTestReplayWindow_AfterRestartSignedPastTheNewStart)
+}
+
+func udpTestReplayWindow_AfterRestartSignedPastTheNewStart(t *testing.T) {
+	be, got := stUDPBackend(t, nil)
+	addr := stFreeUDPAddr(t)
+	cfg := func() *config.Config {
+		return &config.Config{
+			Listeners: []config.Listener{{Name: "ahead", Bind: addr, Protocol: "udp", Backend: "be",
+				AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"}},
+			Backends: []config.Backend{{Name: "be", Servers: []string{be}}},
+		}
+	}
+	quick := func(e *Engine) { e.udpNoReplyTimeout = 300 * time.Millisecond }
+	replayed := func(e *Engine) func() uint64 {
+		return e.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropReplayed}).Get
+	}
+	first, stop := stStartStop(t, cfg(), quick)
+	stLongRunning(first.Listeners)
+	relay, ends := stRelaySocket(t, addr)
+	ahead := signedUDPDatagramV2At(t, sigKeyA, "198.51.100.83:4000", addr, []byte("taken before the restart"), ends, 2000, time.Now().Add(20*time.Second))
+	stSend(t, relay, ahead)
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "taken before the restart" {
+		t.Fatalf("a datagram of a relay 20 s ahead: backend got %q (ok=%v)", b, ok)
+	}
+	n := replayed(first)()
+	stSend(t, relay, ahead)
+	if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+		t.Fatalf("a copy, before the restart, was forwarded: %q", b)
+	}
+	waitFor(t, "the copy counted as replayed", func() bool { return replayed(first)() == n+1 })
+	stop()
+
+	second := stStart(t, cfg(), quick)
+	beforeStart := second.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropBeforeStart}).Get
+	stSend(t, relay, ahead)
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "taken before the restart" {
+		t.Fatalf("after the restart, a copy signed past the new start: backend got %q (ok=%v); the docs say it passes once (signed_before_start %d)", b, ok, beforeStart())
+	}
+	n = replayed(second)()
+	stSend(t, relay, ahead)
+	if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+		t.Fatalf("the second copy after the restart was forwarded: %q", b)
+	}
+	waitFor(t, "the second copy counted as replayed", func() bool { return replayed(second)() == n+1 })
+}
+
 // A connection has no window to lose: its header is bound to the
 // connection it arrives on. One signed before nvelox started is taken.
 func TestReplayWindow_AfterRestartTCP(t *testing.T) {
@@ -219,15 +274,20 @@ func udpTestReplayWindow_ClockSetBackToBeforeTheStart(t *testing.T) {
 // Every listener's trust begins when the engine starts, not when its
 // configuration was read, and a reload leaves that as it is: the listeners
 // it brings begin with the engine too, and accept_proxy_clock_skew takes
-// the reloaded value, on running tcp and udp listeners as well.
+// the reloaded value on a running udp listener as well. (The skew is for
+// datagrams: a tcp or an http listener has none to set.)
 func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 	be, _ := stUDPBackend(t, nil)
 	web, _ := stTCPEchoBackend(t)
 	udpAddr, tcpAddr, httpAddr := stFreeUDPAddr(t), stFreeTCPAddr(t), stFreeTCPAddr(t)
 	mk := func(skew, site string) *config.Config {
 		relayed := func(name, bind, protocol, backend string) config.Listener {
-			return config.Listener{Name: name, Bind: bind, Protocol: protocol, Backend: backend,
-				AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyClockSkew: skew}
+			l := config.Listener{Name: name, Bind: bind, Protocol: protocol, Backend: backend,
+				AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}}
+			if protocol == "udp" {
+				l.AcceptProxyClockSkew = skew
+			}
+			return l
 		}
 		return &config.Config{Version: "2",
 			Listeners: []config.Listener{
@@ -277,8 +337,12 @@ func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 			if got := tr.Start(); !got.Equal(began) {
 				t.Errorf("%s: %s began at %v, want the engine's start %v", when, name, got, began)
 			}
-			if got := tr.ClockSkew(); got != skew {
-				t.Errorf("%s: %s has a clock skew of %v, want %v", when, name, got, skew)
+			want := config.DefaultAcceptProxyClockSkew
+			if strings.HasSuffix(name, "relayed-udp") {
+				want = skew
+			}
+			if got := tr.ClockSkew(); got != want {
+				t.Errorf("%s: %s has a clock skew of %v, want %v", when, name, got, want)
 			}
 		}
 	}
@@ -300,12 +364,27 @@ func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 	check("after a reload back", config.DefaultAcceptProxyClockSkew)
 }
 
-// The defaults of accept_proxy_clock_skew are the ones the trust goes by.
+// The defaults of accept_proxy_clock_skew are the ones the trust goes by,
+// and a listener's trust takes the listener's own: a udp listener's, and
+// that of an https listener with http3, whose relays' datagrams it is for.
 func TestClockSkewDefaults(t *testing.T) {
 	if config.DefaultAcceptProxyClockSkew != proxy.DefaultClockSkew {
 		t.Errorf("accept_proxy_clock_skew is %v when not set, the trust's default is %v", config.DefaultAcceptProxyClockSkew, proxy.DefaultClockSkew)
 	}
 	if config.MaxAcceptProxyClockSkew != proxy.MaxClockSkew {
 		t.Errorf("accept_proxy_clock_skew may be %v at most, the trust's largest is %v", config.MaxAcceptProxyClockSkew, proxy.MaxClockSkew)
+	}
+	exp, err := ExpandListeners([]config.Listener{
+		{Name: "relayed-udp", Bind: "127.0.0.1:7200", Protocol: "udp", Backend: "be", AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyClockSkew: "7s"},
+		{Name: "relayed-h3", Bind: "127.0.0.1:7201", Protocol: "https", HTTP3: true, Backend: "be", AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyClockSkew: "9s"},
+		{Name: "relayed-tcp", Bind: "127.0.0.1:7202", Protocol: "tcp", Backend: "be", AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}},
+	})
+	if err != nil || len(exp) != 3 {
+		t.Fatalf("%d listeners, %v", len(exp), err)
+	}
+	for i, want := range []time.Duration{7 * time.Second, 9 * time.Second, config.DefaultAcceptProxyClockSkew} {
+		if got := exp[i].proxyTrust.shared().ClockSkew(); got != want {
+			t.Errorf("listener %s: its trust has a clock skew of %v, want %v", exp[i].Name, got, want)
+		}
 	}
 }

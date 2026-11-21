@@ -8,8 +8,13 @@ package core
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/nvelox/ngx/relay"
 
 	"nvelox/config"
 	"nvelox/proxy"
@@ -26,7 +31,7 @@ func TestRelayWindows_AListenersWindowsAreItsOwn(t *testing.T) {
 func udpTestRelayWindows_AListenersWindowsAreItsOwn(t *testing.T) {
 	be, got := stUDPBackend(t, nil)
 	addrA, addrB := stFreeUDPAddr(t), stFreeUDPAddr(t)
-	stStart(t, &config.Config{
+	e := stStart(t, &config.Config{
 		Listeners: []config.Listener{
 			{Name: "one", Bind: addrA, Protocol: "udp", Backend: "be",
 				AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"},
@@ -43,15 +48,53 @@ func udpTestRelayWindows_AListenersWindowsAreItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// oneLoop reports whether the relay socket at peer has its sessions to
+	// both listeners on one event loop, in two tables: only then would a
+	// table shared by the listeners show.
+	oneLoop := func(peer netip.AddrPort) bool {
+		u := e.udpFast
+		if u == nil || u.relay == nil {
+			return false
+		}
+		var mu sync.Mutex
+		tables := map[int]map[*relayWindows]bool{}
+		u.relay.Each(func(s *relay.UDPSession) { // on the session's loop
+			if d := s.Data.(*udpFastSess); d.win != nil && d.win.peer == peer {
+				mu.Lock()
+				if tables[s.Loop()] == nil {
+					tables[s.Loop()] = map[*relayWindows]bool{}
+				}
+				tables[s.Loop()][d.wins] = true
+				mu.Unlock()
+			}
+		})
+		for _, of := range tables {
+			if len(of) == 2 {
+				return true
+			}
+		}
+		return false
+	}
 	// Many relay sockets: on the loops, the two listeners' sockets for one
-	// of them are on the same loop only now and then.
-	for try := range 128 {
+	// of them are on the same loop only now and then (one time in as many
+	// as there are loops). The test goes on until that has happened a few
+	// times, and fails if it never did: it would have shown nothing.
+	loops := e.udpFast != nil && e.udpFast.relay != nil
+	tries, onOneLoop, used := 128, 0, map[uint16]bool{}
+	if loops {
+		tries = 64 * runtime.GOMAXPROCS(0)
+	}
+	for try := 0; try < tries && (!loops || onOneLoop < 3 || try < 128); try++ {
 		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { c.Close() }) // open to the end: no port comes twice
 		local := c.LocalAddr().(*net.UDPAddr).AddrPort()
+		if used[local.Port()] { // a port that came before has its windows already
+			c.Close()
+			continue
+		}
+		used[local.Port()] = true
 		send := func(key []byte, to *net.UDPAddr, addr, payload string, counter uint64) {
 			t.Helper()
 			ends := proxy.Ends{Relay: local, Receiver: to.AddrPort()}
@@ -70,6 +113,13 @@ func udpTestRelayWindows_AListenersWindowsAreItsOwn(t *testing.T) {
 		// The relay's own datagram to listener "other", numbered as a
 		// socket numbers from its first header.
 		send(sigKeyB, ub, addrB, fmt.Sprintf("to the other listener from the same relay socket, %d", try), 5)
+		if oneLoop(local) {
+			onOneLoop++
+		}
+		c.Close()
+	}
+	if loops && onOneLoop == 0 {
+		t.Fatalf("no relay socket had its sessions to both listeners on one event loop (%d loops): the test showed nothing", runtime.GOMAXPROCS(0))
 	}
 }
 
