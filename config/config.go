@@ -400,10 +400,12 @@ type Listener struct {
 	// signed with a counter (signature version 2) is bound to both ends of
 	// its connection or datagram (the relay's address and port, and the
 	// address and port it was sent to) and refused when its counter was
-	// taken before, is older than that relay socket's last 64, or is ahead
-	// of the header's time: a copy of it, sent again, from another address
-	// or port, or to another, does not pass. Both sides must see the same
-	// addresses: no address translation between a relay and nvelox.
+	// taken before, is older than that relay socket's last 64, or is more
+	// than 30 s ahead of the header's time: a copy of it, sent again while
+	// nvelox runs, from another address or port, or to another, does not
+	// pass (across a restart: accept_proxy_clock_skew and
+	// server.state_dir). Both sides must see the same addresses: no
+	// address translation between a relay and nvelox.
 	// "when_present" (the default) also takes a header signed without one
 	// (version 1, from a relay not updated yet); "required" takes only
 	// headers with a counter, once every relay sends them. A signed header
@@ -411,27 +413,33 @@ type Listener struct {
 	// and of nvelox in step (NTP). If nvelox's clock is set back by more
 	// than 30 s, a relay whose clock went back with it can have its
 	// datagrams refused until both clocks have passed the time they were
-	// set back from; a restart of nvelox ends that. Needs
+	// set back from. A restart of nvelox ends that, and without
+	// server.state_dir lets each datagram it took in that time pass once
+	// more: change the key before such a restart. Needs
 	// accept_proxy_key_file.
 	AcceptProxyReplayWindow string `yaml:"accept_proxy_replay_window,omitempty"`
-	// AcceptProxyClockSkew is how far a relay's clock may run behind
-	// nvelox's: "1s" when not set, from "0s" to "30s". nvelox keeps the
-	// counters it took in memory, so after a start it holds none, and a
-	// copy of a datagram signed before the start would pass once. For as
-	// long as it runs, nvelox therefore refuses a datagram whose header
-	// was signed with a counter more than this long before nvelox started,
-	// by nvelox's clock at its start (udp listeners, and HTTP/3 through a
-	// relay; a connection's header is bound to its connection). A header's
-	// time is in whole seconds, which "1s" allows for: a relay whose clock
-	// agrees with nvelox's loses nothing. A relay whose clock runs further
-	// behind loses its datagrams for that much longer after each start of
-	// nvelox, and a copy signed less than this before the start passes
-	// once. Start nvelox once the host's clock is set: if its clock is
-	// ahead at the start and set right afterwards, the relays' datagrams
-	// are refused until the clock has passed the time it showed at the
-	// start, or until nvelox is restarted. Needs accept_proxy_key_file.
-	// Refused on a tcp listener, and on an http or https listener whose
-	// address serves no http3.
+	// AcceptProxyClockSkew is how long before nvelox's start a relay's
+	// datagram may have been signed and still be taken: "1s" when not set,
+	// from "0s" to "30s". nvelox keeps the counters it took in memory, so
+	// after a start it holds none, and a copy of a datagram signed before
+	// the start would pass once. For as long as it runs, nvelox therefore
+	// refuses a datagram whose header was signed with a counter more than
+	// this long before nvelox started, by nvelox's clock at its start (udp
+	// listeners, and HTTP/3 through a relay; a connection's header is
+	// bound to its connection). A header's time is in whole seconds, which
+	// "1s" allows for: a relay whose clock agrees with nvelox's loses
+	// nothing. A relay whose clock runs further behind loses its datagrams
+	// for that much longer after each start of nvelox. Start nvelox once
+	// the host's clock is set: if its clock is ahead at the start and set
+	// right afterwards, the relays' datagrams are refused until the clock
+	// has passed the time it showed at the start, or until nvelox is
+	// restarted. What the start cannot refuse, server.state_dir does: a
+	// copy signed less than this before the start, one signed by a relay
+	// whose clock runs ahead, and what nvelox took after the time its
+	// clock showed at the start, when that clock was set back before the
+	// restart. Without server.state_dir each of these passes once. Needs
+	// accept_proxy_key_file. Refused on a tcp listener, and on an http or
+	// https listener whose address serves no http3.
 	AcceptProxyClockSkew string `yaml:"accept_proxy_clock_skew,omitempty"`
 	// AcceptProxyKeys is loaded from AcceptProxyKeyFile by Load.
 	AcceptProxyKeys [][]byte `yaml:"-"`
