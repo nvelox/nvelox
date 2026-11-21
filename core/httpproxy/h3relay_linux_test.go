@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -455,6 +456,46 @@ func TestH3RelayPins_Counted(t *testing.T) {
 	}
 	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5", relay, 501)); reason != "" {
 		t.Errorf("a counter after the pin was swept: reason %q", reason)
+	}
+}
+
+// The pins and their windows are in memory: a listener that has just
+// begun refuses a relay's datagram signed before it began, which may be a
+// copy of one the process before it took (proxy.Trust.SetStart). Both
+// paths check a relay's header here.
+func TestH3Relay_SignedBeforeTheStart(t *testing.T) {
+	dst := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+	relay := netip.MustParseAddrPort("192.0.2.10:7000")
+	ends := proxy.Ends{Relay: relay, Receiver: netip.MustParseAddrPort("192.0.2.1:443")}
+	datagram := func(at time.Time, counter uint64) []byte {
+		var b bytes.Buffer
+		if err := proxy.WriteProxyHeaderV2(&b, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 4321}, dst); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("a QUIC packet")
+		hdr, err := proxy.SignedHeaderBytesFrom(b.Bytes(), h3RelayKey, payload, at, ends, counter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(hdr, payload...)
+	}
+	old := datagram(time.Now().Add(-5*time.Second), 500)
+	tr := proxy.NewTrust([]string{"192.0.2.0/24"}, [][]byte{h3RelayKey})
+	c := newH3RelayConn(nil, nil)
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, old); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+		t.Fatalf("a datagram signed 5 s before the listener began: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
+	}
+	if _, _, _, _, reason, cause := h3RelayHeader(tr, old, ends); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+		t.Fatalf("the header check: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
+	}
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 501)); reason != "" {
+		t.Fatalf("a datagram signed after the listener began: reason %q (%v)", reason, cause)
+	}
+	// The same datagram, to a listener that has run for two minutes.
+	s := tr.Start()
+	tr.SetStart(proxy.Start{Wall: s.Wall.Add(-2 * time.Minute), Since: s.Since - 2*time.Minute})
+	if _, reason, cause := newH3RelayConn(nil, nil).relayed(tr, ends.Relay, ends.Receiver, old); reason != "" {
+		t.Fatalf("the same datagram, the listener two minutes old: reason %q (%v), want it taken", reason, cause)
 	}
 }
 

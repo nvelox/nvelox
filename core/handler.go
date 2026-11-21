@@ -392,8 +392,8 @@ func (h *ProxyEventHandler) OnData(c *udpConn, data []byte) {
 			// With accept_proxy_key_file the header must be signed over this
 			// datagram: a forged relay datagram cannot name a client, and a
 			// copy of one is refused by its relay socket's window.
-			counter, counted, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: c.remote, Receiver: c.dest})
-			if drop == "" && counted && !c.sock.takeCounter(ctx, c.remote, counter) {
+			signed, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: c.remote, Receiver: c.dest})
+			if drop == "" && signed.Counted && !c.sock.takeCounter(ctx, c.remote, signed.Counter) {
 				drop = udpDropReplayed
 			}
 			if drop != "" {

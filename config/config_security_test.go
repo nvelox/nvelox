@@ -478,6 +478,23 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 			t.Errorf("accept_proxy_replay_window %s: required %v", value, got)
 		}
 	}
+	// accept_proxy_clock_skew: a second when not set, any duration from
+	// none to the signature's own window.
+	if DefaultAcceptProxyClockSkew != time.Second || MaxAcceptProxyClockSkew != 30*time.Second {
+		t.Errorf("accept_proxy_clock_skew: %v when not set and %v at most; the reference says 1s and 30s", DefaultAcceptProxyClockSkew, MaxAcceptProxyClockSkew)
+	}
+	if got := cfg.Listeners[0].ClockSkew(); got != DefaultAcceptProxyClockSkew {
+		t.Errorf("accept_proxy_clock_skew unset: %v, want %v", got, DefaultAcceptProxyClockSkew)
+	}
+	for value, want := range map[string]time.Duration{"1s": time.Second, "0": 0, "0s": 0, "250ms": 250 * time.Millisecond, "\"30s\"": 30 * time.Second} {
+		cfg, err := load(udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: " + value + "\n"))
+		if err != nil {
+			t.Fatalf("accept_proxy_clock_skew %s: %v", value, err)
+		}
+		if got := cfg.Listeners[0].ClockSkew(); got != want {
+			t.Errorf("accept_proxy_clock_skew %s: %v, want %v", value, got, want)
+		}
+	}
 	cfg, err = load("listeners:\n  - name: l\n    bind: \":7001\"\n    protocol: tcp\n    backend: b\n" +
 		"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n    send_proxy_v2: true\n    send_proxy_key_file: \"" + good + "\"\n")
 	if err != nil || string(cfg.Backends[0].SendProxyKey) != strings.Repeat("n", 40) {
@@ -491,6 +508,15 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 		"replay window, another value": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_replay_window: always\n"),
 			`accept_proxy_replay_window "always": want when_present or required`},
 		"replay window without a key file": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_replay_window: required\n"), "accept_proxy_replay_window needs accept_proxy_key_file"},
+		"clock skew, not a duration": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: soon\n"),
+			`accept_proxy_clock_skew "soon": want a duration from 0s to 30s`},
+		"clock skew, no unit": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5\n"),
+			`accept_proxy_clock_skew "5": want a duration from 0s to 30s`},
+		"clock skew, negative": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: -1s\n"),
+			`accept_proxy_clock_skew "-1s": want a duration from 0s to 30s`},
+		"clock skew, past the signature's window": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 30001ms\n"),
+			`accept_proxy_clock_skew "30001ms": want a duration from 0s to 30s`},
+		"clock skew without a key file": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_clock_skew: 2s\n"), "accept_proxy_clock_skew needs accept_proxy_key_file"},
 		"interfaces on tcp": {"listeners:\n  - name: l\n    bind: \":7002\"\n    protocol: tcp\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_interfaces: [\"eth1\"]\n" +
 			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "applies to udp listeners"},
 		"interfaces without trust": {udp("    accept_proxy_interfaces: [\"eth1\"]\n"), "needs accept_proxy_from"},

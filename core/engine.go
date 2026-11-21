@@ -75,6 +75,11 @@ type Engine struct {
 	// it only swaps their PROXY signing keys (rotation).
 	l4Running  map[string]*ListenerConfig
 	configPath string // path for reload
+	// started is when Start began: what a relay signed before that may be
+	// a copy of a datagram the process before this one took, whose
+	// counters this one does not hold (proxy.Trust.SetStart). A reload
+	// keeps it.
+	started proxy.Start
 
 	// UDP session limits (see udpsession.go). Set from code constants in
 	// NewEngine — deliberately not configurable; tests lower them.
@@ -194,6 +199,16 @@ func NewEngine(cfg *config.Config) *Engine {
 	return e
 }
 
+// beginTrust sets the start of the engine as the start of every listener's
+// PROXY trust (proxy.Trust.SetStart).
+func (e *Engine) beginTrust(listeners []*ListenerConfig) {
+	for _, l := range listeners {
+		if t := l.proxyTrust.shared(); t != nil {
+			t.SetStart(e.started)
+		}
+	}
+}
+
 // preflight checks what Start and Reload must refuse before touching any
 // state: every listener's derived state (access lists, client CA) builds,
 // every backend_tls config builds (no plaintext fallback), and no tcp/udp
@@ -273,6 +288,11 @@ func (e *Engine) Start(ctx context.Context) error {
 			e.reloadMu.Unlock()
 		}
 	}()
+
+	// Before any socket is bound: every datagram this process reads was
+	// sent after this moment.
+	e.started = proxy.StartNow()
+	e.beginTrust(e.Listeners)
 
 	// 0. Refuse to start on anything that would fail open: an unparseable
 	// access list or client CA, a backend_tls config that cannot be built,
@@ -658,6 +678,8 @@ func (e *Engine) Reload(cfg *config.Config) error {
 	}
 
 	// Pre-flight passed — apply mutations.
+	// The listeners of a reload began when the engine did.
+	e.beginTrust(expanded)
 	// L4 listeners keep running as configured at start, except for their
 	// access-log switch and their PROXY signing keys, which take the re-read key files (rotation) — but
 	// only while accept_proxy_from and accept_proxy_interfaces are
@@ -691,6 +713,7 @@ func (e *Engine) Reload(cfg *config.Config) error {
 		}
 		running.proxyTrust.setKeys(keys)
 		running.proxyTrust.shared().SetReplayWindow(l.proxyTrust.shared().ReplayWindowRequired())
+		running.proxyTrust.shared().SetClockSkew(l.proxyTrust.shared().ClockSkew())
 	}
 	warnInsecureBackendTLS(cfg.Backends)
 	e.Config = cfg
@@ -932,7 +955,7 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 			ACL:             l.ACL,
 			TrustedProxies:  l.TrustedProxies,
 			AcceptProxyFrom: l.AcceptProxyFrom,
-			proxyTrust:      newProxyTrust(l.AcceptProxyFrom, l.AcceptProxyKeys, l.ReplayWindowRequired()),
+			proxyTrust:      newProxyTrust(l.AcceptProxyFrom, l.AcceptProxyKeys, l.ReplayWindowRequired(), l.ClockSkew()),
 			proxyInterfaces: l.AcceptProxyInterfaces,
 			accessLogOff:    new(atomic.Bool),
 			ServerNames:     l.ServerNames,

@@ -62,3 +62,39 @@ func BenchmarkSignatureMACv2(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkTrustVerifyDatagram: what a receiver does with the header of
+// every relayed datagram, with the start guard as Trust.VerifyFrom has it
+// (in its first minute, when it compares the header's time with the start)
+// and without it as before (VerifyFrom alone), side by side.
+func BenchmarkTrustVerifyDatagram(b *testing.B) {
+	key := bytes.Repeat([]byte("k"), 32)
+	keys := [][]byte{key}
+	for _, size := range []int{100, 1200} {
+		payload := bytes.Repeat([]byte("p"), size)
+		tr := NewTrust([]string{"0.0.0.0/0"}, keys)
+		b.Run("guard/"+strconv.Itoa(size), func(b *testing.B) {
+			// The receiver begins, then its relay signs: the guard lasts
+			// for the run, and the header passes it.
+			tr.SetStart(StartNow())
+			h := relayed(b, key, payload, time.Now(), testEnds, 7)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if c, err := tr.VerifyFrom(h, payload, true, testEnds); err != nil || !c.Counted {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("before/"+strconv.Itoa(size), func(b *testing.B) {
+			h := relayed(b, key, payload, time.Now(), testEnds, 7)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, counted, err := VerifyFrom(h, keys, payload, time.Now(), testEnds); err != nil || !counted {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

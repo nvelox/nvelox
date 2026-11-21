@@ -327,12 +327,12 @@ func (u *udpFast) Arrived(s *relay.UDPSession, data []byte) ([]byte, bool) {
 		// With accept_proxy_key_file the header must be signed over this
 		// datagram: a forged relay datagram cannot name a client, and a
 		// copy of one is refused by its relay socket's window.
-		counter, counted, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: s.Peer(), Receiver: s.Dest()})
-		if drop == "" && counted {
+		c, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: s.Peer(), Receiver: s.Dest()})
+		if drop == "" && c.Counted {
 			if d.win == nil {
 				d.win = u.windows[s.Loop()].attach(s.Peer(), time.Now().UnixNano())
 			}
-			if !d.win.Take(counter) {
+			if !d.win.Take(c.Counter) {
 				drop = udpDropReplayed
 			}
 		}

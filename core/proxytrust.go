@@ -18,9 +18,10 @@ import (
 // package's TCP and UDP paths call it by. A nil *proxyTrust trusts nobody.
 type proxyTrust struct{ *proxy.Trust }
 
-func newProxyTrust(cidrs []string, keys [][]byte, replayRequired bool) *proxyTrust {
+func newProxyTrust(cidrs []string, keys [][]byte, replayRequired bool, clockSkew time.Duration) *proxyTrust {
 	t := proxy.NewTrust(cidrs, keys)
 	t.SetReplayWindow(replayRequired)
+	t.SetClockSkew(clockSkew)
 	return &proxyTrust{t}
 }
 
@@ -37,14 +38,18 @@ func (p *proxyTrust) setKeys(keys [][]byte) { p.Trust.SetKeys(keys) }
 
 // relayDatagram checks the header of a datagram from a trusted relay's
 // socket, with the ends ends (proxy.Trust.VerifyFrom): the counter it
-// carries (counted false: none), for the window of that relay socket
-// (relayWindows), or the reason the datagram is dropped.
-func (p *proxyTrust) relayDatagram(h *proxyproto.Header, payload []byte, ends proxy.Ends) (counter uint64, counted bool, drop string) {
-	counter, counted, err := p.shared().VerifyFrom(h, payload, true, ends)
-	if err != nil {
-		return 0, false, udpDropBadSignature
+// carries and the time it was signed at (Counted false: neither), for the
+// window of that relay socket (relayWindows), or the reason the datagram
+// is dropped.
+func (p *proxyTrust) relayDatagram(h *proxyproto.Header, payload []byte, ends proxy.Ends) (c proxy.Count, drop string) {
+	c, err := p.shared().VerifyFrom(h, payload, true, ends)
+	switch {
+	case err == nil:
+		return c, ""
+	case errors.Is(err, proxy.ErrSignedBeforeStart):
+		return proxy.Count{}, udpDropBeforeStart
 	}
-	return counter, counted, ""
+	return proxy.Count{}, udpDropBadSignature
 }
 
 const (

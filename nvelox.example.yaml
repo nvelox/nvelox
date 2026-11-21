@@ -263,8 +263,8 @@ listeners:
     #   ip_allowlist, ip_denylist, ip_rate_limit, acl and X-Forwarded-For;
     #   trusted_proxies is matched against that client too, so a relay is
     #   not listed there. Listeners that share a port set the same
-    #   accept_proxy_from, accept_proxy_key_file and
-    #   accept_proxy_replay_window.
+    #   accept_proxy_from, accept_proxy_key_file,
+    #   accept_proxy_replay_window and accept_proxy_clock_skew.
     #   https listeners with http3: a UDP relay puts the header in front of
     #   every datagram, signed (accept_proxy_key_file is required with
     #   http3). On Linux a reload that changes accept_proxy_from holds for
@@ -303,6 +303,18 @@ listeners:
     #   ECMP, direct server return) keep windows of their own: a copy sent to
     #   one that did not see the original passes there once. Where that
     #   matters, reach each receiver by an address of its own.
+    # accept_proxy_clock_skew: "1s"
+    #   How far a relay's clock may run behind nvelox's: "1s" when not set,
+    #   from "0s" to "30s". nvelox keeps the counters it took in memory, so
+    #   after a start it holds none. For its first minute it therefore
+    #   refuses a datagram whose header was signed with a counter more than
+    #   this long before it started (udp listeners, and HTTP/3 through a
+    #   relay): a copy of a datagram taken before the restart does not
+    #   pass. A relay whose clock runs further behind loses its datagrams
+    #   for that much longer after each start of nvelox, and a copy signed
+    #   less than this before the start passes once: keep the clocks of
+    #   the relays and of nvelox in step (NTP). Needs
+    #   accept_proxy_key_file.
     # accept_proxy_interfaces: ["eth1"]
     #   (udp listeners, Linux) A trusted peer's PROXY header counts only on
     #   datagrams that arrived on one of these network interfaces — e.g. a

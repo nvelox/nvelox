@@ -387,6 +387,20 @@ type Listener struct {
 	// headers with a counter, once every relay sends them. Needs
 	// accept_proxy_key_file.
 	AcceptProxyReplayWindow string `yaml:"accept_proxy_replay_window,omitempty"`
+	// AcceptProxyClockSkew is how far a relay's clock may run behind
+	// nvelox's: "1s" when not set, from "0s" to "30s". nvelox keeps the
+	// counters it took in memory, so after a start it holds none, and a
+	// copy of a datagram signed shortly before would pass once. For its
+	// first minute, nvelox therefore refuses a datagram whose header was
+	// signed with a counter more than this long before nvelox started, by
+	// nvelox's clock at its start (udp listeners, and HTTP/3 through a
+	// relay; a connection's header is bound to its connection). A header's
+	// time is in whole seconds, which "1s" allows for: a relay whose clock
+	// agrees with nvelox's loses nothing. A relay whose clock runs further
+	// behind loses its datagrams for that much longer after each start of
+	// nvelox, and a copy signed less than this before the start passes
+	// once. Needs accept_proxy_key_file.
+	AcceptProxyClockSkew string `yaml:"accept_proxy_clock_skew,omitempty"`
 	// AcceptProxyKeys is loaded from AcceptProxyKeyFile by Load.
 	AcceptProxyKeys [][]byte `yaml:"-"`
 	// On a udp listener (Linux): network interfaces, such as a second
@@ -919,6 +933,26 @@ func validateBackendTimeouts(b Backend) error {
 // (accept_proxy_replay_window: required).
 func (l Listener) ReplayWindowRequired() bool { return l.AcceptProxyReplayWindow == "required" }
 
+// accept_proxy_clock_skew: its value when not set, and the largest (a
+// signed header older than that fails its time check, whatever the skew).
+const (
+	DefaultAcceptProxyClockSkew = time.Second
+	MaxAcceptProxyClockSkew     = 30 * time.Second
+)
+
+// ClockSkew returns how far a relay's clock may run behind nvelox's
+// (accept_proxy_clock_skew): DefaultAcceptProxyClockSkew when not set.
+func (l Listener) ClockSkew() time.Duration {
+	if l.AcceptProxyClockSkew == "" {
+		return DefaultAcceptProxyClockSkew
+	}
+	d, err := time.ParseDuration(l.AcceptProxyClockSkew)
+	if err != nil {
+		return DefaultAcceptProxyClockSkew
+	}
+	return d
+}
+
 // validateFastCGITimeouts checks a fastcgi route's timeouts: connect and
 // response_header, as on an HTTP backend, and send; the others would do
 // nothing on a fastcgi route and are refused.
@@ -1403,6 +1437,14 @@ func validate(cfg *Config) error {
 		}
 		if l.AcceptProxyReplayWindow != "" && l.AcceptProxyKeyFile == "" {
 			return fmt.Errorf("listener %s: accept_proxy_replay_window needs accept_proxy_key_file: only a signed header carries a counter", l.Name)
+		}
+		if l.AcceptProxyClockSkew != "" {
+			if d, err := time.ParseDuration(l.AcceptProxyClockSkew); err != nil || d < 0 || d > MaxAcceptProxyClockSkew {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew %q: want a duration from 0s to %s", l.Name, l.AcceptProxyClockSkew, MaxAcceptProxyClockSkew)
+			}
+			if l.AcceptProxyKeyFile == "" {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew needs accept_proxy_key_file: only a signed header carries a time", l.Name)
+			}
 		}
 		if len(l.AcceptProxyInterfaces) > 0 {
 			if l.Protocol != "udp" {
@@ -1959,8 +2001,8 @@ func validateBindGroups(listeners []Listener) error {
 		if proto == "http" || proto == "https" {
 			for _, s := range sites[1:] {
 				if !sameStrings(s.AcceptProxyFrom, sites[0].AcceptProxyFrom) || s.AcceptProxyKeyFile != sites[0].AcceptProxyKeyFile ||
-					s.ReplayWindowRequired() != sites[0].ReplayWindowRequired() {
-					return fmt.Errorf("bind %s: listeners %s and %s share a port but differ in accept_proxy_from, accept_proxy_key_file or accept_proxy_replay_window",
+					s.ReplayWindowRequired() != sites[0].ReplayWindowRequired() || s.ClockSkew() != sites[0].ClockSkew() {
+					return fmt.Errorf("bind %s: listeners %s and %s share a port but differ in accept_proxy_from, accept_proxy_key_file, accept_proxy_replay_window or accept_proxy_clock_skew",
 						bind, sites[0].Name, s.Name)
 				}
 			}

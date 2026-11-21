@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,6 +188,14 @@ func stEchoReply(b []byte) []byte { return b }
 // until startup completed and stops it at cleanup. tweak runs before Start.
 func stStart(t *testing.T, cfg *config.Config, tweak func(*Engine)) *Engine {
 	t.Helper()
+	e, _ := stStartStop(t, cfg, tweak)
+	return e
+}
+
+// stStartStop is stStart for a test that stops the engine itself (a
+// restart): stop returns once the engine has stopped.
+func stStartStop(t *testing.T, cfg *config.Config, tweak func(*Engine)) (e *Engine, stop func()) {
+	t.Helper()
 	if cfg.Version == "" {
 		cfg.Version = "2"
 	}
@@ -194,7 +203,7 @@ func stStart(t *testing.T, cfg *config.Config, tweak func(*Engine)) *Engine {
 	if err != nil {
 		t.Fatalf("expand listeners: %v", err)
 	}
-	e := NewEngine(cfg)
+	e = NewEngine(cfg)
 	e.Listeners = exp
 	e.DrainTimeout = 2 * time.Second
 	if tweak != nil {
@@ -203,14 +212,18 @@ func stStart(t *testing.T, cfg *config.Config, tweak func(*Engine)) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Error("engine did not stop within 10s")
-		}
-	})
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Error("engine did not stop within 10s")
+			}
+		})
+	}
+	t.Cleanup(stop)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		select {
@@ -233,7 +246,7 @@ func stStart(t *testing.T, cfg *config.Config, tweak func(*Engine)) *Engine {
 	// orders the test after that.
 	e.reloadMu.Lock()
 	e.reloadMu.Unlock()
-	return e
+	return e, stop
 }
 
 // stHandler returns the engine's L4 handler (set by Start).

@@ -35,14 +35,110 @@ type Trust struct {
 	// counted (accept_proxy_replay_window: required): the signature must
 	// have a counter, which only version 2 has. Set by a reload.
 	counted atomic.Bool
+	// guard: when this receiver began, and accept_proxy_clock_skew
+	// (notBefore). Set at the start and by a reload.
+	guard atomic.Pointer[startGuard]
+}
+
+// A receiver keeps the counters it took in memory (ReplayWindow): one that
+// has just begun holds none, and a copy of a datagram that was signed
+// shortly before, and taken by the process before it, would pass once. So
+// for StartGuard after it began, a receiver refuses a datagram's version 2
+// header signed more than its clock skew before it began. After
+// StartGuard such a header fails its time check as well.
+const (
+	// StartGuard is how long after its start a receiver refuses datagram
+	// headers signed before it: twice SignatureWindow, measured by the
+	// clock that cannot be set.
+	StartGuard = 2 * SignatureWindow
+	// DefaultClockSkew is how far a relay's clock may run behind the
+	// receiver's when accept_proxy_clock_skew is not set. A header's time
+	// is in whole seconds, so one signed right after the start can carry a
+	// time up to a second before it: with one second, a relay whose clock
+	// agrees with the receiver's loses nothing.
+	DefaultClockSkew = time.Second
+	// MaxClockSkew is the largest accept_proxy_clock_skew: a header older
+	// than SignatureWindow fails its time check, whatever the skew.
+	MaxClockSkew = SignatureWindow
+)
+
+// Start is the moment a receiver began to take headers, read from its two
+// clocks: the system's (Wall), which a header's signed time is compared
+// with and which can be set, and the time since the process began (Since),
+// which cannot. The zero Start is long ago: nothing is refused for it.
+type Start struct {
+	Wall  time.Time
+	Since time.Duration
+}
+
+type startGuard struct {
+	start Start
+	skew  time.Duration
+}
+
+// processBegan is the origin of Elapsed.
+var processBegan = time.Now()
+
+// Elapsed returns how long this process had run at t, a value of time.Now:
+// by the monotonic clock, which setting the system's clock does not move.
+func Elapsed(t time.Time) time.Duration { return t.Sub(processBegan) }
+
+// StartNow returns the Start of a receiver that begins now.
+func StartNow() Start {
+	now := time.Now()
+	return Start{Wall: now.Round(0), Since: Elapsed(now)}
 }
 
 // NewTrust builds a Trust for the accept_proxy_from CIDRs and the signing
-// keys (nil: headers need no signature).
+// keys (nil: headers need no signature). It begins now (SetStart), with
+// DefaultClockSkew.
 func NewTrust(cidrs []string, keys [][]byte) *Trust {
 	p := &Trust{nets: acl.ParseCIDRList(cidrs)}
 	p.SetKeys(keys)
+	p.guard.Store(&startGuard{start: StartNow(), skew: DefaultClockSkew})
 	return p
+}
+
+// SetStart sets when this receiver began: the start of its process, which
+// a reload does not change. Not for concurrent use with SetClockSkew.
+func (p *Trust) SetStart(s Start) {
+	p.guard.Store(&startGuard{start: s, skew: p.ClockSkew()})
+}
+
+// SetClockSkew sets how far a relay's clock may run behind this receiver's
+// (accept_proxy_clock_skew). Not for concurrent use with SetStart.
+func (p *Trust) SetClockSkew(d time.Duration) {
+	p.guard.Store(&startGuard{start: p.Start(), skew: d})
+}
+
+// Start returns when this receiver began.
+func (p *Trust) Start() Start { return p.startGuard().start }
+
+// ClockSkew returns how far a relay's clock may run behind this receiver's.
+func (p *Trust) ClockSkew() time.Duration { return p.startGuard().skew }
+
+// startGuard returns the guard of p; of a Trust that NewTrust did not
+// build (it trusts nobody), the zero Start with DefaultClockSkew.
+func (p *Trust) startGuard() startGuard {
+	if p != nil {
+		if g := p.guard.Load(); g != nil {
+			return *g
+		}
+	}
+	return startGuard{skew: DefaultClockSkew}
+}
+
+// notBefore returns the time (unix nanoseconds) a datagram's version 2
+// header must have been signed at or after, for one that arrives since
+// after this process began: the receiver's start less the clock skew, and
+// 0 (any time) once StartGuard has passed since that start, or for the
+// zero Start.
+func (p *Trust) notBefore(since time.Duration) int64 {
+	g := p.startGuard()
+	if g.start.Wall.IsZero() || since-g.start.Since >= StartGuard {
+		return 0
+	}
+	return g.start.Wall.UnixNano() - int64(g.skew)
 }
 
 // SetKeys replaces the signing keys (nil: headers need no signature).
@@ -78,26 +174,39 @@ func (p *Trust) Keys() [][]byte {
 // transport (a signed stream header sent again as a datagram is refused)
 // and carry a valid signature over payload (the datagram after the header;
 // nil for a stream), made for those ends when it has a counter (version
-// 2). It returns the counter, for the relay socket's ReplayWindow, with
-// counted true; a version 1 signature has none (counted false) and passes
-// only while the window is not required. Without keys every header passes,
-// uncounted.
-func (p *Trust) VerifyFrom(h *proxyproto.Header, payload []byte, datagram bool, ends Ends) (counter uint64, counted bool, err error) {
-	if p == nil {
-		return 0, false, nil
+// 2). It returns that counter and the time it was signed at, for the relay
+// socket's window; a version 1 signature has none (Counted false) and
+// passes only while the window is not required. A datagram's version 2
+// header signed before this receiver began is refused while StartGuard
+// lasts (SetStart): a stream has no window to have lost, its one header
+// is bound to its connection. Without keys every header passes, uncounted.
+func (p *Trust) VerifyFrom(h *proxyproto.Header, payload []byte, datagram bool, ends Ends) (Count, error) {
+	if p == nil || p.keys.Load() == nil {
+		return Count{}, nil
 	}
+	now := time.Now()
+	return p.verifyAt(h, payload, datagram, ends, now, Elapsed(now))
+}
+
+// verifyAt is VerifyFrom at the time now of the system's clock, since
+// after the process began.
+func (p *Trust) verifyAt(h *proxyproto.Header, payload []byte, datagram bool, ends Ends, now time.Time, since time.Duration) (Count, error) {
 	keys := p.keys.Load()
 	if keys == nil {
-		return 0, false, nil
+		return Count{}, nil
 	}
 	if datagram && !h.TransportProtocol.IsDatagram() || !datagram && !h.TransportProtocol.IsStream() {
-		return 0, false, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
+		return Count{}, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
 	}
-	counter, counted, err = VerifyFrom(h, *keys, payload, time.Now(), ends)
-	if err == nil && !counted && p.counted.Load() {
-		return 0, false, ErrSignatureUncounted
+	var notBefore int64
+	if datagram {
+		notBefore = p.notBefore(since)
 	}
-	return counter, counted, err
+	c, err := verifyFrom(h, *keys, payload, now, ends, notBefore)
+	if err == nil && !c.Counted && p.counted.Load() {
+		return Count{}, ErrSignatureUncounted
+	}
+	return c, err
 }
 
 // Enabled reports whether any peer is trusted.
@@ -194,7 +303,7 @@ func (p *Trust) StreamClient(hdr *proxyproto.Header, err error, ends Ends) (clie
 	if !ok || ta.IP == nil {
 		return nil, RefusedMalformed, ErrNotStream
 	}
-	if _, _, verr := p.VerifyFrom(hdr, nil, false, ends); verr != nil {
+	if _, verr := p.VerifyFrom(hdr, nil, false, ends); verr != nil {
 		return nil, RefusedSignature, verr
 	}
 	return ta, "", nil

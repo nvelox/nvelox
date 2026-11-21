@@ -3,12 +3,13 @@ package core
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/pires/go-proxyproto"
 )
 
 func TestProxyTrust_Trusts(t *testing.T) {
-	pt := newProxyTrust([]string{"10.20.0.0/16", "192.0.2.5/32"}, nil, false)
+	pt := newProxyTrust([]string{"10.20.0.0/16", "192.0.2.5/32"}, nil, false, time.Second)
 	if !pt.enabled() {
 		t.Fatal("expected enabled")
 	}
@@ -29,7 +30,7 @@ func TestProxyTrust_Trusts(t *testing.T) {
 	}
 
 	// Empty = trust nobody; nil-safe.
-	empty := newProxyTrust(nil, nil, false)
+	empty := newProxyTrust(nil, nil, false, time.Second)
 	if empty.enabled() {
 		t.Error("empty trust should be disabled")
 	}

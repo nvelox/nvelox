@@ -167,10 +167,11 @@ func h3RelayHeader(tr *proxy.Trust, data []byte, ends proxy.Ends) (payload []byt
 	if len(tr.Keys()) == 0 {
 		return nil, client, 0, false, proxy.RefusedSignature, proxy.ErrSignatureMissing
 	}
-	counter, counted, err = tr.VerifyFrom(hdr, payload, true, ends)
+	c, err := tr.VerifyFrom(hdr, payload, true, ends)
 	if err != nil {
 		return nil, client, 0, false, proxy.RefusedSignature, err
 	}
+	counter, counted = c.Counter, c.Counted
 	ua := hdr.SourceAddr.(*net.UDPAddr)
 	ip, ok := netip.AddrFromSlice(ua.IP)
 	if !ok {
