@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,9 @@ func BenchmarkSignatureMACv2(b *testing.B) {
 // BenchmarkTrustVerifyDatagram: what a receiver does with the header of
 // every relayed datagram, with the start guard as Trust.VerifyFrom has it
 // (it compares the header's time with the start, for as long as the
-// receiver runs) and without it as before (VerifyFrom alone), side by side.
+// receiver runs), with the note of server.state_dir on top (noted: the
+// newest time taken is raised), and without either as before (VerifyFrom
+// alone), side by side.
 func BenchmarkTrustVerifyDatagram(b *testing.B) {
 	key := bytes.Repeat([]byte("k"), 32)
 	keys := [][]byte{key}
@@ -84,6 +87,22 @@ func BenchmarkTrustVerifyDatagram(b *testing.B) {
 				if c, err := tr.VerifyFrom(h, payload, true, testEnds); err != nil || !c.Counted {
 					b.Fatal(err)
 				}
+			}
+		})
+		b.Run("noted/"+strconv.Itoa(size), func(b *testing.B) {
+			noted := NewTrust([]string{"0.0.0.0/0"}, keys)
+			newest := new(atomic.Uint64)
+			noted.SetNotes(func(KeyID) KeyNote { return KeyNote{Newest: newest} })
+			h := relayed(b, key, payload, time.Now(), testEnds, 7)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if c, err := noted.VerifyFrom(h, payload, true, testEnds); err != nil || !c.Counted {
+					b.Fatal(err)
+				}
+			}
+			if newest.Load() == 0 {
+				b.Fatal("nothing was noted")
 			}
 		})
 		b.Run("before/"+strconv.Itoa(size), func(b *testing.B) {
