@@ -416,7 +416,7 @@ func TestRelayWindows_ClockSetBackAfterTheWindowWent(t *testing.T) {
 	if len(ws.m) != 1 {
 		t.Fatalf("%d windows left, want the other socket's alone: the test shows nothing", len(ws.m))
 	}
-	if got := ws.floors[peer.Addr()]; got != newer.count.Time {
+	if got := ws.floors.Own(peer.Addr()); got != newer.count.Time {
 		t.Fatalf("the relay's floor is %d, want %d, the newest time of the headers of its windows that went", got, newer.count.Time)
 	}
 	c.set(-45)
@@ -544,13 +544,13 @@ func TestRelayWindows_FloorRefusesNothingWhileTheClockRunsOn(t *testing.T) {
 			t.Fatalf("round %d: %d windows left, want the other socket's alone: the test shows nothing", round, len(ws.m))
 		}
 		for _, s := range relays {
-			if got, want := ws.floors[netip.MustParseAddrPort(s.socket).Addr()], uint64(signed+s.ahead); got != want {
+			if got, want := ws.floors.Own(netip.MustParseAddrPort(s.socket).Addr()), uint64(signed+s.ahead); got != want {
 				t.Fatalf("round %d: the floor of the relay whose clock is %d s off is %d, want %d, the time of its own header", round, s.ahead, got, want)
 			}
 		}
 	}
-	if ws.floor != 0 || len(ws.floors) != len(relays) {
-		t.Fatalf("%d floors and a shared one of %d, want one each for the %d relays and none shared", len(ws.floors), ws.floor, len(relays))
+	if ws.floors.Shared() != 0 || ws.floors.Len() != len(relays) {
+		t.Fatalf("%d floors and a shared one of %d, want one each for the %d relays and none shared", ws.floors.Len(), ws.floors.Shared(), len(relays))
 	}
 }
 
@@ -574,8 +574,8 @@ func TestRelayWindows_FloorAfterTheClocksWereSetBack(t *testing.T) {
 	c.pass(int64(relayWindowKeep/time.Second) + 1)
 	stOtherSocket(&ws, c)
 	relayFloor := func() uint64 { return ws.floorOf(netip.MustParseAddrPort(b)) }
-	if relayFloor() != stSignedAt || ws.floor != 0 {
-		t.Fatalf("the relay's floor is %d (shared: %d), want %d, the time of the header socket b's window took, and none shared", relayFloor(), ws.floor, stSignedAt)
+	if relayFloor() != stSignedAt || ws.floors.Shared() != 0 {
+		t.Fatalf("the relay's floor is %d (shared: %d), want %d, the time of the header socket b's window took, and none shared", relayFloor(), ws.floors.Shared(), stSignedAt)
 	}
 	// The clocks are set back an hour: the receiver's and both relays'.
 	c.set(-3600)
@@ -637,8 +637,8 @@ func TestRelayWindows_OneRelaysFloorIsNotAnothers(t *testing.T) {
 		}
 		c.pass(30)
 	}
-	if ws.floor != 0 {
-		t.Fatalf("a shared floor of %d, with two relay addresses", ws.floor)
+	if ws.floors.Shared() != 0 {
+		t.Fatalf("a shared floor of %d, with two relay addresses", ws.floors.Shared())
 	}
 }
 
@@ -668,7 +668,7 @@ func TestRelayWindows_FloorOfAMappedAddress(t *testing.T) {
 	}
 }
 
-// The table keeps a floor of its own for relayFloorsMax relay addresses.
+// The table keeps a floor of its own for proxy.FloorsMax relay addresses.
 // The windows of addresses past that leave their time in a floor that
 // holds for every address: nothing is forgotten, and the table does not
 // grow with the addresses a holder of the key can send from.
@@ -679,11 +679,11 @@ func TestRelayWindows_FloorsAreBounded(t *testing.T) {
 		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 4000)
 	}
 	const past = 5
-	for i := range relayFloorsMax + past {
+	for i := range proxy.FloorsMax + past {
 		// The addresses past the bound sign a second later: theirs is the
 		// newest time.
 		at := uint64(c.wall)
-		if i >= relayFloorsMax {
+		if i >= proxy.FloorsMax {
 			at++
 		}
 		w := ws.attach(addr(i), c.now())
@@ -693,24 +693,24 @@ func TestRelayWindows_FloorsAreBounded(t *testing.T) {
 		ws.detach(w, c.now())
 	}
 	c.pass(int64(relayWindowKeep/time.Second) + 1)
-	for range (relayFloorsMax+past)/relayWindowExpireMax + 2 {
+	for range (proxy.FloorsMax+past)/relayWindowExpireMax + 2 {
 		stOtherSocket(&ws, c)
 	}
 	if len(ws.m) != 1 {
 		t.Fatalf("%d windows left, want the other socket's alone: the test shows nothing", len(ws.m))
 	}
-	if len(ws.floors) != relayFloorsMax {
-		t.Fatalf("%d floors, want %d", len(ws.floors), relayFloorsMax)
+	if ws.floors.Len() != proxy.FloorsMax {
+		t.Fatalf("%d floors, want %d", ws.floors.Len(), proxy.FloorsMax)
 	}
-	if ws.floor != stSignedAt+1 {
-		t.Fatalf("the shared floor is %d, want %d, the newest time of the windows past the bound", ws.floor, stSignedAt+1)
+	if ws.floors.Shared() != stSignedAt+1 {
+		t.Fatalf("the shared floor is %d, want %d, the newest time of the windows past the bound", ws.floors.Shared(), stSignedAt+1)
 	}
 	// A copy from an address past the bound, and one from an address within
 	// it, once the clock is set back: both refused.
 	c.set(-(int64(relayWindowKeep/time.Second) + 1))
-	for _, i := range []int{relayFloorsMax + past - 1, 0} {
+	for _, i := range []int{proxy.FloorsMax + past - 1, 0} {
 		at := uint64(stSignedAt)
-		if i >= relayFloorsMax {
+		if i >= proxy.FloorsMax {
 			at++
 		}
 		w := ws.attach(addr(i), c.now())
@@ -830,8 +830,8 @@ func TestRelayWindows_NoFloorFromAClockSetForwardAndBack(t *testing.T) {
 				t.Fatalf("the clock set forward by %d s for %d s and back: a relay whose clock runs 25 s behind was refused on a new socket (floor %d, signed at %d)",
 					forward, stays, ws.floorOf(d.ends.Relay), c.wall-25)
 			}
-			if len(ws.floors) != 0 || ws.floor != 0 {
-				t.Fatalf("the clock set forward by %d s for %d s and back: floors were left behind: %v, shared %d", forward, stays, ws.floors, ws.floor)
+			if ws.floors.Len() != 0 || ws.floors.Shared() != 0 {
+				t.Fatalf("the clock set forward by %d s for %d s and back: floors were left behind: %d of their own, shared %d", forward, stays, ws.floors.Len(), ws.floors.Shared())
 			}
 		}
 	}
