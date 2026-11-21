@@ -59,10 +59,28 @@ type udpFast struct {
 	e     *Engine
 	h     *ProxyEventHandler
 	relay *relay.UDP
-	// windows: the replay windows of the relay sockets, one table per
-	// event loop (a relay socket's datagrams all come to one loop's
-	// socket). Each is touched by its loop only.
-	windows []relayWindows
+	// windows: the replay windows of the relay sockets. Each event loop
+	// has a table per listener (table): a relay socket's datagrams to a
+	// listener all come to one loop's socket, and the listeners share
+	// nothing, so that the relays of one, and whoever holds its key, reach
+	// neither the windows nor the floors of another's. A loop's tables
+	// are touched by that loop only.
+	windows []map[*proxy.Trust]*relayWindows
+}
+
+// table returns the windows of the relays of listener l on loop: the
+// listener's trust has one table there, for all the ports of a range.
+func (u *udpFast) table(loop int, l *ListenerConfig) *relayWindows {
+	tr := l.proxyTrust.shared()
+	t := u.windows[loop][tr]
+	if t == nil {
+		if u.windows[loop] == nil {
+			u.windows[loop] = make(map[*proxy.Trust]*relayWindows)
+		}
+		t = &relayWindows{}
+		u.windows[loop][tr] = t
+	}
+	return t
 }
 
 // udpFastSess is what nvelox keeps of one of the relay's sessions: its
@@ -77,8 +95,9 @@ type udpFastSess struct {
 	slotHeld       bool
 	sessionIP      netip.Addr
 	limiter        *ConnLimiter
-	named          net.Addr     // the client the relay's first header named
-	win            *relayWindow // the relay socket's replay window, from its first counted header on
+	named          net.Addr      // the client the relay's first header named
+	win            *relayWindow  // the relay socket's replay window, from its first counted header on
+	wins           *relayWindows // the table win is in (udpFast.table)
 	// inHdr is that header as it arrived, kept while headers need no
 	// signature: a later datagram that starts with the same bytes names the
 	// same client and needs no parsing.
@@ -112,7 +131,7 @@ func (e *Engine) startUDPFast(plan *udpInterfacePlan, h *ProxyEventHandler) erro
 	if n == 0 {
 		return errors.New("UDP on the event loops is supported on Linux only")
 	}
-	u := &udpFast{e: e, h: h, windows: make([]relayWindows, n)}
+	u := &udpFast{e: e, h: h, windows: make([]map[*proxy.Trust]*relayWindows, n)}
 	var binds []relay.UDPBind
 	var probes []string
 	listeners := 0
@@ -330,7 +349,8 @@ func (u *udpFast) Arrived(s *relay.UDPSession, data []byte) ([]byte, bool) {
 		c, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: s.Peer(), Receiver: s.Dest()})
 		if drop == "" && c.Counted {
 			if d.win == nil {
-				d.win = u.windows[s.Loop()].attach(s.Peer(), relayNow())
+				d.wins = u.table(s.Loop(), l)
+				d.win = d.wins.attach(s.Peer(), relayNow())
 			}
 			if !d.win.take(c) {
 				drop = udpDropReplayed
@@ -563,7 +583,7 @@ func (u *udpFast) Ended(s *relay.UDPSession, err error) {
 
 func (u *udpFast) ended(s *relay.UDPSession, d *udpFastSess, err error) {
 	if d.win != nil {
-		u.windows[s.Loop()].detach(d.win, relayNow())
+		d.wins.detach(d.win, relayNow())
 	}
 	if d.onConnect {
 		d.balancer.OnDisconnect(d.target)
