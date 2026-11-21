@@ -45,6 +45,9 @@ func TestStore_SaveAndOpen(t *testing.T) {
 	if err := s.Save(append(want[:2:2], Note{Listener: "nothing taken", Key: key(3)})); err != nil {
 		t.Fatal(err)
 	}
+	if notes, err := read(filepath.Join(dir, fileName)); err != nil || len(notes) != 2 {
+		t.Fatalf("after the first save the file holds %d notes, %v; want the two that have a time", len(notes), err)
+	}
 	fi, err := os.Stat(filepath.Join(dir, fileName))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the file: %v, mode %v; want it for the user alone (600)", err, fi.Mode().Perm())
@@ -186,6 +189,67 @@ func TestStore_NotAFile(t *testing.T) {
 		}
 		if _, _, err := Open(dir); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%s in the notes' place: %v, want ErrDamaged", name, err)
+		}
+	}
+}
+
+// A FIFO that someone writes notes into is no file of notes either: what
+// is read must be a file that lies there.
+func TestStore_AFIFOThatIsWritten(t *testing.T) {
+	dir := stateDir(t)
+	path := filepath.Join(dir, fileName)
+	if err := unix.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		w, err := os.OpenFile(path, os.O_WRONLY, 0) // waits for a reader
+		if err != nil {
+			return
+		}
+		w.Write([]byte(`{"version":1,"notes":[]}`))
+		w.Close()
+	}()
+	_, _, err := Open(dir)
+	if !errors.Is(err, ErrDamaged) {
+		t.Errorf("a FIFO that someone writes notes into, in the notes' place: %v, want ErrDamaged", err)
+	}
+	// Let the writer go: a reader of the test's own.
+	r, rerr := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	<-written
+	if rerr == nil {
+		r.Close()
+	}
+}
+
+// A save that fails after its new file is written leaves no such file
+// behind: here the notes' name is taken by a directory, which a rename
+// cannot replace.
+func TestStore_SaveThatCannotReplace(t *testing.T) {
+	dir := stateDir(t)
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	path := filepath.Join(dir, fileName)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "in the way"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save([]Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}); err == nil {
+		t.Fatal("a save over a directory: no error")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != fileName && e.Name() != lockName {
+			t.Errorf("after the save that failed, %q was left behind in the directory", e.Name())
 		}
 	}
 }

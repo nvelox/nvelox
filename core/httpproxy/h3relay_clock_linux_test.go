@@ -219,6 +219,9 @@ func TestH3Pins_ClockSetBackAfterThePinWent(t *testing.T) {
 		if reason := p.take(relay, d, c.now()); reason != proxy.RefusedReplayed {
 			t.Fatalf("the clock set back after the pin went: a copy that passes its time check again: %q, want %q", reason, proxy.RefusedReplayed)
 		}
+		if _, there := p.pins().pins[relay]; there {
+			t.Fatal("a copy that was refused left a pin: what is dropped leaves nothing behind")
+		}
 		// From another port of that relay too: the floor is its address's.
 		// (A copy cannot come from there: its signature is bound to the
 		// socket it came from. What is refused here is what the relay

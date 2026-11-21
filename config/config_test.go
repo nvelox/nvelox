@@ -842,7 +842,7 @@ func TestValidateBindGroups_Rejections(t *testing.T) {
 			in: []Listener{
 				func() Listener {
 					l := mkListener("a", ":443", "https")
-					l.DefaultServer = true
+					l.DefaultServer, l.HTTP3 = true, true
 					l.AcceptProxyFrom, l.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
 					l.AcceptProxyClockSkew = "5s"
 					return l

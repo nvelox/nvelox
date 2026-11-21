@@ -560,8 +560,10 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 	cfg, err = load("listeners:\n  - name: l\n    bind: \":7008\"\n    protocol: https\n    http3: true\n    backend: b\n" +
 		"    tls:\n      cert: \"" + good + "\"\n      key: \"" + good + "\"\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
 		"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n")
-	if err != nil || cfg.Listeners[0].ClockSkew() != 5*time.Second {
-		t.Errorf("clock skew on an https listener with http3: err %v, skew %v; want it taken", err, cfg.Listeners[0].ClockSkew())
+	if err != nil {
+		t.Errorf("clock skew on an https listener with http3: err %v; want it taken", err)
+	} else if got := cfg.Listeners[0].ClockSkew(); got != 5*time.Second {
+		t.Errorf("clock skew on an https listener with http3: %v, want 5s", got)
 	}
 }
 

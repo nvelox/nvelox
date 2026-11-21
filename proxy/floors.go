@@ -38,12 +38,9 @@ func (f *Floors) Of(a netip.Addr) uint64 { return max(f.of[a.Unmap()], f.shared)
 // Leave notes that a window of the relay address a, whose newest header
 // was signed at latest, forgets its counters: latest goes into the floor
 // of a, or into the shared one when FloorsMax addresses have a floor of
-// their own already. A floor never goes down. A window that took no
+// their own already. A floor never goes down, so a window that took no
 // header (latest 0) leaves nothing.
 func (f *Floors) Leave(a netip.Addr, latest uint64) {
-	if latest == 0 {
-		return
-	}
 	a = a.Unmap()
 	own, known := f.of[a]
 	switch {
