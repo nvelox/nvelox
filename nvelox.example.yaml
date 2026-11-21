@@ -299,9 +299,10 @@ listeners:
     #   "required" takes only headers with a counter. Needs
     #   accept_proxy_key_file. nvelox 1.3.0 and older, and 2.0.0-rc.3 and
     #   older, refuse version 2: upgrade the receivers before the senders,
-    #   then set required. Another receiver at the same address and port (an
-    #   anycast address) would take a copy as new: give such receivers their
-    #   own keys.
+    #   then set required. Receivers that share one address and port (anycast,
+    #   ECMP, direct server return) keep windows of their own: a copy sent to
+    #   one that did not see the original passes there once. Where that
+    #   matters, reach each receiver by an address of its own.
     # accept_proxy_interfaces: ["eth1"]
     #   (udp listeners, Linux) A trusted peer's PROXY header counts only on
     #   datagrams that arrived on one of these network interfaces — e.g. a
