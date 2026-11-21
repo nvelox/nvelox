@@ -103,7 +103,7 @@ func TestTrust_StartGuard(t *testing.T) {
 			tr.SetClockSkew(c.skew)
 		}
 		at := began.Add(c.signed)
-		got, err := tr.verifyAt(relayed(t, key, payload, at, testEnds, 7), payload, true, testEnds, began.Add(c.now))
+		got, err := tr.VerifyFromAt(relayed(t, key, payload, at, testEnds, 7), payload, true, testEnds, began.Add(c.now))
 		if !errors.Is(err, c.want) || (c.want == nil) != (err == nil) {
 			t.Errorf("%s: %v, want %v", name, err, c.want)
 			continue
@@ -122,25 +122,25 @@ func TestTrust_StartGuard(t *testing.T) {
 	tr := NewTrust([]string{"0.0.0.0/0"}, [][]byte{key})
 	tr.SetStart(began)
 	old, now := began.Add(-5*time.Second), began.Add(2*time.Second)
-	if _, err := tr.verifyAt(relayed(t, key, payload, old, testEnds, 7), payload, true, testEnds, now); !errors.Is(err, ErrSignedBeforeStart) {
+	if _, err := tr.VerifyFromAt(relayed(t, key, payload, old, testEnds, 7), payload, true, testEnds, now); !errors.Is(err, ErrSignedBeforeStart) {
 		t.Fatalf("a datagram signed 5 s before the start: %v, want ErrSignedBeforeStart", err)
 	}
-	if c, err := tr.verifyAt(stream(old), nil, false, testEnds, now); err != nil || !c.Counted {
+	if c, err := tr.VerifyFromAt(stream(old), nil, false, testEnds, now); err != nil || !c.Counted {
 		t.Errorf("a connection's header signed 5 s before the start: %+v, %v; want it taken", c, err)
 	}
-	if c, err := tr.verifyAt(v1(old), payload, true, testEnds, now); err != nil || c != (Count{}) {
+	if c, err := tr.VerifyFromAt(v1(old), payload, true, testEnds, now); err != nil || c != (Count{}) {
 		t.Errorf("a version 1 header signed 5 s before the start: %+v, %v; want it taken, uncounted", c, err)
 	}
 	// A header that is not a relay's is refused for its signature,
 	// whatever its time: only a relay's own counts as signed before the
 	// start.
 	forged := relayed(t, bytes.Repeat([]byte("x"), 32), payload, old, testEnds, 7)
-	if _, err := tr.verifyAt(forged, payload, true, testEnds, now); !errors.Is(err, ErrSignatureInvalid) {
+	if _, err := tr.VerifyFromAt(forged, payload, true, testEnds, now); !errors.Is(err, ErrSignatureInvalid) {
 		t.Errorf("a header signed 5 s before the start with a key that is not the relays': %v, want ErrSignatureInvalid", err)
 	}
 	// The zero start is long ago.
 	tr.SetStart(time.Time{})
-	if _, err := tr.verifyAt(relayed(t, key, payload, old, testEnds, 7), payload, true, testEnds, now); err != nil {
+	if _, err := tr.VerifyFromAt(relayed(t, key, payload, old, testEnds, 7), payload, true, testEnds, now); err != nil {
 		t.Errorf("after the zero start: %v, want it taken", err)
 	}
 }

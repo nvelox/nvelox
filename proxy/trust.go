@@ -29,15 +29,14 @@ import (
 // listeners (plain, TLS, on the event loops and on net/http).
 type Trust struct {
 	nets []*net.IPNet // nil/empty => trust nobody
-	// keys (accept_proxy_key_file): a trusted peer's header must carry a
-	// valid signature made with one of them. Swapped by a reload (rotation).
-	keys atomic.Pointer[[][]byte]
+	// state: what a header is checked against (trustState). Replaced as a
+	// whole by SetKeys, SetStart and SetClockSkew, which are never called
+	// two at once (the engine calls them at its start and under its
+	// reload lock).
+	state atomic.Pointer[trustState]
 	// counted (accept_proxy_replay_window: required): the signature must
 	// have a counter, which only version 2 has. Set by a reload.
 	counted atomic.Bool
-	// guard: when this receiver began, and accept_proxy_clock_skew
-	// (notBefore). A reload keeps the start and sets the skew.
-	guard atomic.Pointer[startGuard]
 }
 
 // A receiver keeps the counters it took in memory (ReplayWindow): one that
@@ -62,13 +61,50 @@ const (
 	MaxClockSkew = SignatureWindow
 )
 
-// startGuard is when a receiver began to take headers, by the system's
-// clock as read then (the clock a header's signed time is compared with),
-// and its clock skew. The zero start is long ago: nothing is refused for
-// it.
-type startGuard struct {
+// trustState is one reading of what a trusted peer's header is checked
+// against: a header is checked against keys and a start that belong
+// together, with one load.
+type trustState struct {
+	// keys (accept_proxy_key_file): a trusted peer's header must carry a
+	// valid signature made with one of them. None: headers need no
+	// signature. Replaced by a reload (rotation).
+	keys [][]byte
+	// start is when the receiver began to take headers, by the system's
+	// clock as read then (the clock a header's signed time is compared
+	// with); skew is accept_proxy_clock_skew. The zero start is long ago:
+	// nothing is refused for it. A reload keeps the start and sets the
+	// skew.
 	start time.Time
 	skew  time.Duration
+	// notBefore is the time (unix nanoseconds) a datagram's version 2
+	// header must have been signed at or after: the start less the skew,
+	// whatever the system's clock reads now and however long the receiver
+	// has run; 0 (any time) for the zero start. Worked out when one of
+	// the two is set, not for each datagram.
+	notBefore int64
+}
+
+// current returns the state of p; of a Trust that NewTrust did not build
+// (it trusts nobody), no keys and the zero start with DefaultClockSkew.
+func (p *Trust) current() trustState {
+	if p != nil {
+		if s := p.state.Load(); s != nil {
+			return *s
+		}
+	}
+	return trustState{skew: DefaultClockSkew}
+}
+
+// set replaces the state of p by its present one as change leaves it.
+func (p *Trust) set(change func(s *trustState)) {
+	s := p.current()
+	change(&s)
+	s.start = s.start.Round(0)
+	s.notBefore = 0
+	if !s.start.IsZero() {
+		s.notBefore = s.start.UnixNano() - int64(s.skew)
+	}
+	p.state.Store(&s)
 }
 
 // processBegan is the origin of Elapsed.
@@ -83,61 +119,36 @@ func Elapsed(t time.Time) time.Duration { return t.Sub(processBegan) }
 // DefaultClockSkew.
 func NewTrust(cidrs []string, keys [][]byte) *Trust {
 	p := &Trust{nets: acl.ParseCIDRList(cidrs)}
+	p.set(func(s *trustState) { s.start = time.Now() })
 	p.SetKeys(keys)
-	p.guard.Store(&startGuard{start: time.Now().Round(0), skew: DefaultClockSkew})
 	return p
 }
 
 // SetStart sets when this receiver began, by the system's clock: the start
-// of its process, which a reload does not change. Not for concurrent use
-// with SetClockSkew.
+// of its process, which a reload does not change.
 func (p *Trust) SetStart(at time.Time) {
-	p.guard.Store(&startGuard{start: at.Round(0), skew: p.ClockSkew()})
+	p.set(func(s *trustState) { s.start = at })
 }
 
 // SetClockSkew sets how far a relay's clock may run behind this receiver's
-// (accept_proxy_clock_skew). Not for concurrent use with SetStart.
+// (accept_proxy_clock_skew).
 func (p *Trust) SetClockSkew(d time.Duration) {
-	p.guard.Store(&startGuard{start: p.Start(), skew: d})
+	p.set(func(s *trustState) { s.skew = d })
 }
 
 // Start returns when this receiver began, by the system's clock as read
 // then.
-func (p *Trust) Start() time.Time { return p.startGuard().start }
+func (p *Trust) Start() time.Time { return p.current().start }
 
 // ClockSkew returns how far a relay's clock may run behind this receiver's.
-func (p *Trust) ClockSkew() time.Duration { return p.startGuard().skew }
-
-// startGuard returns the guard of p; of a Trust that NewTrust did not
-// build (it trusts nobody), the zero start with DefaultClockSkew.
-func (p *Trust) startGuard() startGuard {
-	if p != nil {
-		if g := p.guard.Load(); g != nil {
-			return *g
-		}
-	}
-	return startGuard{skew: DefaultClockSkew}
-}
-
-// notBefore returns the time (unix nanoseconds) a datagram's version 2
-// header must have been signed at or after: the receiver's start less the
-// clock skew, whatever the system's clock reads now and however long the
-// receiver has run, and 0 (any time) for the zero start.
-func (p *Trust) notBefore() int64 {
-	g := p.startGuard()
-	if g.start.IsZero() {
-		return 0
-	}
-	return g.start.UnixNano() - int64(g.skew)
-}
+func (p *Trust) ClockSkew() time.Duration { return p.current().skew }
 
 // SetKeys replaces the signing keys (nil: headers need no signature).
 func (p *Trust) SetKeys(keys [][]byte) {
 	if len(keys) == 0 {
-		p.keys.Store(nil)
-		return
+		keys = nil
 	}
-	p.keys.Store(&keys)
+	p.set(func(s *trustState) { s.keys = keys })
 }
 
 // SetReplayWindow sets whether a signed header must carry a counter
@@ -149,15 +160,7 @@ func (p *Trust) SetReplayWindow(required bool) { p.counted.Store(required) }
 func (p *Trust) ReplayWindowRequired() bool { return p != nil && p.counted.Load() }
 
 // Keys returns the signing keys, nil when headers need no signature.
-func (p *Trust) Keys() [][]byte {
-	if p == nil {
-		return nil
-	}
-	if k := p.keys.Load(); k != nil {
-		return *k
-	}
-	return nil
-}
+func (p *Trust) Keys() [][]byte { return p.current().keys }
 
 // VerifyFrom checks a trusted peer's header h, which came in a datagram or
 // on a stream with the ends ends: with keys configured it must name that
@@ -172,26 +175,45 @@ func (p *Trust) Keys() [][]byte {
 // header is bound to its connection. Without keys every header passes,
 // uncounted.
 func (p *Trust) VerifyFrom(h *proxyproto.Header, payload []byte, datagram bool, ends Ends) (Count, error) {
-	if p == nil || p.keys.Load() == nil {
-		return Count{}, nil
+	if s := p.signed(); s != nil {
+		return p.verify(s, h, payload, datagram, ends, time.Now())
 	}
-	return p.verifyAt(h, payload, datagram, ends, time.Now())
+	return Count{}, nil
 }
 
-// verifyAt is VerifyFrom at the time now of the system's clock.
-func (p *Trust) verifyAt(h *proxyproto.Header, payload []byte, datagram bool, ends Ends, now time.Time) (Count, error) {
-	keys := p.keys.Load()
-	if keys == nil {
-		return Count{}, nil
+// VerifyFromAt is VerifyFrom at the time now of the system's clock, for a
+// caller that has read it and goes by the same reading afterwards (the
+// HTTP/3 pins).
+func (p *Trust) VerifyFromAt(h *proxyproto.Header, payload []byte, datagram bool, ends Ends, now time.Time) (Count, error) {
+	if s := p.signed(); s != nil {
+		return p.verify(s, h, payload, datagram, ends, now)
 	}
+	return Count{}, nil
+}
+
+// signed returns the state of p when its headers must be signed, nil when
+// they need no signature: the one load of the state a header costs.
+func (p *Trust) signed() *trustState {
+	if p == nil {
+		return nil
+	}
+	if s := p.state.Load(); s != nil && len(s.keys) > 0 {
+		return s
+	}
+	return nil
+}
+
+// verify is VerifyFrom against the state s, at the time now of the
+// system's clock.
+func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, datagram bool, ends Ends, now time.Time) (Count, error) {
 	if datagram && !h.TransportProtocol.IsDatagram() || !datagram && !h.TransportProtocol.IsStream() {
 		return Count{}, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
 	}
 	var notBefore int64
 	if datagram {
-		notBefore = p.notBefore()
+		notBefore = s.notBefore
 	}
-	c, err := verifyFrom(h, *keys, payload, now, ends, notBefore)
+	c, err := verifyFrom(h, s.keys, payload, now, ends, notBefore)
 	if err == nil && !c.Counted && p.counted.Load() {
 		return Count{}, ErrSignatureUncounted
 	}
