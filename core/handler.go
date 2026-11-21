@@ -393,7 +393,7 @@ func (h *ProxyEventHandler) OnData(c *udpConn, data []byte) {
 			// datagram: a forged relay datagram cannot name a client, and a
 			// copy of one is refused by its relay socket's window.
 			signed, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: c.remote, Receiver: c.dest})
-			if drop == "" && signed.Counted && !c.sock.takeCounter(ctx, c.remote, signed.Counter) {
+			if drop == "" && signed.Counted && !c.sock.takeCounter(ctx, c.remote, signed) {
 				drop = udpDropReplayed
 			}
 			if drop != "" {

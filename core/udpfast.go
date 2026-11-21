@@ -330,9 +330,9 @@ func (u *udpFast) Arrived(s *relay.UDPSession, data []byte) ([]byte, bool) {
 		c, drop := l.proxyTrust.relayDatagram(hdr, data[consumed:], proxy.Ends{Relay: s.Peer(), Receiver: s.Dest()})
 		if drop == "" && c.Counted {
 			if d.win == nil {
-				d.win = u.windows[s.Loop()].attach(s.Peer(), time.Now().UnixNano())
+				d.win = u.windows[s.Loop()].attach(s.Peer(), relayNow())
 			}
-			if !d.win.Take(c.Counter) {
+			if !d.win.take(c) {
 				drop = udpDropReplayed
 			}
 		}
@@ -563,7 +563,7 @@ func (u *udpFast) Ended(s *relay.UDPSession, err error) {
 
 func (u *udpFast) ended(s *relay.UDPSession, d *udpFastSess, err error) {
 	if d.win != nil {
-		u.windows[s.Loop()].detach(d.win, time.Now().UnixNano())
+		u.windows[s.Loop()].detach(d.win, relayNow())
 	}
 	if d.onConnect {
 		d.balancer.OnDisconnect(d.target)

@@ -58,22 +58,69 @@ const (
 	// until proxy.SignatureWindow after it was signed, which may be
 	// proxy.SignatureWindow after it was taken.
 	relayWindowKeep = 2 * proxy.SignatureWindow
-	// relayWindowExpireMax bounds the windows one call removes, so that no
+	// relayWindowExpireMax bounds the windows one call looks at, so that no
 	// datagram waits for many: each session that ends adds at most one to
 	// remove.
 	relayWindowExpireMax = 64
 )
+
+// relayTime is a reading of the two clocks the windows go by: the system's
+// (wall, unix nanoseconds), which the signed time of a header is compared
+// with and which can be set, and the time since the process began (since,
+// nanoseconds), which cannot.
+type relayTime struct{ wall, since int64 }
+
+// relayNow reads both clocks.
+func relayNow() relayTime {
+	now := time.Now()
+	return relayTime{wall: now.UnixNano(), since: int64(proxy.Elapsed(now))}
+}
 
 // relayWindow is the replay window of one relay socket (a trusted peer's
 // address and port; accept_proxy_replay_window): the counters of its
 // headers that were taken. The sessions of that socket use it one after
 // the other.
 type relayWindow struct {
-	proxy.ReplayWindow
+	counters proxy.ReplayWindow
 	peer     netip.AddrPort
 	sessions int   // the sessions that use it
-	ended    int64 // when the last of them ended (unix nanoseconds)
-	queued   bool  // it has an entry in relayWindows.idle
+	ended    int64 // when the last of them ended (relayTime.since)
+	// latest is the newest signed time (unix seconds) of the headers it
+	// took: the window is kept while a header of that time can pass its
+	// time check.
+	latest uint64
+	queued bool // it has an entry in relayWindows.idle
+}
+
+// take reports whether the header that carries c is new to the window,
+// and notes its counter and its time when it is.
+func (w *relayWindow) take(c proxy.Count) bool {
+	if !w.counters.Take(c.Counter) {
+		return false
+	}
+	if c.Time > w.latest {
+		w.latest = c.Time
+	}
+	return true
+}
+
+// relayWindowUnused reports whether a window whose last session ended at
+// ended (relayTime.since) has been unused for more than relayWindowKeep at
+// now: by the clock that cannot be set, so that a system clock set
+// forward, and back again later, takes no window with it.
+func relayWindowUnused(now relayTime, ended int64) bool {
+	return now.since-ended > int64(relayWindowKeep)
+}
+
+// over reports whether w, which no session uses, has nothing left to
+// refuse at now. Two things must hold. It has been unused for more than
+// relayWindowKeep (relayWindowUnused). And no header it took can pass its
+// time check, now or later, by the system's clock: when that clock is set
+// back, a header passes for longer, or again, and the window stays for as
+// long.
+func (w *relayWindow) over(now relayTime) bool {
+	return relayWindowUnused(now, w.ended) &&
+		now.wall > int64(w.latest)*int64(time.Second)+int64(proxy.SignatureWindow)
 }
 
 // relayWindows holds the windows of the relay sockets one event loop, or
@@ -96,14 +143,13 @@ type relayWindows struct {
 
 type idleWindow struct {
 	w     *relayWindow
-	ended int64
+	ended int64 // relayTime.since
 }
 
 // attach returns the window of the relay socket at peer for a session that
-// takes its counters from now on (unix nanoseconds). A window no session
-// has used for more than relayWindowKeep starts empty: what it held passes
-// its time check no longer.
-func (t *relayWindows) attach(peer netip.AddrPort, now int64) *relayWindow {
+// takes its counters from now on. A window that is over (relayWindow.over)
+// starts empty: what it held passes its time check no longer.
+func (t *relayWindows) attach(peer netip.AddrPort, now relayTime) *relayWindow {
 	if t.m == nil {
 		t.m = make(map[netip.AddrPort]*relayWindow)
 	}
@@ -112,32 +158,32 @@ func (t *relayWindows) attach(peer netip.AddrPort, now int64) *relayWindow {
 	case w == nil:
 		w = &relayWindow{peer: peer}
 		t.m[peer] = w
-	case w.sessions == 0 && now-w.ended > int64(relayWindowKeep):
-		w.ReplayWindow = proxy.ReplayWindow{}
+	case w.sessions == 0 && w.over(now):
+		w.counters, w.latest = proxy.ReplayWindow{}, 0
 	}
 	w.sessions++
 	t.expire(now)
 	return w
 }
 
-// detach: a session that used w is over (now: unix nanoseconds).
-func (t *relayWindows) detach(w *relayWindow, now int64) {
+// detach: a session that used w is over.
+func (t *relayWindows) detach(w *relayWindow, now relayTime) {
 	w.sessions--
-	w.ended = now
+	w.ended = now.since
 	if w.sessions == 0 && !w.queued {
 		w.queued = true
-		t.idle = append(t.idle, idleWindow{w, now})
+		t.idle = append(t.idle, idleWindow{w, now.since})
 	}
 	t.expire(now)
 }
 
-// expire removes, oldest first, windows no session has used since their
-// last one ended more than relayWindowKeep ago: at most
-// relayWindowExpireMax of them.
-func (t *relayWindows) expire(now int64) {
-	for i := 0; i < relayWindowExpireMax && len(t.idle) > 0; i++ {
+// expire removes, oldest first, the windows that are over
+// (relayWindow.over): it looks at relayWindowExpireMax entries at most,
+// each once.
+func (t *relayWindows) expire(now relayTime) {
+	for n := min(len(t.idle), relayWindowExpireMax); n > 0; n-- {
 		e := t.idle[0]
-		if now-e.ended <= int64(relayWindowKeep) {
+		if !relayWindowUnused(now, e.ended) {
 			return
 		}
 		t.idle[0] = idleWindow{}
@@ -153,6 +199,13 @@ func (t *relayWindows) expire(now int64) {
 			// window goes at most relayWindowKeep late, never early).
 			w.queued = true
 			t.idle = append(t.idle, idleWindow{w, w.ended})
+		case !w.over(now):
+			// Unused for long enough, but the system's clock was set
+			// back since it took its newest header, which can pass its
+			// time check still, or again: kept, and looked at again
+			// when the list has come round.
+			w.queued = true
+			t.idle = append(t.idle, e)
 		case t.m[w.peer] == w:
 			delete(t.m, w.peer)
 		}
