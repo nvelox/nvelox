@@ -2,9 +2,9 @@ package core
 
 // What a restart does to the replay windows. They are kept in memory: a
 // nvelox that starts holds none of the counters the one before it took, and
-// a copy of a datagram signed shortly before would pass once. For its first
-// minute it refuses a datagram signed with a counter more than
-// accept_proxy_clock_skew before it started.
+// a copy of a datagram signed before would pass once, wherever its time
+// check lets it. For as long as it runs, nvelox refuses a datagram signed
+// with a counter more than accept_proxy_clock_skew before it started.
 
 import (
 	"net"
@@ -28,13 +28,22 @@ func signedUDPDatagramV2At(t *testing.T, key []byte, client, dst string, payload
 	return append(signed, payload...)
 }
 
+// stBeganAt makes at the start of the listeners' PROXY trust.
+func stBeganAt(listeners []*ListenerConfig, at time.Time) {
+	for _, l := range listeners {
+		if tr := l.proxyTrust.shared(); tr != nil {
+			tr.SetStart(at)
+		}
+	}
+}
+
 // stLongRunning makes the listeners' PROXY trust that of an engine that
-// began two minutes ago: its first minute is over.
+// began two minutes ago: what its relays sign now, or signed in the last
+// seconds, was signed after its start.
 func stLongRunning(listeners []*ListenerConfig) {
 	for _, l := range listeners {
 		if tr := l.proxyTrust.shared(); tr != nil {
-			s := tr.Start()
-			tr.SetStart(proxy.Start{Wall: s.Wall.Add(-2 * time.Minute), Since: s.Since - 2*time.Minute})
+			tr.SetStart(tr.Start().Add(-2 * time.Minute))
 		}
 	}
 }
@@ -118,8 +127,7 @@ func udpTestReplayWindow_AfterRestart(t *testing.T) {
 }
 
 // A connection has no window to lose: its header is bound to the
-// connection it arrives on. One signed before nvelox started is taken, in
-// its first minute as later.
+// connection it arrives on. One signed before nvelox started is taken.
 func TestReplayWindow_AfterRestartTCP(t *testing.T) {
 	echo, _ := stTCPEchoBackend(t)
 	addr := stFreeTCPAddr(t)
@@ -128,8 +136,9 @@ func TestReplayWindow_AfterRestartTCP(t *testing.T) {
 			AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"}},
 		Backends: []config.Backend{{Name: "be", Servers: []string{echo}}},
 	}, nil)
-	if since := proxy.Elapsed(time.Now()) - e.Listeners[0].proxyTrust.shared().Start().Since; since < 0 || since > proxy.StartGuard/2 {
-		t.Fatalf("the engine began %v ago: the test wants it in its first minute", since)
+	began := e.Listeners[0].proxyTrust.shared().Start()
+	if ago := time.Since(began); ago < 0 || ago > 20*time.Second {
+		t.Fatalf("the engine began %v ago: the test wants a header signed 5 s before that to pass its time check", ago)
 	}
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -141,7 +150,7 @@ func TestReplayWindow_AfterRestartTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := proxyproto.HeaderProxyFromAddrs(2, src, c.RemoteAddr())
-	if err := proxy.SignHeaderFrom(h, sigKeyA, time.Now().Add(-5*time.Second), proxy.RelayEnds(c.LocalAddr(), c.RemoteAddr())); err != nil {
+	if err := proxy.SignHeaderFrom(h, sigKeyA, began.Add(-5*time.Second), proxy.RelayEnds(c.LocalAddr(), c.RemoteAddr())); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.WriteTo(c); err != nil {
@@ -149,6 +158,61 @@ func TestReplayWindow_AfterRestartTCP(t *testing.T) {
 	}
 	if err := stEcho(c, "hello"); err != nil {
 		t.Fatalf("a connection whose header was signed 5 s before nvelox started: %v", err)
+	}
+}
+
+// The start stays the oldest time nvelox takes for as long as it runs, not
+// for its first minute alone. After that minute a datagram signed before
+// the start fails its time check: unless nvelox's clock is set back to
+// before its start, where a copy of a datagram the process before took
+// passes that check again. Here the clock reads twenty seconds before the
+// start (the start is put twenty seconds ahead of it). What a relay signs
+// by that clock, or ten seconds ahead of it, was signed before the start
+// and is refused; what one signs past the start is taken.
+func TestReplayWindow_ClockSetBackToBeforeTheStart(t *testing.T) {
+	stUDPEngines(t, udpTestReplayWindow_ClockSetBackToBeforeTheStart)
+}
+
+func udpTestReplayWindow_ClockSetBackToBeforeTheStart(t *testing.T) {
+	be, got := stUDPBackend(t, nil)
+	addr := stFreeUDPAddr(t)
+	e := stStart(t, &config.Config{
+		Listeners: []config.Listener{{Name: "set-back", Bind: addr, Protocol: "udp", Backend: "be",
+			AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"}},
+		Backends: []config.Backend{{Name: "be", Servers: []string{be}}},
+	}, func(e *Engine) { e.udpNoReplyTimeout = 300 * time.Millisecond })
+	beforeStart := e.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropBeforeStart}).Get
+	relay, ends := stRelaySocket(t, addr)
+	const client = "198.51.100.82:4000"
+
+	// While the clock runs on from the start, what a relay signs passes.
+	stSend(t, relay, signedUDPDatagramV2(t, sigKeyA, client, addr, []byte("the clock runs on"), ends, 1000))
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "the clock runs on" {
+		t.Fatalf("a datagram signed after the start: backend got %q (ok=%v)", b, ok)
+	}
+
+	start := time.Now().Add(20 * time.Second)
+	stBeganAt(e.Listeners, start)
+	n := beforeStart()
+	for i, d := range []struct {
+		what string
+		at   time.Time
+	}{
+		{"a datagram signed by a clock that reads 20 s before the start", time.Now()},
+		{"a datagram signed 10 s before the start, the clock reading 20 s before it", start.Add(-10 * time.Second)},
+	} {
+		stSend(t, relay, signedUDPDatagramV2At(t, sigKeyA, client, addr, []byte("before the start"), ends, uint64(1001+i), d.at))
+		if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+			t.Fatalf("%s was forwarded: %q", d.what, b)
+		}
+		waitFor(t, d.what+" counted as signed_before_start", func() bool { return beforeStart() == n+uint64(i)+1 })
+	}
+	stSend(t, relay, signedUDPDatagramV2At(t, sigKeyA, client, addr, []byte("past the start"), ends, 1003, start.Add(2*time.Second)))
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "past the start" {
+		t.Fatalf("a datagram signed 2 s past the start, the clock reading 20 s before it: backend got %q (ok=%v)", b, ok)
+	}
+	if got := beforeStart(); got != n+2 {
+		t.Errorf("%d datagrams counted as signed_before_start, want 2", got-n)
 	}
 }
 
@@ -174,23 +238,23 @@ func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 			Backends: []config.Backend{{Name: "be", Servers: []string{be}}, {Name: "web", Servers: []string{web}}},
 		}
 	}
-	before := proxy.StartNow()
-	var made []proxy.Start
+	before := time.Now().Round(0)
+	var made []time.Time
 	e := stStart(t, mk("", "site"), func(e *Engine) {
 		stLongRunning(e.Listeners) // made long before the start
 		for _, l := range e.Listeners {
 			made = append(made, l.proxyTrust.shared().Start())
 		}
 	})
-	after := proxy.StartNow()
+	after := time.Now().Round(0)
 
-	began := func() proxy.Start {
+	began := func() time.Time {
 		e.reloadMu.Lock()
 		defer e.reloadMu.Unlock()
 		return e.started
 	}()
-	if began.Since < before.Since || began.Since > after.Since || began.Wall.Before(before.Wall) || began.Wall.After(after.Wall) {
-		t.Fatalf("the engine began at %+v, want between %+v and %+v", began, before, after)
+	if began.Before(before) || began.After(after) {
+		t.Fatalf("the engine began at %v, want between %v and %v", began, before, after)
 	}
 	check := func(when string, skew time.Duration) {
 		t.Helper()
@@ -210,8 +274,8 @@ func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 			t.Fatalf("%s: %d trusts found, want the three listeners, the two running ones and the site", when, len(trusts))
 		}
 		for name, tr := range trusts {
-			if got := tr.Start(); got != began {
-				t.Errorf("%s: %s began at %+v, want the engine's start %+v", when, name, got, began)
+			if got := tr.Start(); !got.Equal(began) {
+				t.Errorf("%s: %s began at %v, want the engine's start %v", when, name, got, began)
 			}
 			if got := tr.ClockSkew(); got != skew {
 				t.Errorf("%s: %s has a clock skew of %v, want %v", when, name, got, skew)
@@ -219,7 +283,7 @@ func TestProxyTrust_BeginsWithTheEngine(t *testing.T) {
 		}
 	}
 	for _, m := range made {
-		if m == began {
+		if !m.Before(began) {
 			t.Fatal("the test's listeners were not made before the engine began")
 		}
 	}

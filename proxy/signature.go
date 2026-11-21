@@ -92,8 +92,11 @@ var (
 	ErrEndsUnknown = errors.New("PROXY header signature: the addresses of its connection are not known")
 	// ErrSignedBeforeStart: a version 2 datagram header signed before this
 	// receiver began, which holds none of the counters taken before then
-	// (Trust.SetStart, accept_proxy_clock_skew).
-	ErrSignedBeforeStart = errors.New("PROXY header was signed before this receiver started (a copy of an earlier datagram, or a relay whose clock runs behind: accept_proxy_clock_skew)")
+	// (Trust.SetStart, accept_proxy_clock_skew). Its start is the oldest
+	// time a receiver takes for as long as it runs: one whose clock was
+	// ahead when it began refuses its relays' headers with this until the
+	// clock has passed the time it showed then.
+	ErrSignedBeforeStart = errors.New("PROXY header was signed before this receiver started (a copy of an earlier datagram; a relay whose clock runs behind: accept_proxy_clock_skew; or the receiver's clock was set back since it started: restart it once its clock is right)")
 )
 
 // Ends are the two ends of the connection, or of the datagram, that carries
@@ -241,7 +244,9 @@ func verifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Ti
 			if counter > (ts+uint64(SignatureWindow/time.Second))*uint64(time.Second) {
 				return Count{}, ErrCounterAhead
 			}
-			// The relay's own header, signed before this receiver began.
+			// The relay's own header, signed before this receiver began:
+			// refused however long ago that was, since it passes its time
+			// check again whenever the receiver's clock is set back to it.
 			// (ts is within SignatureWindow of now, so it fits in
 			// nanoseconds; as in the time check, a header's time stands
 			// for the start of its second.) Looked at once the signature

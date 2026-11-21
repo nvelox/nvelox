@@ -395,16 +395,19 @@ type Listener struct {
 	// AcceptProxyClockSkew is how far a relay's clock may run behind
 	// nvelox's: "1s" when not set, from "0s" to "30s". nvelox keeps the
 	// counters it took in memory, so after a start it holds none, and a
-	// copy of a datagram signed shortly before would pass once. For its
-	// first minute, nvelox therefore refuses a datagram whose header was
-	// signed with a counter more than this long before nvelox started, by
-	// nvelox's clock at its start (udp listeners, and HTTP/3 through a
+	// copy of a datagram signed before the start would pass once. For as
+	// long as it runs, nvelox therefore refuses a datagram whose header
+	// was signed with a counter more than this long before nvelox started,
+	// by nvelox's clock at its start (udp listeners, and HTTP/3 through a
 	// relay; a connection's header is bound to its connection). A header's
 	// time is in whole seconds, which "1s" allows for: a relay whose clock
 	// agrees with nvelox's loses nothing. A relay whose clock runs further
 	// behind loses its datagrams for that much longer after each start of
 	// nvelox, and a copy signed less than this before the start passes
-	// once. Needs accept_proxy_key_file.
+	// once. Start nvelox once the host's clock is set: if its clock is
+	// ahead at the start and set right afterwards, the relays' datagrams
+	// are refused until the clock has passed the time it showed at the
+	// start, or until nvelox is restarted. Needs accept_proxy_key_file.
 	AcceptProxyClockSkew string `yaml:"accept_proxy_clock_skew,omitempty"`
 	// AcceptProxyKeys is loaded from AcceptProxyKeyFile by Load.
 	AcceptProxyKeys [][]byte `yaml:"-"`

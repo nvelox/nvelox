@@ -459,9 +459,9 @@ func TestH3RelayPins_Counted(t *testing.T) {
 	}
 }
 
-// The pins and their windows are in memory: a listener that has just
-// begun refuses a relay's datagram signed before it began, which may be a
-// copy of one the process before it took (proxy.Trust.SetStart). Both
+// The pins and their windows are in memory: a listener refuses a relay's
+// datagram signed before it began, which may be a copy of one the process
+// before it took, for as long as it runs (proxy.Trust.SetStart). Both
 // paths check a relay's header here.
 func TestH3Relay_SignedBeforeTheStart(t *testing.T) {
 	dst := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
@@ -492,10 +492,26 @@ func TestH3Relay_SignedBeforeTheStart(t *testing.T) {
 		t.Fatalf("a datagram signed after the listener began: reason %q (%v)", reason, cause)
 	}
 	// The same datagram, to a listener that has run for two minutes.
-	s := tr.Start()
-	tr.SetStart(proxy.Start{Wall: s.Wall.Add(-2 * time.Minute), Since: s.Since - 2*time.Minute})
+	tr.SetStart(tr.Start().Add(-2 * time.Minute))
 	if _, reason, cause := newH3RelayConn(nil, nil).relayed(tr, ends.Relay, ends.Receiver, old); reason != "" {
 		t.Fatalf("the same datagram, the listener two minutes old: reason %q (%v), want it taken", reason, cause)
+	}
+
+	// The start stays the oldest time taken for as long as the listener
+	// runs. Its clock reads twenty seconds before its start (it was set
+	// back since): what a relay signs by that clock is refused like a copy
+	// from before the start, what one signs past the start is taken.
+	start := time.Now().Add(20 * time.Second)
+	tr.SetStart(start)
+	c = newH3RelayConn(nil, nil)
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 502)); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+		t.Fatalf("the clock reads 20 s before the start, a datagram signed by it: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
+	}
+	if _, _, _, _, reason, cause := h3RelayHeader(tr, datagram(start.Add(-10*time.Second), 503), ends); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+		t.Fatalf("the header check, a datagram signed 10 s before the start: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
+	}
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(start.Add(2*time.Second), 504)); reason != "" {
+		t.Fatalf("the clock reads 20 s before the start, a datagram signed past the start: reason %q (%v), want it taken", reason, cause)
 	}
 }
 

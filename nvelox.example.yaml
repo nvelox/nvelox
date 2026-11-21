@@ -311,14 +311,18 @@ listeners:
     # accept_proxy_clock_skew: "1s"
     #   How far a relay's clock may run behind nvelox's: "1s" when not set,
     #   from "0s" to "30s". nvelox keeps the counters it took in memory, so
-    #   after a start it holds none. For its first minute it therefore
+    #   after a start it holds none. For as long as it runs it therefore
     #   refuses a datagram whose header was signed with a counter more than
     #   this long before it started (udp listeners, and HTTP/3 through a
-    #   relay): a copy of a datagram taken before the restart does not
-    #   pass. A relay whose clock runs further behind loses its datagrams
-    #   for that much longer after each start of nvelox, and a copy signed
-    #   less than this before the start passes once: keep the clocks of
-    #   the relays and of nvelox in step (NTP). Needs
+    #   relay): a copy of a datagram signed before the restart does not
+    #   pass, whatever nvelox's clock is set to later. A relay whose clock
+    #   runs further behind loses its datagrams for that much longer after
+    #   each start of nvelox, and a copy signed less than this before the
+    #   start passes once: keep the clocks of the relays and of nvelox in
+    #   step (NTP). Start nvelox once the host's clock is set: if its clock
+    #   is ahead at the start and set right afterwards, the relays'
+    #   datagrams are refused until the clock has passed the time it showed
+    #   at the start, or until nvelox is restarted. Needs
     #   accept_proxy_key_file.
     # accept_proxy_interfaces: ["eth1"]
     #   (udp listeners, Linux) A trusted peer's PROXY header counts only on

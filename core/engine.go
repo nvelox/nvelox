@@ -75,11 +75,12 @@ type Engine struct {
 	// it only swaps their PROXY signing keys (rotation).
 	l4Running  map[string]*ListenerConfig
 	configPath string // path for reload
-	// started is when Start began: what a relay signed before that may be
-	// a copy of a datagram the process before this one took, whose
-	// counters this one does not hold (proxy.Trust.SetStart). A reload
-	// keeps it.
-	started proxy.Start
+	// started is when Start began, by the system's clock: what a relay
+	// signed before that may be a copy of a datagram the process before
+	// this one took, whose counters this one does not hold, and is refused
+	// for as long as this one runs (proxy.Trust.SetStart). A reload keeps
+	// it.
+	started time.Time
 
 	// UDP session limits (see udpsession.go). Set from code constants in
 	// NewEngine — deliberately not configurable; tests lower them.
@@ -291,7 +292,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// Before any socket is bound: every datagram this process reads was
 	// sent after this moment.
-	e.started = proxy.StartNow()
+	e.started = time.Now().Round(0)
 	e.beginTrust(e.Listeners)
 
 	// 0. Refuse to start on anything that would fail open: an unparseable

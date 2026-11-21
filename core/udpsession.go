@@ -53,8 +53,8 @@ const (
 	udpDropBadSignature  = "bad_signature"   // trusted relay datagram whose header signature is missing or wrong (accept_proxy_key_file)
 	udpDropReplayed      = "replayed"        // trusted relay datagram whose counter its relay socket sent before, or older than its window, or as old as a window that has gone (accept_proxy_replay_window)
 	// A trusted relay's datagram signed with a counter before nvelox
-	// started, in the first minute after the start: nvelox holds none of
-	// the counters taken before, so it may be a copy
+	// started: nvelox holds none of the counters taken before, so it may
+	// be a copy, however long nvelox has run since
 	// (accept_proxy_clock_skew).
 	udpDropBeforeStart = "signed_before_start"
 	// The backend wants the PROXY v2 header with every datagram
@@ -215,7 +215,7 @@ var udpDropText = map[string]string{
 	udpDropClientChanged: "datagrams from a trusted relay naming another client than the session's",
 	udpDropBadSignature:  "datagrams from a trusted relay without a valid header signature",
 	udpDropReplayed:      "datagrams from a trusted relay whose header's counter its socket sent before, or is older than its window, or whose time is as old as a window that has gone (a copy)",
-	udpDropBeforeStart:   "datagrams from a trusted relay signed before nvelox started (a copy of an earlier one, or a relay whose clock runs behind: accept_proxy_clock_skew)",
+	udpDropBeforeStart:   "datagrams from a trusted relay signed before nvelox started (a copy of an earlier one; a relay whose clock runs behind: accept_proxy_clock_skew; or nvelox's clock was set back since it started: restart nvelox once its clock is right)",
 
 	udpDropNoBackendHeader: "sessions refused: their backend wants the PROXY v2 header (send_proxy_v2), which cannot be built for the client",
 	udpDropHeaderChanged:   "sessions ended: a reload changed send_proxy_v2 of their backend",

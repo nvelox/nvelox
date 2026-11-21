@@ -65,8 +65,8 @@ func BenchmarkSignatureMACv2(b *testing.B) {
 
 // BenchmarkTrustVerifyDatagram: what a receiver does with the header of
 // every relayed datagram, with the start guard as Trust.VerifyFrom has it
-// (in its first minute, when it compares the header's time with the start)
-// and without it as before (VerifyFrom alone), side by side.
+// (it compares the header's time with the start, for as long as the
+// receiver runs) and without it as before (VerifyFrom alone), side by side.
 func BenchmarkTrustVerifyDatagram(b *testing.B) {
 	key := bytes.Repeat([]byte("k"), 32)
 	keys := [][]byte{key}
@@ -74,9 +74,9 @@ func BenchmarkTrustVerifyDatagram(b *testing.B) {
 		payload := bytes.Repeat([]byte("p"), size)
 		tr := NewTrust([]string{"0.0.0.0/0"}, keys)
 		b.Run("guard/"+strconv.Itoa(size), func(b *testing.B) {
-			// The receiver begins, then its relay signs: the guard lasts
-			// for the run, and the header passes it.
-			tr.SetStart(StartNow())
+			// The receiver begins, then its relay signs: the header passes
+			// the guard.
+			tr.SetStart(time.Now())
 			h := relayed(b, key, payload, time.Now(), testEnds, 7)
 			b.ReportAllocs()
 			b.ResetTimer()
