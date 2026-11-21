@@ -227,20 +227,28 @@ func (h fastHost) Read(c net.Conn) (*net.TCPAddr, bool) {
 // the client it names goes with the datagram; what does not pass is dropped
 // and counted. The relays are the ones the group trusts now: a reload that
 // changes them applies at once. state holds the socket's pins: the client
-// each relay socket that sends to it stands for.
+// each relay socket that sends to it stands for. now is the loop's clock,
+// which cannot be set; the system's clock is read once here, for the
+// header's time check and for the pins.
 func (h fastHost) Datagram(state *any, from netip.AddrPort, to web.Dest, d []byte, now int64) ([]byte, netip.AddrPort, bool) {
 	tr := h.g.proxyTrust()
 	if !tr.Enabled() || !trustsAddr(tr, from.Addr()) {
 		return d, netip.AddrPort{}, true
 	}
-	payload, client, counter, counted, reason, cause := h3RelayHeader(tr, d, proxy.Ends{Relay: from, Receiver: to.AddrPort()})
+	return h.relayedAt(state, tr, from, to, d, h3Time{wall: time.Now().UnixNano(), since: now})
+}
+
+// relayedAt is Datagram for a trusted relay's datagram, at the time at of
+// the two clocks.
+func (h fastHost) relayedAt(state *any, tr *proxy.Trust, from netip.AddrPort, to web.Dest, d []byte, at h3Time) ([]byte, netip.AddrPort, bool) {
+	payload, client, count, reason, cause := h3RelayHeader(tr, d, proxy.Ends{Relay: from, Receiver: to.AddrPort()}, time.Unix(0, at.wall))
 	if reason == "" {
 		pins, _ := (*state).(*h3Pins)
 		if pins == nil {
 			pins = &h3Pins{}
 			*state = pins
 		}
-		reason, cause = pins.pin(from, client, now, counter, counted)
+		reason, cause = pins.pin(from, client, at, count)
 	}
 	if reason != "" {
 		h.g.proxyRejected(net.UDPAddrFromAddrPort(from), reason, cause)
