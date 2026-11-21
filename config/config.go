@@ -384,7 +384,12 @@ type Listener struct {
 	// addresses: no address translation between a relay and nvelox.
 	// "when_present" (the default) also takes a header signed without one
 	// (version 1, from a relay not updated yet); "required" takes only
-	// headers with a counter, once every relay sends them. Needs
+	// headers with a counter, once every relay sends them. A signed header
+	// passes within 30 s of nvelox's clock: keep the clocks of the relays
+	// and of nvelox in step (NTP). If nvelox's clock is set back by more
+	// than 30 s, a relay whose clock went back with it can have its
+	// datagrams refused until both clocks have passed the time they were
+	// set back from; a restart of nvelox ends that. Needs
 	// accept_proxy_key_file.
 	AcceptProxyReplayWindow string `yaml:"accept_proxy_replay_window,omitempty"`
 	// AcceptProxyClockSkew is how far a relay's clock may run behind

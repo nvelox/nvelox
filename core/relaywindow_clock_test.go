@@ -9,6 +9,7 @@ package core
 
 import (
 	"errors"
+	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"testing"
@@ -340,4 +341,467 @@ func stWindowNewestTime(e *Engine, peer netip.AddrPort) (latest uint64, ok bool)
 		s.mu.Unlock()
 	}
 	return latest, ok
+}
+
+// The system's clock is set back after a window has gone. The headers it
+// took pass their time check again, and nothing was left of their
+// counters: a copy was taken. The newest time of a window's headers
+// outlives it (relayWindows.floors): a window of its relay's address made
+// from then on takes no header that is not newer.
+func TestRelayWindows_ClockSetBackAfterTheWindowWent(t *testing.T) {
+	const relaySocket = "192.0.2.1:4000"
+	peer := netip.MustParseAddrPort(relaySocket)
+	d := stRelayedAt(t, relaySocket, stSignedAt, 5)
+	keep := int64(relayWindowKeep / time.Second)
+	for _, anew := range []bool{false, true} { // the window was removed, or begun anew by its socket's next datagram
+		for _, back := range []int64{31, 61, 91, 3600} {
+			var ws relayWindows
+			c := stClocks{wall: stSignedAt, since: 500}
+			if !d.arrives(&ws, c) {
+				t.Fatal("the datagram was not taken")
+			}
+			c.pass(keep + 1)
+			if anew {
+				if next := stRelayedAt(t, relaySocket, c.wall, 6); !next.passes(c) || !next.arrives(&ws, c) {
+					t.Fatal("the socket's next datagram, once its window is over, was not taken")
+				}
+			} else {
+				stOtherSocket(&ws, c)
+				if _, ok := ws.m[peer]; ok {
+					t.Fatal("the window is still there: the test shows nothing")
+				}
+			}
+			c.set(-back)
+			passed := 0
+			for range back + 40 {
+				if d.passes(c) {
+					passed++
+					if d.arrives(&ws, c) {
+						t.Fatalf("the clock set back by %d s after the window had gone (begun anew: %v): a copy that passes its time check was taken", back, anew)
+					}
+				}
+				c.pass(1)
+			}
+			if passed == 0 {
+				t.Fatalf("the clock set back by %d s: the copy never passed its time check, the test shows nothing", back)
+			}
+			// The clock is right again: what the relay signs now is taken.
+			c.set(back)
+			if fresh := stRelayedAt(t, relaySocket, c.wall, 7); !fresh.passes(c) || !fresh.arrives(&ws, c) {
+				t.Fatalf("the clock right again after %d s back: the relay's next datagram was not taken", back)
+			}
+		}
+	}
+
+	// Two windows of one relay go, the one with the newer header first (the
+	// other socket's session went on for longer): the relay's floor stays
+	// at the newer time, and a copy of that header is refused.
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	longer := netip.MustParseAddrPort("192.0.2.1:4001")
+	older := stRelayedAt(t, longer.String(), c.wall, 5)
+	wl := ws.attach(longer, c.now())
+	if !older.passes(c) || !wl.take(older.count) {
+		t.Fatal("the datagram of the socket whose session goes on was not taken")
+	}
+	c.pass(20)
+	newer := stRelayedAt(t, relaySocket, c.wall, 5)
+	if !newer.passes(c) || !newer.arrives(&ws, c) {
+		t.Fatal("the other socket's datagram, 20 s later, was not taken")
+	}
+	c.pass(1)
+	ws.detach(wl, c.now())
+	c.pass(keep + 1)
+	stOtherSocket(&ws, c)
+	if len(ws.m) != 1 {
+		t.Fatalf("%d windows left, want the other socket's alone: the test shows nothing", len(ws.m))
+	}
+	if got := ws.floors[peer.Addr()]; got != newer.count.Time {
+		t.Fatalf("the relay's floor is %d, want %d, the newest time of the headers of its windows that went", got, newer.count.Time)
+	}
+	c.set(-45)
+	if !newer.passes(c) {
+		t.Fatal("the clock set back by 45 s: the copy does not pass its time check, the test shows nothing")
+	}
+	if newer.arrives(&ws, c) {
+		t.Fatal("two windows gone, the one with the newer header first: a copy of that header was taken")
+	}
+}
+
+// stWindowsRun plays steps events on a few relay sockets: datagrams that
+// their relays sign by clocks that follow the receiver's, each up to 25 s
+// off its own way, sessions that end, time that passes, and the system's
+// clock set, forward only or both ways. After every event each header
+// taken so far is sent again: a copy that passes its time check must be
+// refused. While the clock is only set forward, a relay's own datagram
+// that passes its time check must be taken.
+func stWindowsRun(t *testing.T, rng *rand.Rand, steps int, sets []int64) {
+	t.Helper()
+	sockets := []string{"192.0.2.1:4000", "192.0.2.1:4001", "192.0.2.2:4000", "192.0.2.3:4000", "192.0.2.4:4000"}
+	ahead := map[string]int64{sockets[0]: 25, sockets[1]: 24, sockets[2]: -25, sockets[3]: 0, sockets[4]: 10}
+	backward := false
+	for _, by := range sets {
+		backward = backward || by < 0
+	}
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	next := map[string]uint64{}     // each socket's last counter
+	on := map[string]*relayWindow{} // the session that is on, per socket
+	var taken []stRelayed
+	for step := range steps {
+		what := "time passes"
+		switch r := rng.IntN(100); {
+		case r < 35:
+			what = "a datagram"
+			s := sockets[rng.IntN(len(sockets))]
+			next[s]++
+			d := stRelayedAt(t, s, c.wall+ahead[s]+int64(rng.IntN(5))-2, next[s])
+			if !d.passes(c) {
+				t.Fatalf("step %d: a datagram signed within 27 s of the clock fails its time check", step)
+			}
+			w := on[s]
+			if w == nil {
+				w = ws.attach(d.ends.Relay, c.now())
+				on[s] = w
+			}
+			switch {
+			case w.take(d.count):
+				taken = append(taken, d)
+			case !backward:
+				t.Fatalf("step %d: the clock was never set back, and a relay's own datagram (socket %s, counter %d) was refused", step, s, next[s])
+			}
+		case r < 50:
+			what = "a session ends"
+			s := sockets[rng.IntN(len(sockets))]
+			if w := on[s]; w != nil {
+				ws.detach(w, c.now())
+				delete(on, s)
+			}
+		case r < 62 && len(sets) > 0:
+			what = "the clock is set"
+			c.set(sets[rng.IntN(len(sets))])
+		default:
+			c.pass(int64(rng.IntN(45)))
+		}
+		for _, d := range taken {
+			if age := c.wall - int64(d.count.Time); age > 40 || age < -40 || !d.passes(c) {
+				continue
+			}
+			again := false
+			if w := on[d.ends.Relay.String()]; w != nil {
+				again = w.take(d.count)
+			} else {
+				again = d.arrives(&ws, c)
+			}
+			if again {
+				t.Fatalf("step %d (%s): the header of socket %s with counter %d, signed %d s ago by the clock as it is now, was taken a second time",
+					step, what, d.ends.Relay, d.count.Counter, c.wall-int64(d.count.Time))
+			}
+		}
+	}
+}
+
+// Whatever the system's clock does, no header is taken twice.
+func TestRelayWindows_NoHeaderTwiceWhateverTheClockDoes(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 1121))
+	for range 30 {
+		stWindowsRun(t, rng, 400, []int64{-7200, -3600, -600, -120, -61, -31, -5, 5, 31, 61, 120, 600, 3600})
+	}
+}
+
+// While the system's clock is not set back, the floor is below every
+// header that passes its time check: a relay's own datagrams are all
+// taken, on sockets old and new, also with clocks five seconds apart and
+// a clock that is set forward.
+func TestRelayWindows_FloorRefusesNothingWhileTheClockRunsOn(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1121, 2026))
+	for range 15 {
+		stWindowsRun(t, rng, 400, nil)
+		stWindowsRun(t, rng, 400, []int64{5, 31, 61, 120, 600, 3600})
+	}
+
+	// Relays whose clocks run 29 s ahead and 29 s behind, each window gone
+	// before the next datagram: each relay's floor follows its own clock.
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	relays := []struct {
+		socket string
+		ahead  int64
+	}{{"192.0.2.1:4000", 29}, {"192.0.2.2:4000", -29}, {"192.0.2.3:4000", 0}}
+	counter := uint64(0)
+	for round := range 50 {
+		signed := c.wall
+		for _, s := range relays {
+			counter++
+			if d := stRelayedAt(t, s.socket, c.wall+s.ahead, counter); !d.passes(c) || !d.arrives(&ws, c) {
+				t.Fatalf("round %d: the datagram of a relay whose clock is %d s off was refused (its floor %d, signed at %d)",
+					round, s.ahead, ws.floorOf(d.ends.Relay), c.wall+s.ahead)
+			}
+		}
+		c.pass(int64(relayWindowKeep/time.Second) + 1)
+		stOtherSocket(&ws, c)
+		if len(ws.m) > 1 {
+			t.Fatalf("round %d: %d windows left, want the other socket's alone: the test shows nothing", round, len(ws.m))
+		}
+		for _, s := range relays {
+			if got, want := ws.floors[netip.MustParseAddrPort(s.socket).Addr()], uint64(signed+s.ahead); got != want {
+				t.Fatalf("round %d: the floor of the relay whose clock is %d s off is %d, want %d, the time of its own header", round, s.ahead, got, want)
+			}
+		}
+	}
+	if ws.floor != 0 || len(ws.floors) != len(relays) {
+		t.Fatalf("%d floors and a shared one of %d, want one each for the %d relays and none shared", len(ws.floors), ws.floor, len(relays))
+	}
+}
+
+// What the floor costs: when the system's clock is set back by more than
+// 30 s and a relay's clock goes back with it, that relay's datagrams on a
+// window made since are refused until its clock has passed its floor. A
+// window of its that was there before any other went goes on, and so does
+// another relay: its floor is its own.
+func TestRelayWindows_FloorAfterTheClocksWereSetBack(t *testing.T) {
+	var ws relayWindows
+	a, b := "192.0.2.1:4000", "192.0.2.1:4001"
+	c := stClocks{wall: stSignedAt, since: 500}
+	// Socket a's session stays on; socket b's window goes.
+	wa := ws.attach(netip.MustParseAddrPort(a), c.now())
+	if !wa.take(stRelayedAt(t, a, c.wall, 1).count) {
+		t.Fatal("socket a's datagram was not taken")
+	}
+	if !stRelayedAt(t, b, c.wall, 1).arrives(&ws, c) {
+		t.Fatal("socket b's datagram was not taken")
+	}
+	c.pass(int64(relayWindowKeep/time.Second) + 1)
+	stOtherSocket(&ws, c)
+	relayFloor := func() uint64 { return ws.floorOf(netip.MustParseAddrPort(b)) }
+	if relayFloor() != stSignedAt || ws.floor != 0 {
+		t.Fatalf("the relay's floor is %d (shared: %d), want %d, the time of the header socket b's window took, and none shared", relayFloor(), ws.floor, stSignedAt)
+	}
+	// The clocks are set back an hour: the receiver's and both relays'.
+	c.set(-3600)
+	if d := stRelayedAt(t, a, c.wall, 2); !d.passes(c) || !wa.take(d.count) {
+		t.Fatal("after the clocks were set back: the datagram of a socket whose window was there before was refused")
+	}
+	if d := stRelayedAt(t, b, c.wall, 2); !d.passes(c) || d.arrives(&ws, c) {
+		t.Fatal("after the clocks were set back: a datagram no newer than its relay's floor was taken on a window made since")
+	}
+	if d := stRelayedAt(t, "192.0.2.9:4000", c.wall, 1); !d.passes(c) || !d.arrives(&ws, c) {
+		t.Fatal("after the clocks were set back: a relay none of whose windows had gone was refused for another relay's floor")
+	}
+	// Once its clock has passed the floor, socket b is taken again.
+	c.pass(3600 - int64(relayWindowKeep/time.Second) - 1)
+	if d := stRelayedAt(t, b, c.wall, 3); c.wall != stSignedAt || !d.passes(c) || d.arrives(&ws, c) {
+		t.Fatalf("with the clock at the floor (%d, floor %d): a datagram signed at the floor was taken", c.wall, relayFloor())
+	}
+	c.pass(1)
+	if d := stRelayedAt(t, b, c.wall, 4); !d.passes(c) || !d.arrives(&ws, c) {
+		t.Fatal("the clocks one second past the floor: the relay's datagram was refused")
+	}
+}
+
+// One relay's floor is nothing to another's. nvelox's clock runs an hour
+// ahead for two minutes (a time source that is wrong), and a relay that
+// follows the same wrong clock is taken meanwhile; its window goes. Once
+// the clock is right again, a relay whose clock was right all along is
+// taken on every new socket, as if nothing had been. The relay that
+// followed the wrong clock is refused until its clock has passed the time
+// it had signed by then.
+func TestRelayWindows_OneRelaysFloorIsNotAnothers(t *testing.T) {
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500} // the true time
+	c.set(3600)                                 // nvelox's clock jumps an hour ahead
+	follower := stRelayedAt(t, "192.0.2.66:4000", c.wall, 1)
+	if !follower.passes(c) || !follower.arrives(&ws, c) {
+		t.Fatal("the header signed by the wrong clock was not taken")
+	}
+	c.pass(int64(relayWindowKeep/time.Second) + 1)
+	stOtherSocket(&ws, c) // its window goes
+	c.pass(59)
+	c.set(-3600) // right again, two minutes after it went wrong
+	if ws.floorOf(follower.ends.Relay) != follower.count.Time {
+		t.Fatalf("the floor of the relay that followed the wrong clock is %d, want %d: the test shows nothing", ws.floorOf(follower.ends.Relay), follower.count.Time)
+	}
+	inStep := netip.MustParseAddr("192.0.2.1")
+	for s := range 2 * 3600 / 30 {
+		// A new socket of a relay in step with the true time.
+		d := stRelayedAt(t, netip.AddrPortFrom(inStep, uint16(10000+s)).String(), c.wall, 7)
+		if !d.passes(c) || !d.arrives(&ws, c) {
+			t.Fatalf("%d s after the clock was right again: a relay whose clock never moved was refused on a new socket (its floor %d, the other relay's %d)",
+				s*30, ws.floorOf(d.ends.Relay), ws.floorOf(follower.ends.Relay))
+		}
+		// The relay that followed: refused until its clock has passed its floor.
+		again := stRelayedAt(t, netip.AddrPortFrom(follower.ends.Relay.Addr(), uint16(20000+s)).String(), c.wall, 7)
+		if want := c.wall > int64(follower.count.Time); !again.passes(c) || again.arrives(&ws, c) != want {
+			t.Fatalf("%d s after the clock was right again: the relay that followed the wrong clock, on a new socket: taken %v, want %v (signed at %d, its floor %d)",
+				s*30, !want, want, c.wall, ws.floorOf(again.ends.Relay))
+		}
+		c.pass(30)
+	}
+	if ws.floor != 0 {
+		t.Fatalf("a shared floor of %d, with two relay addresses", ws.floor)
+	}
+}
+
+// A relay's address is one, whichever form it comes in: a window that went
+// under the IPv4-mapped form leaves its floor for the plain one too.
+func TestRelayWindows_FloorOfAMappedAddress(t *testing.T) {
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	mapped := netip.MustParseAddrPort("[::ffff:192.0.2.1]:4000")
+	w := ws.attach(mapped, c.now())
+	if !w.take(proxy.Count{Counter: 1, Time: stSignedAt, Counted: true}) {
+		t.Fatal("the datagram was not taken")
+	}
+	ws.detach(w, c.now())
+	c.pass(int64(relayWindowKeep/time.Second) + 1)
+	stOtherSocket(&ws, c)
+	if _, ok := ws.m[mapped]; ok {
+		t.Fatal("the window is still there: the test shows nothing")
+	}
+	for _, peer := range []string{"192.0.2.1:4001", "[::ffff:192.0.2.1]:4002"} {
+		if got := ws.floorOf(netip.MustParseAddrPort(peer)); got != stSignedAt {
+			t.Errorf("the floor of %s is %d, want %d, the time its relay's window that went had taken", peer, got, stSignedAt)
+		}
+	}
+	if got := ws.floorOf(netip.MustParseAddrPort("192.0.2.2:4000")); got != 0 {
+		t.Errorf("the floor of another relay is %d, want none", got)
+	}
+}
+
+// The table keeps a floor of its own for relayFloorsMax relay addresses.
+// The windows of addresses past that leave their time in a floor that
+// holds for every address: nothing is forgotten, and the table does not
+// grow with the addresses a holder of the key can send from.
+func TestRelayWindows_FloorsAreBounded(t *testing.T) {
+	var ws relayWindows
+	c := stClocks{wall: stSignedAt, since: 500}
+	addr := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 4000)
+	}
+	const past = 5
+	for i := range relayFloorsMax + past {
+		// The addresses past the bound sign a second later: theirs is the
+		// newest time.
+		at := uint64(c.wall)
+		if i >= relayFloorsMax {
+			at++
+		}
+		w := ws.attach(addr(i), c.now())
+		if !w.take(proxy.Count{Counter: 1, Time: at, Counted: true}) {
+			t.Fatalf("address %d: its datagram was not taken", i)
+		}
+		ws.detach(w, c.now())
+	}
+	c.pass(int64(relayWindowKeep/time.Second) + 1)
+	for range (relayFloorsMax+past)/relayWindowExpireMax + 2 {
+		stOtherSocket(&ws, c)
+	}
+	if len(ws.m) != 1 {
+		t.Fatalf("%d windows left, want the other socket's alone: the test shows nothing", len(ws.m))
+	}
+	if len(ws.floors) != relayFloorsMax {
+		t.Fatalf("%d floors, want %d", len(ws.floors), relayFloorsMax)
+	}
+	if ws.floor != stSignedAt+1 {
+		t.Fatalf("the shared floor is %d, want %d, the newest time of the windows past the bound", ws.floor, stSignedAt+1)
+	}
+	// A copy from an address past the bound, and one from an address within
+	// it, once the clock is set back: both refused.
+	c.set(-(int64(relayWindowKeep/time.Second) + 1))
+	for _, i := range []int{relayFloorsMax + past - 1, 0} {
+		at := uint64(stSignedAt)
+		if i >= relayFloorsMax {
+			at++
+		}
+		w := ws.attach(addr(i), c.now())
+		if w.take(proxy.Count{Counter: 1, Time: at, Counted: true}) {
+			t.Fatalf("address %d: a copy of the header its window that went had taken was taken", i)
+		}
+		ws.detach(w, c.now())
+	}
+}
+
+// The windows that were there when the clocks were set back go on: their
+// sockets' datagrams are taken by their counters, also after a pause of
+// more than relayWindowKeep, with other sessions meanwhile or without. (A
+// window that went in the pause would leave its header's time as the floor
+// of the next, which the relay's set-back clock is not past.)
+func TestRelayWindows_SocketsGoOnAfterTheClocksWereSetBack(t *testing.T) {
+	const relaySocket = "192.0.2.1:4000"
+	for _, others := range []bool{false, true} {
+		var ws relayWindows
+		c := stClocks{wall: stSignedAt, since: 500}
+		if !stRelayedAt(t, relaySocket, c.wall, 1).arrives(&ws, c) {
+			t.Fatal("the datagram was not taken")
+		}
+		c.pass(1)
+		c.set(-3600) // both clocks, the receiver's and the relay's
+		for range int64(relayWindowKeep/time.Second) + 30 {
+			c.pass(1)
+			if others {
+				stOtherSocket(&ws, c)
+			}
+		}
+		if d := stRelayedAt(t, relaySocket, c.wall, 2); !d.passes(c) || !d.arrives(&ws, c) {
+			t.Fatalf("the clocks set back an hour (other sessions meanwhile: %v): after a pause of 90 s, the next datagram of a socket whose window was there was refused (floor %d)",
+				others, ws.floorOf(d.ends.Relay))
+		}
+	}
+}
+
+// A clock set forward and back again takes no window with it
+// (TestRelayWindows_ClockSetForwardAndBack), so it leaves no floor behind
+// either: once the clock is right again, a relay whose clock runs 25 s
+// behind is taken on a new socket.
+func TestRelayWindows_NoFloorFromAClockSetForwardAndBack(t *testing.T) {
+	for _, forward := range []int64{61, 120, 86400} {
+		for stays := int64(1); stays <= 20; stays++ {
+			var ws relayWindows
+			c := stClocks{wall: stSignedAt, since: 500}
+			if !stRelayedAt(t, "192.0.2.1:4000", c.wall, 5).arrives(&ws, c) {
+				t.Fatal("the datagram was not taken")
+			}
+			c.pass(2)
+			c.set(forward)
+			for range stays {
+				c.pass(1)
+				stOtherSocket(&ws, c)
+			}
+			c.set(-forward)
+			c.pass(1)
+			if d := stRelayedAt(t, "192.0.2.2:4000", c.wall-25, 1); !d.passes(c) || !d.arrives(&ws, c) {
+				t.Fatalf("the clock set forward by %d s for %d s and back: a relay whose clock runs 25 s behind was refused on a new socket (floor %d, signed at %d)",
+					forward, stays, ws.floorOf(d.ends.Relay), c.wall-25)
+			}
+			if len(ws.floors) != 0 || ws.floor != 0 {
+				t.Fatalf("the clock set forward by %d s for %d s and back: floors were left behind: %v, shared %d", forward, stays, ws.floors, ws.floor)
+			}
+		}
+	}
+}
+
+// BenchmarkRelayWindowTake: what a relay socket's window does with every
+// datagram's counter, with the header's time (the floor and the newest
+// time) and, as before, the counter alone.
+func BenchmarkRelayWindowTake(b *testing.B) {
+	b.Run("with-time", func(b *testing.B) {
+		var ws relayWindows
+		w := ws.attach(netip.MustParseAddrPort("192.0.2.1:4000"), relayNow())
+		at := uint64(time.Now().Unix())
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if !w.take(proxy.Count{Counter: uint64(i) + 1, Time: at, Counted: true}) {
+				b.Fatal("refused")
+			}
+		}
+	})
+	b.Run("before", func(b *testing.B) {
+		var w proxy.ReplayWindow
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if !w.Take(uint64(i) + 1) {
+				b.Fatal("refused")
+			}
+		}
+	})
 }

@@ -420,7 +420,10 @@ func at(ns int64) relayTime { return relayTime{wall: ns, since: ns} }
 
 // longAgo is the counter c of a header signed long ago: its time holds no
 // window.
-func longAgo(c uint64) proxy.Count { return proxy.Count{Counter: c, Time: 1, Counted: true} }
+func longAgo(c uint64) proxy.Count { return signedAt(c, 1) }
+
+// signedAt is the counter c of a header signed at the unix time at.
+func signedAt(c, at uint64) proxy.Count { return proxy.Count{Counter: c, Time: at, Counted: true} }
 
 // The windows of the relay sockets: kept while a session uses them and for
 // relayWindowKeep after the last one ended, then removed, or begun anew by
@@ -469,17 +472,25 @@ func TestRelayWindows(t *testing.T) {
 	if _, ok := ws.m[a]; ok {
 		t.Fatal("a window unused for more than relayWindowKeep was not removed")
 	}
-	if w4 := ws.attach(a, at(end+keep+1)); w4 == w || !w4.take(longAgo(10)) {
+	w4 := ws.attach(a, at(end+keep+1))
+	if w4 == w || w4.take(longAgo(10)) {
+		t.Fatal("the window made after the removal took a header of the time the removed one had taken: a copy")
+	}
+	if !w4.take(signedAt(10, 2)) {
 		t.Fatal("the next session after the removal does not begin with an empty window")
 	}
 
 	// A window that is not in use while it is waiting: begun anew when a
 	// session comes for it past relayWindowKeep.
 	wb := ws.attach(b, at(end))
-	wb.take(longAgo(77))
+	wb.take(signedAt(77, 2))
 	ws.detach(wb, at(end))
 	wb.ended -= 2 * keep // as if it had waited, without the removal running
-	if again := ws.attach(b, at(end)); again != wb || !again.take(longAgo(77)) {
+	again := ws.attach(b, at(end))
+	if again != wb || again.take(signedAt(77, 2)) {
+		t.Fatal("a window begun anew took a header of the time it had taken before: a copy")
+	}
+	if !again.take(signedAt(77, 3)) {
 		t.Fatal("a window unused for more than relayWindowKeep still holds its counters")
 	}
 

@@ -303,6 +303,11 @@ listeners:
     #   ECMP, direct server return) keep windows of their own: a copy sent to
     #   one that did not see the original passes there once. Where that
     #   matters, reach each receiver by an address of its own.
+    #   A signed header passes within 30 s of nvelox's clock: keep the
+    #   clocks of the relays and of nvelox in step (NTP). If nvelox's clock
+    #   is set back by more than 30 s, a relay whose clock went back with
+    #   it can have its datagrams refused until both clocks have passed the
+    #   time they were set back from; a restart of nvelox ends that.
     # accept_proxy_clock_skew: "1s"
     #   How far a relay's clock may run behind nvelox's: "1s" when not set,
     #   from "0s" to "30s". nvelox keeps the counters it took in memory, so

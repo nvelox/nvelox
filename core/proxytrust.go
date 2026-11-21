@@ -62,6 +62,9 @@ const (
 	// datagram waits for many: each session that ends adds at most one to
 	// remove.
 	relayWindowExpireMax = 64
+	// relayFloorsMax bounds the relay addresses a table keeps a floor of
+	// its own for (relayWindows.floors); the ones past it share one.
+	relayFloorsMax = 4096
 )
 
 // relayTime is a reading of the two clocks the windows go by: the system's
@@ -89,13 +92,19 @@ type relayWindow struct {
 	// took: the window is kept while a header of that time can pass its
 	// time check.
 	latest uint64
+	// floor is the floor of its relay's address (relayWindows.floorOf) as
+	// it was when the window was made, or begun anew: a header that is not
+	// newer may be a copy of one that a window before this one took, and
+	// is refused.
+	floor  uint64
 	queued bool // it has an entry in relayWindows.idle
 }
 
 // take reports whether the header that carries c is new to the window,
-// and notes its counter and its time when it is.
+// and notes its counter and its time when it is. A header no newer than
+// the window's floor is not new.
 func (w *relayWindow) take(c proxy.Count) bool {
-	if !w.counters.Take(c.Counter) {
+	if c.Time <= w.floor || !w.counters.Take(c.Counter) {
 		return false
 	}
 	if c.Time > w.latest {
@@ -132,6 +141,24 @@ func (w *relayWindow) over(now relayTime) bool {
 // that has the key adds one. Not safe for concurrent use.
 type relayWindows struct {
 	m map[netip.AddrPort]*relayWindow
+	// floors: for a relay's address, the newest signed time (unix seconds)
+	// of the headers taken by its windows that have gone, or begun anew.
+	// Their counters are forgotten, so a window of that address made from
+	// then on takes no header that is not newer (relayWindow.floor): a
+	// header is bound to its relay's address, so a copy can only come as
+	// from there. A window goes only when the system's clock is more than
+	// proxy.SignatureWindow past its newest header (relayWindow.over), so
+	// while that clock runs on, a floor is below every header that passes
+	// its time check and refuses nothing. It refuses when the clock has
+	// been set back to a time the relay's windows that went had headers
+	// of: a copy of one of those, and with it what that relay signs by a
+	// clock set back as far, until its clock is past the floor. One
+	// relay's floor is nothing to another's: a relay whose clock was never
+	// set is not refused for one whose clock was.
+	floors map[netip.Addr]uint64
+	// floor is the same for the addresses floors has no room for
+	// (relayFloorsMax): it holds for every address.
+	floor uint64
 	// idle: the windows whose sessions all ended, about in the order the
 	// last one did. A window has one entry at most, however many sessions
 	// end: the list grows with the relay sockets, not with the sessions
@@ -156,14 +183,44 @@ func (t *relayWindows) attach(peer netip.AddrPort, now relayTime) *relayWindow {
 	w := t.m[peer]
 	switch {
 	case w == nil:
-		w = &relayWindow{peer: peer}
+		w = &relayWindow{peer: peer, floor: t.floorOf(peer)}
 		t.m[peer] = w
 	case w.sessions == 0 && w.over(now):
-		w.counters, w.latest = proxy.ReplayWindow{}, 0
+		t.forget(w)
+		w.counters, w.latest, w.floor = proxy.ReplayWindow{}, 0, t.floorOf(peer)
 	}
 	w.sessions++
 	t.expire(now)
 	return w
+}
+
+// floorOf returns the floor of the relay socket peer: its address's, or
+// the shared one where that is higher.
+func (t *relayWindows) floorOf(peer netip.AddrPort) uint64 {
+	return max(t.floors[peer.Addr().Unmap()], t.floor)
+}
+
+// forget notes that the counters w took are about to be forgotten: the
+// newest time of its headers goes into the floor of its relay's address,
+// or into the shared one when the table keeps relayFloorsMax addresses
+// already.
+func (t *relayWindows) forget(w *relayWindow) {
+	if w.latest == 0 {
+		return // it took no header
+	}
+	a := w.peer.Addr().Unmap()
+	f, known := t.floors[a]
+	switch {
+	case known || len(t.floors) < relayFloorsMax:
+		if w.latest > f {
+			if t.floors == nil {
+				t.floors = make(map[netip.Addr]uint64)
+			}
+			t.floors[a] = w.latest
+		}
+	case w.latest > t.floor:
+		t.floor = w.latest
+	}
 }
 
 // detach: a session that used w is over.
@@ -207,6 +264,7 @@ func (t *relayWindows) expire(now relayTime) {
 			w.queued = true
 			t.idle = append(t.idle, e)
 		case t.m[w.peer] == w:
+			t.forget(w)
 			delete(t.m, w.peer)
 		}
 	}
