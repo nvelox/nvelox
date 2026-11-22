@@ -149,27 +149,31 @@ type ServerConfig struct {
 	// and listeners that share a key share its note. Empty (the default):
 	// nothing is noted, and a restart goes by the clock alone
 	// (accept_proxy_clock_skew). The notes hold however nvelox ends, killed
-	// too: they are written before what they are for is taken. Once a second
-	// nvelox writes each key's note 5 s ahead of its clock, whether
-	// datagrams come or not, and takes no datagram signed later than the
-	// notes reach. Such a datagram has its note extended at once, to 5 s
-	// past the time it was signed at (reason signed_past_note in
-	// nvelox_udp_dropped_total; for HTTP/3, signature in
-	// nvelox_proxy_header_rejected_total): one from a relay whose clock runs
-	// more than about 4 s ahead of nvelox's, the first after nvelox's clock
-	// was set forward by as much, and one signed with a key in the moment
-	// after a reload brought it. So keep the relays' clocks within 4 s of
-	// nvelox's (NTP): a relay that runs further ahead loses its first
-	// datagram after every pause of 5 s or more, and all of them if it sends
-	// less often than that. After a restart, a relay's datagrams are refused
-	// until its clock has passed the noted time: after a stop that is the
-	// newest time a datagram was signed at, after a kill 5 s past nvelox's
-	// clock or past that time, whichever is later. With the clocks in step
-	// that is under a second after a stop and up to 6 s after a kill; a
-	// relay whose clock runs behind nvelox's, or behind another relay's,
-	// waits that much longer. When the notes cannot be written (a full disk,
-	// one that hangs, or one so slow that a write takes more than 2 s),
-	// nvelox goes on taking its relays' datagrams, logs it and counts it
+	// too: they are written before what they are for is taken. From the
+	// first datagram a relay signs after a start, nvelox writes each key's
+	// note once a second, 5 s ahead of its clock, whether datagrams come or
+	// not, and it takes no datagram signed later than the notes reach. Such
+	// a datagram has its note extended at once, to 5 s past the time it was
+	// signed at (reason signed_past_note in nvelox_udp_dropped_total; for
+	// HTTP/3, signature in nvelox_proxy_header_rejected_total): the first
+	// datagram a relay signs after each start of nvelox, which its sender
+	// sends again (nvelox does not go by its own clock before a relay has
+	// signed by it, so that a clock that is wrong at a start leaves no
+	// note); one from a relay whose clock runs more than about 4 s ahead of
+	// nvelox's; the first after nvelox's clock was set forward by as much;
+	// and one signed with a key in the moment after a reload brought it. So
+	// keep the relays' clocks within 4 s of nvelox's (NTP): a relay that
+	// runs further ahead loses its first datagram after every pause of 5 s
+	// or more, and all of them if it sends less often than that. After a
+	// restart, a relay's datagrams are refused until its clock has passed
+	// the noted time: after a stop that is the newest time a datagram was
+	// signed at, after a kill 5 s past nvelox's clock or past that time,
+	// whichever is later. With the clocks in step that is under a second
+	// after a stop and up to 6 s after a kill; a relay whose clock runs
+	// behind nvelox's, or behind another relay's, waits that much longer.
+	// When the notes cannot be written (a full disk, one that hangs, or one
+	// so slow that a write takes more than 2 s), nvelox goes on taking its
+	// relays' datagrams, logs it and counts it
 	// (nvelox_state_dir_write_errors_total). What it takes meanwhile, signed
 	// past the last notes written, is in no note: if nvelox stops or is
 	// killed before a write goes through in time, copies of those datagrams
@@ -185,9 +189,9 @@ type ServerConfig struct {
 	// note is ahead of the clock, the relays that sign with its key are
 	// refused until the clock has passed it, restart or not, and the log
 	// says for how long, at the start and at a reload that brings such a
-	// key: after the clock was set back, and where nvelox's clock was ahead
-	// while it ran and nvelox was then killed. A new key ends that. Read at
-	// start: a reload does not move it.
+	// key: after the clock was set back, and where relays signed by clocks
+	// that were ahead. A new key ends that. Read at start: a reload does not
+	// move it.
 	//
 	// (core/replaystate.)
 	StateDir string `yaml:"state_dir,omitempty"`
@@ -467,8 +471,7 @@ type Listener struct {
 	// the host's clock is set: if its clock is ahead at the start and set
 	// right afterwards, the relays' datagrams are refused until the clock
 	// has passed the time it showed at the start, or until nvelox is
-	// stopped and started again. What the start cannot refuse,
-	// server.state_dir does: a
+	// restarted. What the start cannot refuse, server.state_dir does: a
 	// copy signed less than this before the start, one signed by a relay
 	// whose clock runs ahead, and what nvelox took after the time its
 	// clock showed at the start, when that clock was set back before the
