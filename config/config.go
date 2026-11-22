@@ -1486,8 +1486,9 @@ func validate(cfg *Config) error {
 				return fmt.Errorf("listener %s: accept_proxy_clock_skew needs accept_proxy_key_file: only a signed header carries a time", l.Name)
 			}
 			// It is looked at for datagrams only. (An https listener
-			// takes it where its address serves HTTP/3: validateBindGroups.)
-			if l.Protocol == "tcp" || l.Protocol == "http" {
+			// takes it where its address serves HTTP/3: validateBindGroups.
+			// A listener with no protocol is a tcp one.)
+			if l.Protocol == "" || l.Protocol == "tcp" || l.Protocol == "http" {
 				return fmt.Errorf("listener %s: accept_proxy_clock_skew applies to datagrams (udp listeners, and https listeners with http3): a connection's header is bound to its connection", l.Name)
 			}
 		}

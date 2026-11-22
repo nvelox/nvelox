@@ -567,6 +567,23 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 	}
 }
 
+// A listener with no protocol is a tcp listener to every check: also to
+// the one that refuses accept_proxy_clock_skew where no datagram is
+// checked, in a configuration that was not read from a file (Load writes
+// the protocol in; validate must not need it).
+func TestValidation_ClockSkewOnAListenerWithNoProtocol(t *testing.T) {
+	relayed := func(protocol string) Listener {
+		return Listener{Name: "l", Bind: ":9000", Protocol: protocol, Backend: "be",
+			AcceptProxyFrom: []string{"10.0.0.0/8"}, AcceptProxyKeyFile: "/k", AcceptProxyClockSkew: "5s"}
+	}
+	for _, protocol := range []string{"", "tcp"} {
+		wantErr(t, validate(baseCfg(relayed(protocol))), "accept_proxy_clock_skew applies to datagrams")
+	}
+	if err := validate(baseCfg(relayed("udp"))); err != nil {
+		t.Errorf("a udp listener with a clock skew: %v", err)
+	}
+}
+
 // TestStartupWarnings_UDPAddressOnlyTrust: a udp listener that trusts
 // PROXY headers by source address alone warns; a key or interfaces, or a tcp
 // listener, do not.
