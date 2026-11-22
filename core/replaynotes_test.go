@@ -688,10 +688,17 @@ func stNoteTime(wall, since int64) relayTime {
 // fail, and not to end.
 type stNoteStore struct {
 	replayNoteStore
-	mu    sync.Mutex
-	err   error
-	hold  chan struct{}
-	begun chan struct{} // gets one value for each write that begins
+	mu     sync.Mutex
+	err    error
+	hold   chan struct{}
+	begun  chan struct{} // gets one value for each write that begins
+	saves  atomic.Int64  // the writes that began
+	closed atomic.Bool   // the directory was given up
+}
+
+func (s *stNoteStore) Close() error {
+	s.closed.Store(true)
+	return s.replayNoteStore.Close()
 }
 
 func (s *stNoteStore) fail(err error) {
@@ -713,6 +720,7 @@ func (s *stNoteStore) Save(notes []replaystate.Note) error {
 	err, hold := s.err, s.hold
 	s.hold = nil
 	s.mu.Unlock()
+	s.saves.Add(1)
 	if s.begun != nil {
 		s.begun <- struct{}{}
 	}
@@ -963,7 +971,9 @@ func TestReplayNotes_WhenTheyCannotBeWritten(t *testing.T) {
 	}
 
 	// A write that does not end counts as one that failed once it has
-	// taken replayNoteStuck (lowered here), and no longer when it ends.
+	// taken replayNoteStuck (lowered here). When it ends after all, the
+	// file holds its notes, and nvelox goes on counting as unable to
+	// write: only a write that goes through in time ends that.
 	release := st.block()
 	done := make(chan struct{})
 	go func() { n.save(at(2004), false); close(done) }()
@@ -975,19 +985,26 @@ func TestReplayNotes_WhenTheyCannotBeWritten(t *testing.T) {
 	close(release)
 	<-done
 	held("once it ended", 2040+replayNoteAhead, 3)
-	stKicked(n)
-	if take := a.Past(2060); take {
-		t.Fatal("the write ended, and a datagram signed past its note is taken")
+	if take := a.Past(2060); !take || stKicked(n) {
+		t.Fatalf("a write that took too long has ended, a datagram signed past its note: taken %v; want it taken still, and no write asked for", take)
+	}
+	n.save(at(2050), false)
+	held("after a write that went through in time", 2050+replayNoteAhead, 3)
+	if !stKicked(n) {
+		t.Fatal("the first write in time is not followed by one for what was taken during it")
+	}
+	if take := a.Past(2060); take || !stKicked(n) {
+		t.Fatalf("a write went through in time, a datagram signed past its note: taken %v; want it refused, and the notes written at once", take)
 	}
 	// One that does not end, and then fails, is one write that failed.
 	release = st.block()
 	st.fail(errors.New("input/output error"))
 	done = make(chan struct{})
-	go func() { n.save(at(2005), false); close(done) }()
+	go func() { n.save(at(2051), false); close(done) }()
 	waitFor(t, "the second write that does not end to count as failed", func() bool { return failures.Load() == 4 })
 	close(release)
 	<-done
-	held("after a write that did not end and then failed", 2040+replayNoteAhead, 4)
+	held("after a write that did not end and then failed", 2050+replayNoteAhead, 4)
 	if take := a.Past(2070); !take {
 		t.Fatal("after a write that failed, a datagram signed past its note is refused")
 	}
@@ -1112,6 +1129,132 @@ func TestReplayNotes_TheLastWrite(t *testing.T) {
 	<-closed
 	if noted, _ := stNoted(t, dir, sigKeyA); noted != 2002 {
 		t.Fatalf("after the stop the file holds %d, want 2002", noted)
+	}
+}
+
+// A disk that is slow, and not dead: a write of the notes takes longer
+// than replayNoteStuck and goes through. The notes it holds were worked
+// out when it began, and by its end the clock is past them. If nvelox
+// counted as able to write then, it would refuse every datagram signed by
+// the clock until the next write, as slow, was counted out in its turn: a
+// fifth to a third of all relayed traffic for as long as the disk is that
+// slow. It goes on counting as unable, and takes them.
+func TestReplayNotes_AWriteThatTookTooLong(t *testing.T) {
+	dir := stStateDir(t)
+	n, err := openReplayNotes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &stNoteStore{replayNoteStore: n.store}
+	n.store = st
+	n.stuck = 50 * time.Millisecond
+	var failures atomic.Int64
+	n.failed = func() { failures.Add(1) }
+	a := n.of(proxy.KeyIDOf(sigKeyA))
+	stKicked(n)
+	n.save(stNoteTime(6999, 0), false)
+	if a.Noted.Load() != 6999+replayNoteAhead {
+		t.Fatalf("the first notes: datagrams wait for %d", a.Noted.Load())
+	}
+	// The write that begins at 7000 takes until the clock reads 7006.
+	release := st.block()
+	done := make(chan struct{})
+	go func() { n.save(stNoteTime(7000, 1), false); close(done) }()
+	waitFor(t, "the slow write to count as one that cannot be made", func() bool { return failures.Load() == 1 })
+	if take := a.Past(7003 + replayNoteAhead); !take {
+		t.Fatal("while the slow write goes on, a datagram signed past its note is refused")
+	}
+	close(release)
+	<-done
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != 7000+replayNoteAhead || a.Noted.Load() != 7000+replayNoteAhead {
+		t.Fatalf("the slow write went through: the file holds %d and datagrams wait for %d; want %d, the notes as they were when it began", noted, a.Noted.Load(), 7000+replayNoteAhead)
+	}
+	// The clock reads 7006: a datagram signed by it is past the note.
+	if take := a.Past(7006); !take || stKicked(n) {
+		t.Fatalf("after a write that took too long, a datagram signed by the clock, which is past the note by now: taken %v; want it taken (nvelox does not count as able to write for such a write), and no write asked for", take)
+	}
+	if failures.Load() != 1 {
+		t.Fatalf("one slow write: %d counted as failed, want 1", failures.Load())
+	}
+	// A write in time: the notes lead the clock again, and datagrams
+	// wait for them.
+	n.save(stNoteTime(7006, 7), false)
+	if a.Noted.Load() != 7006+replayNoteAhead || failures.Load() != 1 {
+		t.Fatalf("after a write in time: datagrams wait for %d, %d writes counted as failed; want %d and 1", a.Noted.Load(), failures.Load(), 7006+replayNoteAhead)
+	}
+	if take := a.Past(7007 + replayNoteAhead); take {
+		t.Fatal("after a write in time, a datagram signed past its note is taken")
+	}
+	go n.run()
+	n.close()
+}
+
+// A stop comes before another write: with a write asked for and the stop
+// both there, the writer stops.
+func TestReplayNotes_AStopComesBeforeAnotherWrite(t *testing.T) {
+	n, err := openReplayNotes(stStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &stNoteStore{replayNoteStore: n.store}
+	n.store = st
+	a := n.of(proxy.KeyIDOf(sigKeyA))
+	n.save(relayNow(), false)
+	began := st.saves.Load()
+	close(n.stop)
+	for i := range 200 {
+		// Something to write, and a write asked for.
+		a.Newest.Store(uint64(time.Now().Unix()) + 100 + uint64(i))
+		n.kick()
+		n.done = make(chan struct{})
+		n.run()
+	}
+	if got := st.saves.Load() - began; got != 0 {
+		t.Fatalf("stopped, with a write asked for, 200 times: the writer began %d writes; want none", got)
+	}
+	st.Close()
+}
+
+// A stop does not wait for a write that does not end: not for the one the
+// writer is in, and not for its own last one. The directory is given up
+// once that write has ended.
+func TestReplayNotes_AStopDoesNotWaitForAWriteThatDoesNotEnd(t *testing.T) {
+	for _, during := range []string{"the writer's", "the last"} {
+		dir := stStateDir(t)
+		n, err := openReplayNotes(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := &stNoteStore{replayNoteStore: n.store, begun: make(chan struct{}, 16)}
+		n.store = st
+		n.stuck = 100 * time.Millisecond
+		a := n.of(proxy.KeyIDOf(sigKeyA))
+		stKicked(n)
+		n.save(stNoteTime(2000, 0), false)
+		<-st.begun
+		a.Newest.Store(2003)
+		release := st.block()
+		go n.run()
+		if during == "the writer's" {
+			n.kick()
+			<-st.begun // the writer is in a write, which does not end
+		}
+		stopped := make(chan struct{})
+		go func() { n.close(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("%s write does not end, and the stop waits for it", during)
+		}
+		if st.closed.Load() {
+			t.Fatalf("%s write has not ended, and the directory was given up under it", during)
+		}
+		if take := a.Past(1 << 40); take {
+			t.Fatalf("stopped while %s write does not end: a datagram signed past its note is taken", during)
+		}
+		close(release)
+		waitFor(t, "the directory to be given up once the write has ended", st.closed.Load)
 	}
 }
 

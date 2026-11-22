@@ -39,10 +39,13 @@ const (
 	// are.
 	replayNoteAhead = 5
 	// replayNoteStuck: a write that takes longer than this counts as one
-	// that cannot be made (a disk that hangs) until it ends. It is well
-	// below replayNoteAhead less replayNoteEvery, how far the notes are
-	// ahead when a write begins: the datagrams signed by the clock go on
-	// being taken. (replayNotes.stuck; tests lower it.)
+	// that cannot be made (a disk that hangs, or is that slow), whether
+	// it ends or not: the notes it holds are as old as it was long. Only
+	// a write that goes through in less counts as one that was made. Two
+	// writes of that length, one after the other, leave the notes
+	// replayNoteAhead less twice this ahead of the clock at the least: a
+	// datagram signed by the clock is taken while nvelox counts as able
+	// to write. (replayNotes.stuck; tests lower it.)
 	replayNoteStuck = 2 * time.Second
 	// replayNotesUnused bounds the notes kept for keys this process has
 	// not (a key that was taken out stays noted: put back, its old
@@ -90,9 +93,9 @@ type replayNotes struct {
 	lastErr time.Time // when a write that failed was last logged
 	said    bool      // it was logged since the notes were last written
 
-	// failing: the notes cannot be written (the last write failed, or one
-	// has been going on for longer than replayNoteStuck). Datagrams
-	// signed past their note are taken meanwhile.
+	// failing: the notes cannot be written (the last write failed, or
+	// took longer than replayNoteStuck, whether it has ended or not).
+	// Datagrams signed past their note are taken meanwhile.
 	failing atomic.Bool
 	// closed: the last notes are being written. Nothing signed past its
 	// note is taken any more.
@@ -273,9 +276,9 @@ func (n *replayNotes) save(now relayTime, last bool) {
 	}
 	stuck := time.AfterFunc(n.stuck, func() { n.cannot(errReplayNoteStuck) })
 	err := n.store.Save(notes)
-	told := !stuck.Stop()
+	slow := !stuck.Stop()
 	if err != nil {
-		if !told {
+		if !slow {
 			n.cannot(err)
 		}
 		return
@@ -291,6 +294,14 @@ func (n *replayNotes) save(now relayTime, last bool) {
 	}
 	n.inFile = len(notes)
 	n.mu.Unlock()
+	if slow {
+		// It went through, and took so long that it was counted as one
+		// that cannot be made: the notes it holds were worked out when
+		// it began, and the clock may be past them by now. nvelox goes
+		// on counting as unable to write, and taking datagrams signed
+		// past their note, until a write goes through in time.
+		return
+	}
 	if n.failing.Swap(false) {
 		// Said once for each time the failure was: a disk that comes and
 		// goes fills no log.
@@ -340,17 +351,36 @@ func (n *replayNotes) run() {
 		case <-t.C:
 		case <-n.wake:
 		}
+		// A stop comes before another write: where writes are slow, the
+		// stop does not wait for one more of them.
+		select {
+		case <-n.stop:
+			return
+		default:
+		}
 		n.save(relayNow(), false)
 	}
 }
 
 // close writes the times as they are and gives the directory up. The
 // listeners that take datagrams have stopped by now; a datagram that
-// came all the same is taken only where the last notes hold it.
+// came all the same is taken only where the last notes hold it. A write
+// that does not end is not waited for longer than replayNoteStuck, the
+// one the writer is in or the last one: nvelox stops, and the file stays
+// as the last write that went through left it.
 func (n *replayNotes) close() {
 	close(n.stop)
-	<-n.done
 	n.closed.Store(true)
+	select {
+	case <-n.done:
+	case <-time.After(n.stuck):
+		logging.Error("[PROXY] server.state_dir: a write of the notes does not end; nvelox stops without its last notes (the file holds those of the last write that went through)")
+		go func() {
+			<-n.done
+			n.store.Close()
+		}()
+		return
+	}
 	n.mu.Lock()
 	for _, e := range n.m {
 		if last := max(e.floor, e.newest.Load()); last < e.noted.Load() {
@@ -358,8 +388,17 @@ func (n *replayNotes) close() {
 		}
 	}
 	n.mu.Unlock()
-	n.save(relayNow(), true)
-	n.store.Close()
+	written := make(chan struct{})
+	go func() {
+		n.save(relayNow(), true)
+		n.store.Close()
+		close(written)
+	}()
+	select {
+	case <-written:
+	case <-time.After(n.stuck):
+		logging.Error("[PROXY] server.state_dir: the last write of the notes does not end; nvelox stops without waiting for it")
+	}
 }
 
 // relayedDatagrams returns which of listeners take datagrams from relays:
