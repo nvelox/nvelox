@@ -12,8 +12,10 @@ package httpproxy
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -426,5 +428,66 @@ func TestH3Pins_ClocksAndSignedTimeReachThePin(t *testing.T) {
 	pins.sweep(late)
 	if _, kept := pins.pins[relay]; !kept {
 		t.Error("a loop: the pin went 61 s later by the loop's clock, the system's clock unmoved: its header can pass its time check still")
+	}
+}
+
+// With server.state_dir, both HTTP/3 paths hold a relay's datagram to the
+// note of its key (proxy.KeyNote): one signed past what the note holds is
+// dropped as "signature", with the note as the cause; it leaves no pin,
+// does not count as taken, and has the note asked for. Once the note
+// reaches its time the same datagram is taken, and counts.
+func TestH3Relay_ADatagramWaitsForItsNote(t *testing.T) {
+	relay := netip.MustParseAddrPort("127.0.0.61:7000")
+	pki := newCAPKI(t, "h3-relay-note-ca")
+	site := h3RelaySite(t, pki, "127.0.0.0/8", nil)
+	h := fastHost{startGroup(t, freeAddr(t), site)}
+	const loopClock = 7_000_000_000
+	for _, path := range []string{"the quic-go path", "a loop"} {
+		now := time.Now()
+		var newest, held, asked atomic.Uint64
+		held.Store(uint64(now.Unix()) + 5)
+		tr := proxy.NewTrust([]string{"127.0.0.0/8"}, [][]byte{h3RelayKey})
+		tr.SetNotes(func(proxy.KeyID) proxy.KeyNote {
+			return proxy.KeyNote{Newest: &newest, Noted: &held, Past: func(signed uint64) bool {
+				asked.Store(signed)
+				return false
+			}}
+		})
+		c := newH3RelayConn(nil, nil)
+		var state any
+		// take hands a relay's datagram to the path: whether it was
+		// taken, why not, and the newest time its relay socket's pin
+		// holds (0: no pin).
+		take := func(signed int64, counter uint64) (taken bool, reason string, cause error, pinned uint64) {
+			d := h3Relayed(t, relay, "203.0.113.9:4321", signed, counter)
+			if path == "a loop" {
+				_, _, taken = h.relayedAt(&state, tr, relay, web.DestAt(h3ClockServer), d, h3Time{wall: now.UnixNano(), since: loopClock})
+				if pins, ok := state.(*h3Pins); ok {
+					pinned = pins.pins[relay].latest
+				}
+				return taken, "", nil, pinned
+			}
+			_, reason, cause = c.relayed(tr, relay, h3ClockServer, d)
+			return reason == "", reason, cause, c.pins[relay].latest
+		}
+		ahead, inStep := now.Unix()+20, now.Unix()
+		taken, reason, cause, pinned := take(ahead, 5)
+		if taken || pinned != 0 {
+			t.Fatalf("%s: a datagram signed 20 s ahead, 15 s past what the note holds: taken %v, its pin holds %d; want it dropped, and no pin", path, taken, pinned)
+		}
+		if path != "a loop" && (reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedPastNote)) {
+			t.Fatalf("%s: it was dropped as %q (%v); want as %q, for the note", path, reason, cause, proxy.RefusedSignature)
+		}
+		if asked.Load() != uint64(ahead) || newest.Load() != 0 {
+			t.Fatalf("%s: after it the note was asked for the time %d, and the newest time taken is %d; want %d asked for, and nothing taken", path, asked.Load(), newest.Load(), ahead)
+		}
+		if taken, _, _, _ := take(inStep, 6); !taken || newest.Load() != uint64(inStep) {
+			t.Fatalf("%s: a datagram signed by the clock: taken %v, the newest time taken %d; want it taken and noted", path, taken, newest.Load())
+		}
+		// The note reaches the time: the datagram that waited is taken.
+		held.Store(uint64(ahead) + 5)
+		if taken, _, _, pinned := take(ahead, 5); !taken || pinned != uint64(ahead) || newest.Load() != uint64(ahead) {
+			t.Fatalf("%s: the datagram again, once the note holds its time: taken %v, its pin holds %d, the newest time taken %d; want it taken, pinned and noted at %d", path, taken, pinned, newest.Load(), ahead)
+		}
 	}
 }
