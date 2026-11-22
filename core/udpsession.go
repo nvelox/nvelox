@@ -61,8 +61,8 @@ const (
 	// A trusted relay's datagram signed later than the note in
 	// server.state_dir reaches for its key. The note is kept ahead of the
 	// clock, so that a nvelox that is killed leaves a note for whatever
-	// it took; a datagram signed past it is not taken, the note is
-	// extended at once, and the relay's next datagram passes.
+	// it took; a datagram signed past it is not taken, and the note is
+	// extended at once, to 5 s past the time it was signed at.
 	udpDropPastNote = "signed_past_note"
 	// The backend wants the PROXY v2 header with every datagram
 	// (send_proxy_v2), and a datagram never goes to it without one: where
@@ -223,7 +223,7 @@ var udpDropText = map[string]string{
 	udpDropBadSignature:  "datagrams from a trusted relay without a valid header signature",
 	udpDropReplayed:      "datagrams from a trusted relay whose header's counter its socket sent before, or is older than its window, or whose time is as old as a window that has gone (a copy; or, after the clocks were set back, what the relay signs until its clock has passed the time it was set back from)",
 	udpDropBeforeStart:   "datagrams from a trusted relay signed before nvelox started, or no later than the newest one taken before it (a copy of an earlier one; a relay whose clock runs behind: accept_proxy_clock_skew; or nvelox's clock was set back: until it has passed that time, the way to take the relays' datagrams is a new key)",
-	udpDropPastNote:      "datagrams from a trusted relay signed past the time noted in server.state_dir so far (the note is extended at once and the relay's next datagram passes: a relay whose clock runs ahead of nvelox's; the first datagram after the clock was set forward, or with a new key)",
+	udpDropPastNote:      "datagrams from a trusted relay signed past the time noted in server.state_dir so far (the note is extended at once, to 5 s past such a datagram's time: a relay whose clock runs more than 4 s ahead of nvelox's, whose clock is to be set; the first datagram after nvelox's clock was set forward, or with a new key)",
 
 	udpDropNoBackendHeader: "sessions refused: their backend wants the PROXY v2 header (send_proxy_v2), which cannot be built for the client",
 	udpDropHeaderChanged:   "sessions ended: a reload changed send_proxy_v2 of their backend",

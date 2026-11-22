@@ -103,9 +103,9 @@ var (
 	// note that is to outlive this receiver reaches for the header's key
 	// (KeyNote.Noted, server.state_dir). Taken now, it would be in no note
 	// if the receiver were killed before the next one is written. The
-	// note is extended at once (KeyNote.Past): the relay's next datagram
-	// passes.
-	ErrSignedPastNote = errors.New("PROXY header was signed past the time noted in server.state_dir so far: the note is extended at once, and the next datagram passes (a relay whose clock runs ahead of this receiver's; the first datagram after the clock was set forward, or with a new key)")
+	// note is extended at once, to past the header's time (KeyNote.Past):
+	// a datagram the relay signs within that passes.
+	ErrSignedPastNote = errors.New("PROXY header was signed past the time noted in server.state_dir so far: the note is extended at once, to 5 s past this header's time (a relay whose clock runs more than 4 s ahead of this receiver's: set its clock; the first datagram after the clock was set forward, or with a new key)")
 )
 
 // Ends are the two ends of the connection, or of the datagram, that carries

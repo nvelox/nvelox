@@ -13,15 +13,16 @@
 // The notes are one small file in a directory of nvelox's own. Whoever
 // can write that directory, or put another in its place, can take the
 // notes away (copies pass again, as without them) or put in notes that
-// refuse every relay. So the directory, and every directory above it, must
-// be the user's that nvelox runs as or root's, and writable by nobody else
-// (a directory that everyone may write but only an entry's owner may
-// rename, as /tmp, may be above it): Open refuses any other. The
-// directory is then held open, and everything is done in it, not under
-// its name: a name that is given to another directory later changes
-// nothing. A lock on a second file keeps two nvelox from writing one
-// directory. The file is written whole, to a new name that is then renamed
-// over it, so a crash leaves the old notes or the new ones.
+// refuse every relay. So the directory, and every directory on the way to
+// it, through every link, must be the user's that nvelox runs as or
+// root's, and writable by nobody else (a directory that everyone may write
+// but only an entry's owner may rename, as /tmp, may be on the way): Open
+// refuses any other. The directory is then held open, and everything is
+// done in it, not under its name: a name that is given to another
+// directory later changes nothing. A lock on a second file keeps two
+// nvelox from writing one directory. The file is written whole, to a new
+// name that is then renamed over it, so a crash leaves the old notes or
+// the new ones.
 package replaystate
 
 import (
