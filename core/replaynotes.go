@@ -206,17 +206,26 @@ func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration)
 }
 
 // lead returns the time (unix seconds) the notes are kept ahead of at
-// now: the system's clock. A clock that was set forward is followed only
-// once asked says that a relay's datagram, signed past a note, was
-// refused: relays do sign by that time. Until then the time goes on from
-// the last reading, at the pace of the time since the process began. A
-// clock that jumps ahead and is set right again so leaves no note for a
-// time nothing was signed at: after a kill, such a note would refuse the
-// relays until the clock had passed it. The caller holds mu.
-func (n *replayNotes) lead(now relayTime, asked bool) uint64 {
+// now: the system's clock, as far as it can be gone by. Set back, it is
+// followed at once. Set forward, it is followed only as far as a relay's
+// datagram was signed: asked is the newest time one was refused for (0:
+// none since the last write), and relays do sign by that time. Until then
+// the time goes on from the last reading, at the pace of the time since
+// the process began. A clock that jumps ahead and is set right again so
+// leaves no note for a time no relay signed at: after a kill, such a note
+// would refuse the relays until the clock had passed it. The caller holds
+// mu.
+func (n *replayNotes) lead(now relayTime, asked uint64) uint64 {
 	run := n.clock.wall + (now.since - n.clock.since)
-	if now.wall < run || asked {
+	switch {
+	case now.wall < run:
 		n.clock, run = now, now.wall
+	case asked != 0:
+		// A relay signed in the second asked: its clock read less than
+		// a second past it.
+		if to := min(now.wall, int64(asked+1)*int64(time.Second)); to > run {
+			n.clock, run = relayTime{wall: to, since: now.since}, to
+		}
 	}
 	return uint64(max(run, 0) / int64(time.Second))
 }
@@ -245,7 +254,13 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 	}
 	var clock uint64
 	if !last {
-		clock = n.lead(now, n.asked.Swap(false))
+		var asked uint64
+		if n.asked.Swap(false) {
+			for _, e := range n.m {
+				asked = max(asked, e.wanted.Load())
+			}
+		}
+		clock = n.lead(now, asked)
 	}
 	out = make([]replaystate.Note, 0, len(n.m))
 	for id, e := range n.m {

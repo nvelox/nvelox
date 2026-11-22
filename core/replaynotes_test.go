@@ -881,13 +881,13 @@ func TestReplayNotes(t *testing.T) {
 }
 
 // The clock the notes are kept ahead of is the system's, with one
-// difference. Set forward, it is followed only once a relay's datagram,
-// signed past its note, shows that relays sign by the new time: until
-// then the notes go on at the pace of the process's own clock. A clock
-// that jumps ahead by mistake, and is set right again, so leaves no note
-// for a time nothing was signed at (after a kill, such a note would refuse
-// the relays until the clock had passed it). Set back, it is followed at
-// once, and the notes stay where they are until it has passed them.
+// difference. Set forward, it is followed only as far as a relay's
+// datagram, refused for its note, was signed: until then the notes go on
+// at the pace of the process's own clock. A clock that jumps ahead by
+// mistake, and is set right again, so leaves no note for a time no relay
+// signed at (after a kill, such a note would refuse the relays until the
+// clock had passed it). Set back, it is followed at once, and the notes
+// stay where they are until it has passed them.
 func TestReplayNotes_TheClockTheNotesGoBy(t *testing.T) {
 	n, err := openReplayNotes(stStateDir(t))
 	if err != nil {
@@ -915,6 +915,17 @@ func TestReplayNotes_TheClockTheNotesGoBy(t *testing.T) {
 	noted("ten seconds later by both clocks", 9010, 117, 9010+replayNoteAhead)
 	noted("the clock set back", 8000, 118, 9010+replayNoteAhead)
 	noted("a second after the clock has passed the note's own time again", 9011, 1129, 9011+replayNoteAhead)
+	// The clock 30 s ahead of the right time, and a relay that runs 6 s
+	// ahead of the right time: its datagram is within the 30 s of a
+	// signature, and past the note. The notes follow as far as it was
+	// signed, a second and replayNoteAhead past it: not to the clock,
+	// which would be 35 s past the right time.
+	noted("the system's clock 30 s ahead, before a relay signed past the note", 9012+30, 1130, 9012+replayNoteAhead)
+	if take := k.Past(9018); take {
+		t.Fatal("a datagram signed 6 s ahead of the right time, past the note: taken")
+	}
+	noted("once a relay's datagram was signed 6 s ahead of the right time", 9012+30, 1130, 9018+1+replayNoteAhead)
+	noted("the clock set right again", 9013, 1131, 9018+1+replayNoteAhead)
 	go n.run()
 	n.close()
 }
