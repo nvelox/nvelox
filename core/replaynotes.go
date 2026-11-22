@@ -107,9 +107,9 @@ type replayNotes struct {
 	// closed: the last notes are being written. Nothing signed past its
 	// note is taken any more.
 	closed atomic.Bool
-	// asked: a datagram signed past its note was refused since the last
-	// write.
-	asked atomic.Bool
+	// asked is the newest signed time a datagram was refused for since
+	// the last write (0: none was).
+	asked atomic.Uint64
 	// wake has the notes written now, not at the next turn.
 	wake chan struct{}
 	// stuck is replayNoteStuck.
@@ -211,15 +211,20 @@ func (n *replayNotes) past(e *replayNote) func(signed uint64) bool {
 		if n.failing.Load() {
 			return true
 		}
-		for {
-			cur := e.wanted.Load()
-			if signed <= cur || e.wanted.CompareAndSwap(cur, signed) {
-				break
-			}
-		}
-		n.asked.Store(true)
+		raiseNote(&e.wanted, signed)
+		raiseNote(&n.asked, signed)
 		n.kick()
 		return false
+	}
+}
+
+// raiseNote makes *a at least to.
+func raiseNote(a *atomic.Uint64, to uint64) {
+	for {
+		cur := a.Load()
+		if to <= cur || a.CompareAndSwap(cur, to) {
+			return
+		}
 	}
 }
 
@@ -242,7 +247,8 @@ func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration)
 // lead returns the time (unix seconds) the notes are kept ahead of at
 // now, 0 while there is none: the system's clock, as far as it can be
 // gone by. asked is the newest time a relay's datagram was refused for
-// its note (0: none since the last write): relays do sign by that time.
+// its note since the last write (0: none was): relays do sign by that
+// time.
 //
 // The clock counts for nothing until a relay's datagram was signed by it.
 // A nvelox that starts with its clock ahead so leaves no note for a time
@@ -298,13 +304,7 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 	}
 	var clock uint64
 	if !last {
-		var asked uint64
-		if n.asked.Swap(false) {
-			for _, e := range n.m {
-				asked = max(asked, e.wanted.Load())
-			}
-		}
-		clock = n.lead(now, asked)
+		clock = n.lead(now, n.asked.Swap(0))
 	}
 	out = make([]replaystate.Note, 0, len(n.m))
 	for id, e := range n.m {

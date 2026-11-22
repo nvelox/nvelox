@@ -1351,6 +1351,39 @@ func TestReplayNotes_TheClockTheNotesGoBy(t *testing.T) {
 	noted("the clock set right again", 9013, 1131, 9018+1+replayNoteAhead)
 	go n.run()
 	n.close()
+
+	// It is followed as far as the datagram that asks was signed: not as
+	// far as the newest time any datagram ever asked for, with any key.
+	n, err = openReplayNotes(stStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := n.of(proxy.KeyIDOf(sigKeyA)), n.of(proxy.KeyIDOf(sigKeyB))
+	stFirstDatagram(t, n, first, 5000)
+	n.save(stNoteTime(5000, 0), false)
+	// With the first key, a relay 30 s ahead once asked for 5030.
+	if take := first.Past(5030); take {
+		t.Fatal("a datagram signed 30 s ahead, past its note: taken")
+	}
+	n.save(stNoteTime(5000, 0), false)
+	if first.Noted.Load() != 5030+replayNoteAhead || second.Noted.Load() != 5000+replayNoteAhead {
+		t.Fatalf("after a datagram of 5030 asked with the first key: the notes are %d and %d", first.Noted.Load(), second.Noted.Load())
+	}
+	// Ten seconds on the clock reads 35 s ahead of the right time, 5010,
+	// and a relay 6 s ahead of the right time signs with the second key.
+	n.save(stNoteTime(5010+35, 10), false)
+	if second.Noted.Load() != 5010+replayNoteAhead {
+		t.Fatalf("the clock 35 s ahead and no datagram signed by it: the second key's note is %d, want %d", second.Noted.Load(), 5010+replayNoteAhead)
+	}
+	if take := second.Past(5016); take {
+		t.Fatal("a datagram signed 6 s ahead of the right time, past its note: taken")
+	}
+	n.save(stNoteTime(5010+35, 10), false)
+	if second.Noted.Load() != 5016+1+replayNoteAhead {
+		t.Fatalf("a datagram signed at 5016 asked with the second key: its note is %d; want %d, a second and %d past it (5030, which the first key's relay once asked for, is nothing to it)", second.Noted.Load(), 5016+1+replayNoteAhead, replayNoteAhead)
+	}
+	go n.run()
+	n.close()
 }
 
 // While the notes cannot be written (a write fails, or does not end),
