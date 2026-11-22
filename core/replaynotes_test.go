@@ -733,10 +733,11 @@ func udpTestReplayState_WhenTheNotesCannotBeWritten(t *testing.T) {
 }
 
 // The trusts that datagrams from relays are checked with, and so the keys
-// that are noted: those of the udp listeners that run, and of every https
+// that are noted: those of the udp listeners that run, and of every
 // listener of an address that has had http3 set since the start. A reload
 // neither starts nor stops HTTP/3 on an address: one that had it may
-// still serve it when the configuration in force no longer says so.
+// still serve it when the configuration in force no longer says so, or
+// makes its listener an http one.
 func TestRelayTrusts(t *testing.T) {
 	trusted := func(name, protocol, addr string, http3 bool) *ListenerConfig {
 		return &ListenerConfig{Name: name, Protocol: protocol, Addr: addr, HTTP3: http3, rangeSize: 1,
@@ -760,18 +761,19 @@ func TestRelayTrusts(t *testing.T) {
 		trusted("https without http3", "https", "127.0.0.1:8443", false),
 		trusted("first site of an http3 address", "https", "127.0.0.1:9443", false),
 		trusted("the site that has http3", "https", "127.0.0.1:9443", true),
-		trusted("http on a port an https address has", "http", "127.0.0.1:9443", false),
+		trusted("another http3 address", "https", "127.0.0.1:9444", true),
 		{Name: "udp without relays", Protocol: "udp", Addr: "127.0.0.1:5302"},
 	}
 	e := NewEngine(&config.Config{})
 	e.beginTrust(start)
-	if got, want := names(e, start), "udp, range, first site of an http3 address, the site that has http3"; got != want {
+	if got, want := names(e, start), "udp, range, first site of an http3 address, the site that has http3, another http3 address"; got != want {
 		t.Fatalf("at the start, the listeners whose trusts note: %s; want %s", got, want)
 	}
 	// The udp listeners run with the trusts they started with. A reload
 	// reads the configuration again: its udp listeners are others, with
-	// trusts of their own that check no datagram, and it takes http3 off
-	// the address that had it.
+	// trusts of their own that check no datagram. It takes http3 off one
+	// address that had it, and makes the listener of the other an http
+	// one; both addresses go on serving HTTP/3 until the restart.
 	e.l4Running = map[string]*ListenerConfig{}
 	for _, l := range start {
 		if l.Protocol == "udp" || l.Protocol == "tcp" {
@@ -780,19 +782,30 @@ func TestRelayTrusts(t *testing.T) {
 	}
 	reloaded := []*ListenerConfig{
 		trusted("udp", "udp", "127.0.0.1:5300", false),
+		trusted("a udp listener the reload brings, which does not run", "udp", "127.0.0.1:5303", false),
+		trusted("http", "http", "127.0.0.1:8080", false),
 		trusted("https without http3", "https", "127.0.0.1:8443", false),
 		trusted("first site of an http3 address", "https", "127.0.0.1:9443", false),
 		trusted("the site that had http3", "https", "127.0.0.1:9443", false),
+		trusted("the http3 address made an http one", "http", "127.0.0.1:9444", false),
 	}
 	e.beginTrust(reloaded)
 	got := e.relayTrusts(reloaded)
-	if names := names(e, reloaded); names != "range, udp, first site of an http3 address, the site that had http3" {
-		t.Fatalf("after a reload that took http3 off its address, the listeners whose trusts note: %s; want the two udp listeners that run, and both sites of the address that had http3", names)
+	if names := names(e, reloaded); names != "range, udp, first site of an http3 address, the site that had http3, the http3 address made an http one" {
+		t.Fatalf("after a reload that took http3 off its addresses, the listeners whose trusts note: %s; want the two udp listeners that run, and every listener of the two addresses that had http3", names)
 	}
 	for _, rt := range got {
 		if rt.name == "udp" && rt.trust != start[0].proxyTrust.shared() {
 			t.Fatal("after a reload, the trust that notes for the udp listener is the one the reload read, not the one that runs")
 		}
+	}
+	// An engine that started without a udp listener has none that runs:
+	// one that a reload names does not run either, and notes nothing.
+	none := NewEngine(&config.Config{})
+	none.beginTrust(nil)
+	none.l4Running = map[string]*ListenerConfig{}
+	if names := names(none, reloaded); strings.Contains(names, "udp") {
+		t.Fatalf("an engine that started without a udp listener, after a reload that names two: the listeners whose trusts note: %q; want no udp listener among them", names)
 	}
 }
 
@@ -832,9 +845,9 @@ func TestReplayState_AnAddressThatHadHTTP3KeepsItsNotes(t *testing.T) {
 		_, err = trust().VerifyFromAt(h, d[consumed:], true, ends, now)
 		return signed, err
 	}
-	signed, err := ahead(20)
+	signed, err := ahead(10)
 	if !errors.Is(err, proxy.ErrSignedPastNote) {
-		t.Fatalf("http3 on, a datagram signed 20 s ahead: %v; want it to wait for its note", err)
+		t.Fatalf("http3 on, a datagram signed 10 s ahead: %v; want it to wait for its note", err)
 	}
 	stNoteReaches(t, e, dir, sigKeyA, signed)
 
@@ -845,9 +858,27 @@ func TestReplayState_AnAddressThatHadHTTP3KeepsItsNotes(t *testing.T) {
 	if trust() == before {
 		t.Fatal("the reload left the address its trust: the test shows nothing")
 	}
+	signed, err = ahead(20)
+	if !errors.Is(err, proxy.ErrSignedPastNote) {
+		t.Fatalf("http3 taken off by a reload, a datagram signed 20 s ahead, checked with the trust the address has now: %v; want it to wait for its note as before the reload", err)
+	}
+	stNoteReaches(t, e, dir, sigKeyA, signed)
+
+	// A second reload makes the address's listener an http one. Its
+	// HTTP/3 socket goes on, and asks the address's first site for its
+	// trust as before.
+	plain := mk(false)
+	plain.Listeners[0].Protocol, plain.Listeners[0].TLS = "http", config.TLSConfig{}
+	before = trust()
+	if err := e.Reload(plain); err != nil {
+		t.Fatal(err)
+	}
+	if trust() == before {
+		t.Fatal("the second reload left the address its trust: the test shows nothing")
+	}
 	signed, err = ahead(29)
 	if !errors.Is(err, proxy.ErrSignedPastNote) {
-		t.Fatalf("http3 taken off by a reload, a datagram signed 29 s ahead, checked with the trust the address has now: %v; want it to wait for its note as before the reload", err)
+		t.Fatalf("the address's listener made an http one by a reload, a datagram signed 29 s ahead, checked with the trust the address has now: %v; want it to wait for its note still", err)
 	}
 	stNoteReaches(t, e, dir, sigKeyA, signed)
 }

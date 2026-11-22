@@ -481,9 +481,11 @@ type relayTrust struct {
 // relayTrusts returns the trusts that datagrams from relays are checked
 // with, listeners being the configuration in force: those of the udp
 // listeners that run, which keep the trust they started with whatever a
-// reload reads, and those of the https listeners of every address that
-// has had http3 set since the engine started (h3Addrs). Only their keys
-// are noted: a connection's header has no window to have lost.
+// reload reads, and those of the http and https listeners of every
+// address that has had http3 set since the engine started (h3Addrs): its
+// HTTP/3 socket goes on, and asks the address's first site for its trust,
+// whatever a reload makes of the sites. Only their keys are noted: a
+// connection's header has no window to have lost.
 func (e *Engine) relayTrusts(listeners []*ListenerConfig) []relayTrust {
 	var out []relayTrust
 	seen := make(map[*proxy.Trust]bool)
@@ -500,7 +502,9 @@ func (e *Engine) relayTrusts(listeners []*ListenerConfig) []relayTrust {
 		out = append(out, relayTrust{t, name})
 	}
 	udp := listeners
-	if len(e.l4Running) > 0 {
+	if e.l4Running != nil {
+		// The engine has started: the udp listeners that run are the
+		// ones it started with, and no reload adds one.
 		udp = make([]*ListenerConfig, 0, len(e.l4Running))
 		for _, l := range e.l4Running {
 			udp = append(udp, l)
@@ -513,7 +517,7 @@ func (e *Engine) relayTrusts(listeners []*ListenerConfig) []relayTrust {
 		}
 	}
 	for _, l := range listeners {
-		if l.Protocol == "https" && e.h3Addrs[l.Addr] {
+		if (l.Protocol == "https" || l.Protocol == "http") && e.h3Addrs[l.Addr] {
 			add(l)
 		}
 	}
