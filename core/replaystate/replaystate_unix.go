@@ -18,28 +18,18 @@ import (
 // under the open directory, not under its name.
 type directory struct{ f *os.File }
 
-// openDir opens dir once it, and every directory above it, is known to be
-// nvelox's own to rely on (checkPath), and checks the directory that was
-// opened: it must be the user's that nvelox runs as, or root's, and its
-// group and others must not be able to write it.
+// openDir opens dir once it, and every directory on the way to it, is
+// known to be nvelox's own to rely on (way), and checks the directory that
+// was opened: it must be the user's that nvelox runs as, or root's, and
+// its group and others must not be able to write it.
 func openDir(dir string) (directory, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return directory{}, err
 	}
-	// The name as it is given, and the place it leads to when a link is
-	// on the way: both ways there must be safe.
-	if err := checkPath(abs); err != nil {
-		return directory{}, err
-	}
-	real, err := filepath.EvalSymlinks(abs)
+	real, err := way(abs)
 	if err != nil {
 		return directory{}, err
-	}
-	if real != abs {
-		if err := checkPath(real); err != nil {
-			return directory{}, err
-		}
 	}
 	fd, err := unix.Open(real, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -72,48 +62,80 @@ func lookDir(dir string) (directory, error) {
 	return directory{os.NewFile(uintptr(fd), dir)}, nil
 }
 
-// checkPath refuses the path abs (from the root, a directory) when
-// someone other than root and the user nvelox runs as could put another
-// directory in the place of one on the way: every directory above the last
-// must be root's or that user's, and writable by nobody else. A directory
-// that everyone may write but in which only an entry's owner may rename it
-// (sticky, as /tmp) is taken when the entry gone through is root's or that
-// user's.
-func checkPath(abs string) error {
+// maxLinks is how many links the way to the state directory may lead
+// through (the system's own limit is 40).
+const maxLinks = 40
+
+// way follows the path abs (from the root) to the directory it names, as
+// the system does, and returns that directory's path without links. It
+// refuses the path when someone other than root and the user nvelox runs
+// as could put another directory in the place of one on the way: every
+// directory gone through must be root's or that user's and writable by
+// nobody else, the one a link lies in as much as the ones above the place
+// it leads to, however many links follow one another. A directory that
+// everyone may write but in which only an entry's owner may rename it
+// (sticky, as /tmp) is gone through when the entry taken in it is root's
+// or that user's.
+func way(abs string) (string, error) {
 	euid := uint32(os.Geteuid())
 	ours := func(uid uint32) bool { return uid == 0 || uid == euid }
-	above := string(filepath.Separator)
-	for _, name := range strings.Split(strings.Trim(filepath.Clean(abs), string(filepath.Separator)), string(filepath.Separator)) {
-		if name == "" {
+	sep := string(filepath.Separator)
+	// at is the directory reached so far, a path without links; rest are
+	// the names still to go.
+	at, rest := sep, strings.Split(abs, sep)
+	for links := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			at = filepath.Dir(at)
 			continue
 		}
-		fi, err := os.Stat(above)
+		fi, err := os.Stat(at)
 		if err != nil {
-			return err
+			return "", err
 		}
 		uid, _ := owner(fi)
 		open := fi.Mode().Perm()&0o022 != 0
 		switch {
 		case !ours(uid):
-			return fmt.Errorf("%s, a directory above %s, belongs to user %d, not to the user nvelox runs as (%d) or to root: its owner can put another directory in the notes' place", above, abs, uid, euid)
+			return "", fmt.Errorf("%s, a directory above %s, belongs to user %d, not to the user nvelox runs as (%d) or to root: its owner can put another directory in the notes' place", at, abs, uid, euid)
 		case open && fi.Mode()&os.ModeSticky == 0:
-			return fmt.Errorf("%s, a directory above %s, has mode %#o: its group or others can write it, and with it put another directory in the notes' place", above, abs, fi.Mode().Perm())
+			return "", fmt.Errorf("%s, a directory above %s, has mode %#o: its group or others can write it, and with it put another directory in the notes' place", at, abs, fi.Mode().Perm())
 		}
-		next := filepath.Join(above, name)
+		next := filepath.Join(at, name)
+		li, err := os.Lstat(next)
+		if err != nil {
+			return "", err
+		}
 		if open {
 			// Sticky: others may make entries here, and only an entry's
 			// owner may rename it.
-			li, err := os.Lstat(next)
-			if err != nil {
-				return err
-			}
 			if uid, _ := owner(li); !ours(uid) {
-				return fmt.Errorf("%s lies in %s, which everyone may write, and belongs to user %d, not to the user nvelox runs as (%d) or to root", next, above, uid, euid)
+				return "", fmt.Errorf("%s lies in %s, which everyone may write, and belongs to user %d, not to the user nvelox runs as (%d) or to root", next, at, uid, euid)
 			}
 		}
-		above = next
+		if li.Mode()&os.ModeSymlink == 0 {
+			at = next
+			continue
+		}
+		// A link: the way goes on where it points, from the directory it
+		// lies in, or from the root.
+		if links++; links > maxLinks {
+			return "", fmt.Errorf("%s leads through more than %d links", abs, maxLinks)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			at = sep
+		}
+		rest = append(strings.Split(target, sep), rest...)
 	}
-	return nil
+	return at, nil
 }
 
 func owner(fi os.FileInfo) (uid uint32, ok bool) {

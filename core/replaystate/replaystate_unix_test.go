@@ -313,6 +313,51 @@ func TestStore_TheDirectoriesAbove(t *testing.T) {
 	} else {
 		s.Close()
 	}
+	// A link that leads to a second link: the directory the second one
+	// lies in is on the way as well. Whoever can write it can point the
+	// second link at another directory.
+	between := mk("between")
+	second := filepath.Join(between, "state")
+	if err := os.Symlink(target, second); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(mk("safe-too"), "state")
+	if err := os.Symlink(second, first); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err := Open(first); err != nil {
+		t.Errorf("a name that leads through two links, every directory on the way this user's: %v", err)
+	} else {
+		s.Close()
+	}
+	if err := os.Chmod(between, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Open(first); err == nil || !strings.Contains(err.Error(), "a directory above") || !strings.Contains(err.Error(), between) {
+		t.Errorf("a name that leads through two links, the second of them in a directory others can write: %v, want it refused for that directory", err)
+	}
+	os.Chmod(between, 0o700)
+	// A link that says where to go from the directory it lies in.
+	relative := filepath.Join(mk("safe-three"), "state")
+	if err := os.Symlink(filepath.Join("..", "writable", ".", "state"), relative); err != nil {
+		t.Fatal(err)
+	}
+	if s, notes, err := Open(relative); err != nil || notes != nil {
+		t.Errorf("a link that leads on from its own directory: %v", err)
+	} else {
+		s.Close()
+	}
+	// Links that lead to one another lead nowhere.
+	round := mk("round")
+	if err := os.Symlink(filepath.Join(round, "b"), filepath.Join(round, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(round, "a"), filepath.Join(round, "b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Open(filepath.Join(round, "a")); err == nil || !strings.Contains(err.Error(), "links") {
+		t.Errorf("links that lead to one another: %v, want the directory refused", err)
+	}
 
 	// The name is given to another directory while nvelox runs: the notes
 	// go on into the directory that was opened, checked and locked.
