@@ -11,8 +11,8 @@ package core
 // datagram signed past what the file holds is not taken: the note is
 // extended at once, and the relay's next one passes (past). Only while
 // the notes cannot be written are such datagrams taken all the same; that
-// is logged and counted, and a nvelox killed then leaves the notes of the
-// last write that went through.
+// is logged and counted, and a nvelox that ends then, stopped or killed,
+// leaves the notes of the last write that went through.
 
 import (
 	"errors"
@@ -88,6 +88,7 @@ type replayNotes struct {
 	// clock is the reading of the two clocks the notes go on from (lead).
 	clock   relayTime
 	lastErr time.Time // when a write that failed was last logged
+	said    bool      // it was logged since the notes were last written
 
 	// failing: the notes cannot be written (the last write failed, or one
 	// has been going on for longer than replayNoteStuck). Datagrams
@@ -291,7 +292,15 @@ func (n *replayNotes) save(now relayTime, last bool) {
 	n.inFile = len(notes)
 	n.mu.Unlock()
 	if n.failing.Swap(false) {
-		logging.Info("[PROXY] server.state_dir: the notes are written again")
+		// Said once for each time the failure was: a disk that comes and
+		// goes fills no log.
+		n.mu.Lock()
+		said := n.said
+		n.said = false
+		n.mu.Unlock()
+		if said {
+			logging.Info("[PROXY] server.state_dir: the notes are written again")
+		}
 		// What was taken while they could not be written is in this
 		// write; what was taken during it, signed past it, in the next.
 		n.kick()
@@ -310,11 +319,11 @@ func (n *replayNotes) cannot(err error) {
 	now := time.Now()
 	say := now.Sub(n.lastErr) >= time.Minute
 	if say {
-		n.lastErr = now
+		n.lastErr, n.said = now, true
 	}
 	n.mu.Unlock()
 	if say {
-		logging.Error("[PROXY] server.state_dir: the notes could not be written: %v (nvelox goes on taking its relays' datagrams; what it takes from now on, signed past the last notes written, is in no note: if nvelox is killed before a write goes through, copies of those pass after the restart as they do without server.state_dir)", err)
+		logging.Error("[PROXY] server.state_dir: the notes could not be written: %v (nvelox goes on taking its relays' datagrams; what it takes from now on, signed past the last notes written, is in no note: if nvelox stops or is killed before a write goes through, copies of those pass after the restart as they do without server.state_dir)", err)
 	}
 }
 

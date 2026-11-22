@@ -54,8 +54,8 @@ server:
   #   nvelox goes on taking its relays' datagrams, logs it and counts it
   #   (nvelox_state_dir_write_errors_total): watch that counter. What
   #   nvelox takes meanwhile, signed past the last notes written, is in no
-  #   note: if it is killed before a write goes through, copies of those
-  #   datagrams pass after the restart as they do without state_dir.
+  #   note: if it stops or is killed before a write goes through, copies of
+  #   those datagrams pass after the restart as they do without state_dir.
   #   The directory must be there, belong to the user nvelox runs as (`user`)
   #   or to root, and be writable by nobody else (chmod 700); so must every
   #   directory above it (one that everyone may write but only an entry's
