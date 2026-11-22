@@ -226,32 +226,34 @@ func TestStore_NotAFile(t *testing.T) {
 }
 
 // A FIFO that someone writes notes into is no file of notes either: what
-// is read must be a file that lies there.
+// is read must be a file that lies there. (The notes are in the FIFO
+// before the start looks: a reader of the test's own lets the writer open
+// it, and keeps what was written there once the writer is gone.)
 func TestStore_AFIFOThatIsWritten(t *testing.T) {
 	dir := stateDir(t)
 	path := filepath.Join(dir, fileName)
 	if err := unix.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	written := make(chan struct{})
-	go func() {
-		defer close(written)
-		w, err := os.OpenFile(path, os.O_WRONLY, 0) // waits for a reader
-		if err != nil {
-			return
-		}
-		w.Write([]byte(`{"version":1,"notes":[]}`))
-		w.Close()
-	}()
-	_, _, err := Open(dir)
+	keep, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keep.Close()
+	w, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(`{"version":1,"notes":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	s, _, err := Open(dir)
 	if !errors.Is(err, ErrDamaged) {
 		t.Errorf("a FIFO that someone writes notes into, in the notes' place: %v, want ErrDamaged", err)
 	}
-	// Let the writer go: a reader of the test's own.
-	r, rerr := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
-	<-written
-	if rerr == nil {
-		r.Close()
+	if err == nil {
+		s.Close()
 	}
 }
 
