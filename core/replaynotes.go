@@ -54,6 +54,9 @@ type replayNotes struct {
 
 	stop, done chan struct{}
 	lastErr    time.Time // when a failed write was last logged
+	// failed is told of every write that failed
+	// (nvelox_state_dir_write_errors_total).
+	failed func()
 }
 
 // openReplayNotes opens dir and takes the notes of the process before as
@@ -92,18 +95,19 @@ func (n *replayNotes) of(listener string) func(proxy.KeyID) proxy.KeyNote {
 	}
 }
 
-// ahead returns the notes of this process's listeners whose floor is more
-// than by past now: their relays' datagrams are refused until then.
-func (n *replayNotes) ahead(now time.Time, by time.Duration) map[string]time.Duration {
-	limit := uint64(now.Add(by).Unix())
+// ahead returns, for this process's listeners that have a note which is
+// not behind the clock at now, how long their relays' datagrams are
+// refused for it: until the clock has passed the noted time.
+func (n *replayNotes) ahead(now time.Time) map[string]time.Duration {
 	out := map[string]time.Duration{}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for k, e := range n.m {
-		if e.used && e.floor > limit {
-			if d := time.Unix(int64(e.floor), 0).Sub(now); d > out[k.listener] {
-				out[k.listener] = d
-			}
+		if !e.used || e.floor == 0 {
+			continue
+		}
+		if d := time.Unix(int64(e.floor)+1, 0).Sub(now); d > 0 && d > out[k.listener] {
+			out[k.listener] = d
 		}
 	}
 	return out
@@ -152,6 +156,9 @@ func (n *replayNotes) save(ahead uint64) {
 		return
 	}
 	if err := n.store.Save(notes); err != nil {
+		if n.failed != nil {
+			n.failed()
+		}
 		// Said once a minute: while it lasts, a nvelox that is killed
 		// leaves the notes of the last write that went through.
 		if now := time.Now(); now.Sub(n.lastErr) >= time.Minute {
@@ -205,9 +212,20 @@ func (e *Engine) openState() error {
 		return err
 	}
 	e.notes = n
+	if e.Metrics != nil {
+		n.failed = e.Metrics.GetCounter("nvelox_state_dir_write_errors_total", nil).Inc
+	}
 	e.beginTrust(e.Listeners)
-	for listener, d := range n.ahead(time.Now(), proxy.SignatureWindow) {
-		logging.Warn("[PROXY] server.state_dir: listener %s: the newest datagram noted before this start was signed %v ahead of the clock as it reads now. Its relays' datagrams are refused until the clock has passed that time (the clock was set back, or a relay's runs ahead). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", listener, d.Round(time.Second))
+	// Said whenever a listener's relays are refused for a note: for a few
+	// seconds after a nvelox that was killed (its notes reach
+	// replayNoteAhead past what it took) or one of whose relays runs
+	// ahead; for longer when the clock was set back.
+	for listener, d := range n.ahead(time.Now()) {
+		if d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second {
+			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", listener, d.Round(time.Second))
+			continue
+		}
+		logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then, which is ahead of the clock as it reads now (the clock was set back). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", listener, d.Round(time.Second))
 	}
 	go n.run()
 	return nil

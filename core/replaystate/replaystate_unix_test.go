@@ -13,13 +13,36 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// tempDir is t.TempDir for this user alone: what the testing package
+// makes may be writable by the user's group, and a state directory is
+// refused below such a one.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func stateDir(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "state")
+	dir := filepath.Join(tempDir(t), "state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+// readIn reads the notes' file of dir as it lies there.
+func readIn(t *testing.T, dir string) ([]Note, error) {
+	t.Helper()
+	d, err := lookDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	return read(d)
 }
 
 func key(b byte) (k [16]byte) {
@@ -45,7 +68,7 @@ func TestStore_SaveAndOpen(t *testing.T) {
 	if err := s.Save(append(want[:2:2], Note{Listener: "nothing taken", Key: key(3)})); err != nil {
 		t.Fatal(err)
 	}
-	if notes, err := read(filepath.Join(dir, fileName)); err != nil || len(notes) != 2 {
+	if notes, err := readIn(t, dir); err != nil || len(notes) != 2 {
 		t.Fatalf("after the first save the file holds %d notes, %v; want the two that have a time", len(notes), err)
 	}
 	fi, err := os.Stat(filepath.Join(dir, fileName))
@@ -223,6 +246,205 @@ func TestStore_AFIFOThatIsWritten(t *testing.T) {
 	}
 }
 
+// The directories above count too: whoever can write one of them can put
+// another directory in the notes' place, before a start (it would find no
+// notes) or while nvelox runs. Open refuses a directory that lies below
+// one others can write, by its name as given and by the place a link
+// leads to. Once open, nvelox goes by the directory it opened: a name that
+// is given to another directory changes nothing.
+func TestStore_TheDirectoriesAbove(t *testing.T) {
+	base := tempDir(t)
+	mk := func(parts ...string) string {
+		dir := filepath.Join(append([]string{base}, parts...)...)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	// A directory above that its group, or everyone, may write.
+	for _, mode := range []os.FileMode{0o770, 0o777, 0o702} {
+		dir := mk(fmt.Sprintf("open-%o", mode), "state")
+		if err := os.Chmod(filepath.Dir(dir), mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "a directory above") {
+			t.Errorf("a state directory below one of mode %o: %v, want it refused for the directory above", mode, err)
+		}
+		os.Chmod(filepath.Dir(dir), 0o700)
+	}
+	// One that everyone may write but only an entry's owner may rename
+	// (as /tmp is): taken, the entry gone through being this user's.
+	sticky := mk("sticky", "state")
+	if err := os.Chmod(filepath.Dir(sticky), 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err := Open(sticky); err != nil {
+		t.Errorf("a state directory of this user's in a sticky directory: %v", err)
+	} else {
+		s.Close()
+	}
+	// A link on the way that leads below a directory others can write.
+	target := mk("writable", "state")
+	if err := os.Chmod(filepath.Dir(target), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(mk("safe"), "state")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Open(link); err == nil || !strings.Contains(err.Error(), "a directory above") {
+		t.Errorf("a name that leads, by a link, below a directory others can write: %v, want it refused", err)
+	}
+	os.Chmod(filepath.Dir(target), 0o700)
+	// A link to a directory that is safe is followed.
+	if s, _, err := Open(link); err != nil {
+		t.Errorf("a name that leads, by a link, to a directory of this user's: %v", err)
+	} else {
+		s.Close()
+	}
+
+	// The name is given to another directory while nvelox runs: the notes
+	// go on into the directory that was opened, checked and locked.
+	dir := mk("held", "state")
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	moved := filepath.Join(filepath.Dir(dir), "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	other := mk("held", "state")
+	if err := os.Chmod(other, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	want := []Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}
+	if err := s.Save(want); err != nil {
+		t.Fatalf("a save after the name was given to another directory: %v", err)
+	}
+	if notes, err := readIn(t, moved); err != nil || fmt.Sprint(notes) != fmt.Sprint(want) {
+		t.Errorf("the directory that was opened holds %v, %v; want the notes saved after its name was given away", notes, err)
+	}
+	if entries, _ := os.ReadDir(other); len(entries) != 0 {
+		t.Errorf("the directory that got the name holds %d entries: nvelox wrote under the name, not in the directory it opened", len(entries))
+	}
+}
+
+// What a process that was killed while it wrote left behind is cleared by
+// the next one that takes the directory; nothing else is touched.
+func TestStore_LeftoversOfAKilledProcess(t *testing.T) {
+	dir := stateDir(t)
+	left := []string{".proxy-replay.json.1.tmp", ".proxy-replay.json.4194304.tmp"}
+	kept := []string{"something else.tmp", ".proxy-replay.json.tmp.keep", "proxy-replay.json.1.tmp.old"}
+	for _, name := range append(append([]string{}, left...), kept...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, name := range left {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s, left by a process that was killed, is still there after the next start (%v)", name, err)
+		}
+	}
+	for _, name := range kept {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s, which is no leftover of a save, was removed: %v", name, err)
+		}
+	}
+}
+
+// nvelox writes no notes that its next start would refuse: a listener's
+// name of any length is read again, and more notes than a file holds are
+// not written, the file staying as it was.
+func TestStore_WritesWhatItReads(t *testing.T) {
+	dir := stateDir(t)
+	s, _, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := []Note{{Listener: strings.Repeat("n", 5000), Key: key(1), Time: 1_800_000_000}}
+	if err := s.Save(long); err != nil {
+		t.Fatal(err)
+	}
+	if notes, err := readIn(t, dir); err != nil || fmt.Sprint(notes) != fmt.Sprint(long) {
+		t.Fatalf("a listener's name of 5,000 bytes: read again as %d notes, %v", len(notes), err)
+	}
+	many := make([]Note, MaxNotes+1)
+	for i := range many {
+		many[i] = Note{Listener: fmt.Sprintf("l%d", i), Key: key(1), Time: 1_800_000_000}
+	}
+	if err := s.Save(many); !errors.Is(err, ErrTooMany) {
+		t.Errorf("%d notes: %v, want ErrTooMany", len(many), err)
+	}
+	huge := make([]Note, 4000)
+	for i := range huge {
+		huge[i] = Note{Listener: fmt.Sprintf("%d-%s", i, strings.Repeat("n", 5000)), Key: key(1), Time: 1_800_000_000}
+	}
+	if err := s.Save(huge); !errors.Is(err, ErrTooMany) {
+		t.Errorf("notes of %d bytes and more: %v, want ErrTooMany", maxSize, err)
+	}
+	if notes, err := readIn(t, dir); err != nil || fmt.Sprint(notes) != fmt.Sprint(long) {
+		t.Errorf("after the saves that were refused: %d notes, %v; want the file as it was", len(notes), err)
+	}
+	if err := s.Save(many[:MaxNotes]); err != nil {
+		t.Errorf("%d notes: %v", MaxNotes, err)
+	}
+	s.Close()
+	if s, notes, err := Open(dir); err != nil || len(notes) != MaxNotes {
+		t.Errorf("the next start: %d notes, %v; want the %d that were written", len(notes), err, MaxNotes)
+	} else {
+		s.Close()
+	}
+}
+
+// What a check of the configuration can say without taking the directory:
+// that it is there and a directory, and that its notes can be read.
+func TestLook(t *testing.T) {
+	base := tempDir(t)
+	if err := Look(filepath.Join(base, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a directory that is not there: %v", err)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Look(file); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Errorf("a file: %v", err)
+	}
+	dir := stateDir(t)
+	if err := Look(dir); err != nil {
+		t.Errorf("a directory without notes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte("not the notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Look(dir); !errors.Is(err, ErrDamaged) {
+		t.Errorf("notes that cannot be read: %v, want ErrDamaged", err)
+	}
+	// It takes nothing: a nvelox that runs keeps its directory.
+	good := stateDir(t)
+	s, _, err := Open(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Save([]Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Look(good); err != nil {
+		t.Errorf("a directory a running nvelox holds: %v", err)
+	}
+	if entries, _ := os.ReadDir(good); len(entries) != 2 {
+		t.Errorf("after a look the directory holds %d entries, want the notes and the lock", len(entries))
+	}
+}
+
 // A save that fails after its new file is written leaves no such file
 // behind: here the notes' name is taken by a directory, which a rename
 // cannot replace.
@@ -257,7 +479,7 @@ func TestStore_SaveThatCannotReplace(t *testing.T) {
 // The directory must be there, a directory, and writable by the user
 // alone: whoever can write it can take the notes away or put others in.
 func TestStore_TheDirectory(t *testing.T) {
-	base := t.TempDir()
+	base := tempDir(t)
 	if _, _, err := Open(filepath.Join(base, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a directory that is not there: %v", err)
 	}
@@ -265,7 +487,7 @@ func TestStore_TheDirectory(t *testing.T) {
 	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Open(notDir); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+	if _, _, err := Open(notDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
 		t.Errorf("a file as the directory: %v", err)
 	}
 	for _, mode := range []os.FileMode{0o770, 0o707, 0o777, 0o720, 0o702} {
@@ -321,7 +543,7 @@ func TestStore_SaveThatFails(t *testing.T) {
 		t.Fatal("a save into a directory that cannot be written: no error")
 	}
 	os.Chmod(dir, 0o700)
-	notes, err := read(filepath.Join(dir, fileName))
+	notes, err := readIn(t, dir)
 	if err != nil || fmt.Sprint(notes) != fmt.Sprint(first) {
 		t.Errorf("after the save that failed: %v, %v; want the notes as they were", notes, err)
 	}

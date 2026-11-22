@@ -3,35 +3,28 @@
 package replaystate
 
 import (
-	"fmt"
+	"errors"
 	"io"
 	"os"
 )
 
-// Where owners, modes and file locks are not Unix's, the directory is
-// taken as it is and not locked: nvelox is released for Linux.
+// The notes rely on a directory whose owner and mode say who may write
+// it, on opening no link, and on a lock that goes when its process does:
+// what Unix gives. Elsewhere server.state_dir is refused: nvelox is
+// released for Linux.
 
-func checkDir(dir string) error {
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	return nil
-}
+var errNotHere = errors.New("server.state_dir is for Unix systems; it cannot be used on this one")
 
-type noLock struct{}
+type directory struct{}
 
-func (noLock) Close() error { return nil }
+func openDir(string) (directory, error) { return directory{}, errNotHere }
+func lookDir(string) (directory, error) { return directory{}, errNotHere }
 
-func lockDir(string) (io.Closer, error) { return noLock{}, nil }
-
-func openNoFollow(path string) (*os.File, error) { return os.Open(path) }
-
-func createNew(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-}
-
-func syncDir(string) error { return nil }
+func (directory) Close() error                    { return nil }
+func (directory) lock(string) (io.Closer, error)  { return nil, errNotHere }
+func (directory) open(string) (*os.File, error)   { return nil, errNotHere }
+func (directory) create(string) (*os.File, error) { return nil, errNotHere }
+func (directory) rename(string, string) error     { return errNotHere }
+func (directory) remove(string) error             { return errNotHere }
+func (directory) sync() error                     { return errNotHere }
+func (directory) clear(string, string)            {}

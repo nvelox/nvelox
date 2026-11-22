@@ -9,13 +9,17 @@
 // takes none signed at or before that time (proxy.KeyNote).
 //
 // The notes are one small file in a directory of nvelox's own. Whoever
-// can write that directory can take the notes away (copies pass again, as
-// without them) or put in notes that refuse every relay: the directory
-// must be the user's that nvelox runs as (or root's) and writable by
-// nobody else, or Open refuses it. A lock on a second file keeps two
-// nvelox from writing one directory. The file is written whole, to a new
-// name that is then renamed over it, so a crash leaves the old notes or
-// the new ones.
+// can write that directory, or put another in its place, can take the
+// notes away (copies pass again, as without them) or put in notes that
+// refuse every relay. So the directory, and every directory above it, must
+// be the user's that nvelox runs as or root's, and writable by nobody else
+// (a directory that everyone may write but only an entry's owner may
+// rename, as /tmp, may be above it): Open refuses any other. The
+// directory is then held open, and everything is done in it, not under
+// its name: a name that is given to another directory later changes
+// nothing. A lock on a second file keeps two nvelox from writing one
+// directory. The file is written whole, to a new name that is then renamed
+// over it, so a crash leaves the old notes or the new ones.
 package replaystate
 
 import (
@@ -26,7 +30,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 )
 
 const (
@@ -34,12 +37,17 @@ const (
 	lockName = "proxy-replay.lock"
 	// version is the file's format.
 	version = 1
-	// maxSize and MaxNotes bound what Open reads; MaxTime bounds a note's
-	// time (the year 2255: past it a time no longer fits in nanoseconds).
+	// maxSize and MaxNotes bound what Open reads, and what Save writes:
+	// nvelox writes no notes that its next start would refuse. MaxTime
+	// bounds a note's time (the year 2255: past it a time no longer fits
+	// in nanoseconds).
 	maxSize  = 16 << 20
 	MaxNotes = 1 << 16
 	MaxTime  = 9_000_000_000
 )
+
+// ErrTooMany: more notes, or longer ones, than a file of notes holds.
+var ErrTooMany = errors.New("more notes than the file holds")
 
 // Note is the newest signed time (unix seconds) a listener took a
 // datagram header of with one key, named by its ID (proxy.KeyID).
@@ -70,34 +78,66 @@ var ErrDamaged = errors.New("the notes cannot be read; to start without them, mo
 
 // Store is an open server.state_dir.
 type Store struct {
-	dir  string
+	dir  directory
 	lock io.Closer
 }
 
 // Open takes the directory dir for this process and returns the notes the
 // process before left in it (none when the file is not there: a first
-// start). It refuses a directory that is not there, that others can write,
-// that another process holds (ErrInUse), and notes it cannot read
-// (ErrDamaged).
+// start). It refuses a directory that is not there, that others can write
+// or put another in the place of, that another process holds (ErrInUse),
+// and notes it cannot read (ErrDamaged). What processes that were killed
+// while they wrote left behind is cleared.
 func Open(dir string) (*Store, []Note, error) {
-	if err := checkDir(dir); err != nil {
-		return nil, nil, err
-	}
-	lock, err := lockDir(filepath.Join(dir, lockName))
+	d, err := openDir(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	notes, err := read(filepath.Join(dir, fileName))
+	lock, err := d.lock(lockName)
+	if err != nil {
+		d.Close()
+		return nil, nil, err
+	}
+	notes, err := read(d)
 	if err != nil {
 		lock.Close()
+		d.Close()
 		return nil, nil, err
 	}
-	return &Store{dir: dir, lock: lock}, notes, nil
+	d.clear(tmpPrefix, tmpSuffix)
+	return &Store{dir: d, lock: lock}, notes, nil
 }
 
-// read returns the notes of the file at path, none when it is not there.
-func read(path string) ([]Note, error) {
-	f, err := openNoFollow(path)
+// Look is what a check of the configuration, and a start before it binds a
+// port, can say about the directory dir without taking it: that it is a
+// directory, and, where this user may read them, that its notes can be
+// read. (Whose it is and who may write it is looked at by Open, as the
+// user nvelox serves as.)
+func Look(dir string) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	d, err := lookDir(dir)
+	if err != nil {
+		return nil // not this user's to read
+	}
+	defer d.Close()
+	if _, err := read(d); err != nil && !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	return nil
+}
+
+// The temporary name a Save writes to: .proxy-replay.json.<pid>.tmp.
+const tmpPrefix, tmpSuffix = "." + fileName + ".", ".tmp"
+
+// read returns the notes of the file in d, none when it is not there.
+func read(d directory) ([]Note, error) {
+	f, err := d.open(fileName)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -134,7 +174,7 @@ func read(path string) ([]Note, error) {
 	for i, n := range in.Notes {
 		var note Note
 		id, err := hex.DecodeString(n.Key)
-		if err != nil || len(id) != len(note.Key) || n.Listener == "" || len(n.Listener) > 1024 || n.Time == 0 || n.Time > MaxTime {
+		if err != nil || len(id) != len(note.Key) || n.Listener == "" || n.Time == 0 || n.Time > MaxTime {
 			return nil, fmt.Errorf("%s: %w: note %d is not a listener, a key's ID and a time", fileName, ErrDamaged, i+1)
 		}
 		note.Listener, note.Time = n.Listener, n.Time
@@ -145,7 +185,9 @@ func read(path string) ([]Note, error) {
 }
 
 // Save writes notes as the file of the directory: to a new name, which is
-// then renamed over it. A note without a time is left out.
+// then renamed over it. A note without a time is left out. More notes, or
+// longer ones, than Open reads are not written (ErrTooMany): the file
+// stays as it is.
 func (s *Store) Save(notes []Note) error {
 	out := file{Version: version, Notes: make([]fileNote, 0, len(notes))}
 	for _, n := range notes {
@@ -154,21 +196,26 @@ func (s *Store) Save(notes []Note) error {
 		}
 		out.Notes = append(out.Notes, fileNote{Listener: n.Listener, Key: hex.EncodeToString(n.Key[:]), Time: min(n.Time, MaxTime)})
 	}
+	if len(out.Notes) > MaxNotes {
+		return fmt.Errorf("%w: %d notes, at most %d", ErrTooMany, len(out.Notes), MaxNotes)
+	}
 	data, err := json.Marshal(out)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	path := filepath.Join(s.dir, fileName)
-	tmp := filepath.Join(s.dir, fmt.Sprintf(".%s.%d.tmp", fileName, os.Getpid()))
-	f, err := createNew(tmp)
+	if len(data) > maxSize {
+		return fmt.Errorf("%w: %d bytes, at most %d", ErrTooMany, len(data), maxSize)
+	}
+	tmp := fmt.Sprintf("%s%d%s", tmpPrefix, os.Getpid(), tmpSuffix)
+	f, err := s.dir.create(tmp)
 	if errors.Is(err, os.ErrExist) {
 		// Left by a process that had this ID and died between the write
 		// and the rename.
-		if rmErr := os.Remove(tmp); rmErr != nil {
+		if rmErr := s.dir.remove(tmp); rmErr != nil {
 			return rmErr
 		}
-		f, err = createNew(tmp)
+		f, err = s.dir.create(tmp)
 	}
 	if err != nil {
 		return err
@@ -181,14 +228,20 @@ func (s *Store) Save(notes []Note) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, path)
+		err = s.dir.rename(tmp, fileName)
 	}
 	if err != nil {
-		os.Remove(tmp)
+		s.dir.remove(tmp)
 		return err
 	}
-	return syncDir(s.dir)
+	return s.dir.sync()
 }
 
 // Close gives the directory up for another process.
-func (s *Store) Close() error { return s.lock.Close() }
+func (s *Store) Close() error {
+	err := s.lock.Close()
+	if cerr := s.dir.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}

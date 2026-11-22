@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,14 @@ import (
 
 func stStateDir(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "state")
+	// For this user alone, and so is the directory above it: what the
+	// testing package makes may be writable by the user's group, and a
+	// state directory is refused below such a one.
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -330,20 +338,80 @@ func TestReplayState_OpenedBeforeServing(t *testing.T) {
 		t.Fatalf("the nvelox that Serve let serve noted %d, want %d", noted, signed.Unix())
 	}
 
-	// Notes that cannot be read: Serve fails, and nothing is served.
-	if err := os.WriteFile(filepath.Join(dir, "proxy-replay.json"), []byte("not the notes"), 0o600); err != nil {
+	// A directory that cannot be taken (another nvelox holds it, which
+	// shows only when it is opened): Serve fails, and nothing is served.
+	other, _, err := replaystate.Open(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer other.Close()
 	addr = stFreeUDPAddr(t)
 	e, stop = hold(dir, addr)
 	defer stop()
-	if err := e.Serve(); err == nil || !strings.Contains(err.Error(), "server.state_dir") {
-		t.Fatalf("Serve with notes that cannot be read: %v; want an error for server.state_dir", err)
+	if err := e.Serve(); err == nil || !strings.Contains(err.Error(), "server.state_dir") || !strings.Contains(err.Error(), "another nvelox uses this directory") {
+		t.Fatalf("Serve with a directory another nvelox holds: %v; want an error for server.state_dir", err)
 	}
 	relay, ends = stRelaySocket(t, addr)
 	stSend(t, relay, signedUDPDatagramV2(t, sigKeyA, "198.51.100.86:4000", addr, []byte("not served"), ends, 5001))
 	if b, ok := stWaitGot(got, 500*time.Millisecond); ok {
 		t.Fatalf("Serve failed, and a datagram was forwarded: %q", b)
+	}
+}
+
+// What can be said of the directory before it is taken is said before a
+// port is bound, by a start that holds its serving back as by a check of
+// the configuration (nvelox --check): a directory that is not there, notes
+// that cannot be read.
+func TestReplayState_LookedAtBeforeAPortIsBound(t *testing.T) {
+	be, _ := stUDPBackend(t, nil)
+	damaged := stStateDir(t)
+	if err := os.WriteFile(filepath.Join(damaged, "proxy-replay.json"), []byte("not the notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for what, dir := range map[string]string{"a directory that is not there": filepath.Join(damaged, "missing"), "notes that cannot be read": damaged} {
+		addr := stFreeUDPAddr(t)
+		cfg := stStateConfig(dir, addr, be, sigKeyA)
+		cfg.Version = "2"
+		if err := Check(cfg); err == nil || !strings.Contains(err.Error(), "server.state_dir") {
+			t.Errorf("a check of the configuration, %s: %v; want it refused for server.state_dir", what, err)
+		}
+		exp, err := ExpandListeners(cfg.Listeners)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := NewEngine(cfg)
+		e.Listeners = exp
+		e.HoldServing()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- e.Start(ctx) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "server.state_dir") {
+				t.Errorf("a start that holds its serving back, %s: %v; want it refused for server.state_dir", what, err)
+			}
+		case <-e.Ready():
+			t.Errorf("a start that holds its serving back, %s: it bound its ports", what)
+			cancel()
+			<-done
+		}
+		cancel()
+		// No port was bound: the address is free.
+		c, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			t.Errorf("%s: the listener's address is taken after the start that was refused: %v", what, err)
+		} else {
+			c.Close()
+		}
+	}
+	good := stStateDir(t)
+	cfg := stStateConfig(good, stFreeUDPAddr(t), be, sigKeyA)
+	cfg.Version = "2"
+	if err := Check(cfg); err != nil {
+		t.Errorf("a check of the configuration, a directory that can be used: %v", err)
+	}
+	if entries, _ := os.ReadDir(good); len(entries) != 0 {
+		t.Errorf("the check left %d entries in the directory: it takes nothing and writes nothing", len(entries))
 	}
 }
 
@@ -459,6 +527,15 @@ func TestReplayNotes(t *testing.T) {
 	if a.Floor != 1000 || b.Floor != 0 || a.Newest == nil || b.Newest == a.Newest {
 		t.Fatalf("the notes of the listener's two keys: %+v and %+v; want the floor 1000 for the first, none for the second, and a place of its own for each", a, b)
 	}
+	// How long a listener's relays are refused for a note: until the
+	// clock has passed it. Only the listeners this process has are told
+	// of.
+	for at, want := range map[int64]time.Duration{990: 11 * time.Second, 1000: time.Second, 1001: 0, 5000: 0} {
+		got := n.ahead(time.Unix(at, 0))
+		if got["relay"] != want || len(got) > 1 {
+			t.Errorf("the clock at %d, a note of 1000: the listeners whose relays are refused, and for how long: %v; want relay for %v and no other", at, got, want)
+		}
+	}
 	if again := n.of("relay")(idA); again.Newest != a.Newest || again.Floor != 1000 {
 		t.Fatal("asked again (a reload), a key's note is another")
 	}
@@ -505,6 +582,31 @@ func TestReplayNotes(t *testing.T) {
 	n.close()
 	if noted, notes := stNoted(t, dir, "relay", sigKeyA); noted != 1010 || notes != 3 {
 		t.Fatalf("after the stop the file holds %d notes, the listener's first key at %d; want 3 and 1010", notes, noted)
+	}
+
+	// A write that fails is counted, and leaves the notes as they were.
+	if os.Geteuid() != 0 {
+		n, err = openReplayNotes(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failures := 0
+		n.failed = func() { failures++ }
+		n.of("relay")(idA).Newest.Store(3000)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		n.save(replayNoteAhead)
+		n.save(replayNoteAhead)
+		os.Chmod(dir, 0o700)
+		if failures != 2 {
+			t.Errorf("two writes into a directory that cannot be written: %d counted", failures)
+		}
+		if noted, _ := stNoted(t, dir, "relay", sigKeyA); noted != 1010 {
+			t.Errorf("after the writes that failed the file holds %d for the key, want 1010 still", noted)
+		}
+		go n.run()
+		n.close()
 	}
 
 	// More notes of listeners that are gone than are kept: the oldest go.

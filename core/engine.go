@@ -24,6 +24,7 @@ import (
 	"nvelox/core/httpproxy"
 	"nvelox/core/logging"
 	"nvelox/core/metrics"
+	"nvelox/core/replaystate"
 	"nvelox/core/servegate"
 	"nvelox/core/sticky"
 	"nvelox/core/tlsutil"
@@ -273,7 +274,24 @@ func Check(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("listener expansion: %w", err)
 	}
-	return preflight(listeners, cfg.Backends)
+	if err := preflight(listeners, cfg.Backends); err != nil {
+		return err
+	}
+	return lookAtStateDir(cfg)
+}
+
+// lookAtStateDir says what can be said of server.state_dir before it is
+// taken: it is there, a directory, and its notes can be read. (Whose it
+// is, and that no other nvelox holds it, shows when it is opened, by the
+// user nvelox serves as.)
+func lookAtStateDir(cfg *config.Config) error {
+	if cfg == nil || cfg.Server.StateDir == "" {
+		return nil
+	}
+	if err := replaystate.Look(cfg.Server.StateDir); err != nil {
+		return fmt.Errorf("server.state_dir: %w", err)
+	}
+	return nil
 }
 
 // warnInsecureBackendTLS logs, once per start / reload, every backend that
@@ -323,6 +341,10 @@ func (e *Engine) Start(ctx context.Context) error {
 		if err := e.openState(); err != nil {
 			return fmt.Errorf("server.state_dir: %w", err)
 		}
+	} else if err := lookAtStateDir(e.Config); err != nil {
+		// Before a port is bound: a directory that is not there, or notes
+		// that cannot be read.
+		return err
 	}
 	bound := false
 	defer func() {
