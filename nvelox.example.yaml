@@ -46,9 +46,10 @@ server:
   #   signs after each start of nvelox, which its sender sends again
   #   (nvelox does not go by its own clock before a relay has signed by
   #   it, so that a clock that is wrong at a start leaves no note); one
-  #   from a relay whose clock runs more than about 4 s ahead of nvelox's;
-  #   the first after nvelox's clock was set forward by as much; and one
-  #   signed with a key in the moment after a reload brought it.
+  #   from a relay whose clock runs more than about 4 s ahead of nvelox's
+  #   (less where a write of the notes takes more than a second); the
+  #   first after nvelox's clock was set forward by as much; and one signed
+  #   with a key in the moment after a reload brought it.
   #   So keep the relays' clocks within 4 s of nvelox's (NTP): a relay that
   #   runs further ahead loses its first datagram after every pause of 5 s
   #   or more, and all of them if it sends less often than that.

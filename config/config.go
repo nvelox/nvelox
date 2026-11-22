@@ -160,38 +160,38 @@ type ServerConfig struct {
 	// sends again (nvelox does not go by its own clock before a relay has
 	// signed by it, so that a clock that is wrong at a start leaves no
 	// note); one from a relay whose clock runs more than about 4 s ahead of
-	// nvelox's; the first after nvelox's clock was set forward by as much;
-	// and one signed with a key in the moment after a reload brought it. So
-	// keep the relays' clocks within 4 s of nvelox's (NTP): a relay that
-	// runs further ahead loses its first datagram after every pause of 5 s
-	// or more, and all of them if it sends less often than that. After a
-	// restart, a relay's datagrams are refused until its clock has passed
-	// the noted time: after a stop that is the newest time a datagram was
-	// signed at, after a kill 5 s past nvelox's clock or past that time,
-	// whichever is later. With the clocks in step that is under a second
-	// after a stop and up to 6 s after a kill; a relay whose clock runs
-	// behind nvelox's, or behind another relay's, waits that much longer.
-	// When the notes cannot be written (a full disk, one that hangs, or one
-	// so slow that a write takes more than 2 s), nvelox goes on taking its
-	// relays' datagrams, logs it and counts it
-	// (nvelox_state_dir_write_errors_total). What it takes meanwhile, signed
-	// past the last notes written, is in no note: if nvelox stops or is
-	// killed before a write goes through in time, copies of those datagrams
-	// pass after the restart as they do without state_dir. A path from the
-	// root. The directory must be there, belong to the user nvelox runs as
-	// (server.user) or to root, and be writable by nobody else; so must
-	// every directory on the way to it, the one a link on that way lies in
-	// as well (a directory that everyone may write but only an entry's owner
-	// may rename, as /tmp, may be on the way). One nvelox uses it at a time;
-	// in a container it is a volume that outlives the container. A directory
-	// that does not meet this, and notes that cannot be read, stop the
-	// start; so does the setting on a system that is not a Unix. Where a
-	// note is ahead of the clock, the relays that sign with its key are
-	// refused until the clock has passed it, restart or not, and the log
-	// says for how long, at the start and at a reload that brings such a
-	// key: after the clock was set back, and where relays signed by clocks
-	// that were ahead. A new key ends that. Read at start: a reload does not
-	// move it.
+	// nvelox's (less where a write of the notes takes more than a second);
+	// the first after nvelox's clock was set forward by as much; and one
+	// signed with a key in the moment after a reload brought it. So keep the
+	// relays' clocks within 4 s of nvelox's (NTP): a relay that runs further
+	// ahead loses its first datagram after every pause of 5 s or more, and
+	// all of them if it sends less often than that. After a restart, a
+	// relay's datagrams are refused until its clock has passed the noted
+	// time: after a stop that is the newest time a datagram was signed at,
+	// after a kill 5 s past nvelox's clock or past that time, whichever is
+	// later. With the clocks in step that is under a second after a stop and
+	// up to 6 s after a kill; a relay whose clock runs behind nvelox's, or
+	// behind another relay's, waits that much longer. When the notes cannot
+	// be written (a full disk, one that hangs, or one so slow that a write
+	// takes more than 2 s), nvelox goes on taking its relays' datagrams,
+	// logs it and counts it (nvelox_state_dir_write_errors_total). What it
+	// takes meanwhile, signed past the last notes written, is in no note: if
+	// nvelox stops or is killed before a write goes through in time, copies
+	// of those datagrams pass after the restart as they do without
+	// state_dir. A path from the root. The directory must be there, belong
+	// to the user nvelox runs as (server.user) or to root, and be writable
+	// by nobody else; so must every directory on the way to it, the one a
+	// link on that way lies in as well (a directory that everyone may write
+	// but only an entry's owner may rename, as /tmp, may be on the way). One
+	// nvelox uses it at a time; in a container it is a volume that outlives
+	// the container. A directory that does not meet this, and notes that
+	// cannot be read, stop the start; so does the setting on a system that
+	// is not a Unix. Where a note is ahead of the clock, the relays that
+	// sign with its key are refused until the clock has passed it, restart
+	// or not, and the log says for how long, at the start and at a reload
+	// that brings such a key: after the clock was set back, and where relays
+	// signed by clocks that were ahead. A new key ends that. Read at start:
+	// a reload does not move it.
 	//
 	// (core/replaystate.)
 	StateDir string `yaml:"state_dir,omitempty"`
