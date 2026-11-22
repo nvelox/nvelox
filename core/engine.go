@@ -85,6 +85,11 @@ type Engine struct {
 	// notes is the open server.state_dir (replaynotes.go); nil when it is
 	// not set, and before openState.
 	notes *replayNotes
+	// h3Addrs are the addresses that have had http3 set since the engine
+	// started. A reload neither starts nor stops HTTP/3 on an address:
+	// one that had it may serve it, whatever the configuration in force
+	// says (relayTrusts).
+	h3Addrs map[string]bool
 
 	// UDP session limits (see udpsession.go). Set from code constants in
 	// NewEngine — deliberately not configurable; tests lower them.
@@ -216,17 +221,19 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 // beginTrust sets the start of the engine as the start of every listener's
-// PROXY trust (proxy.Trust.SetStart), and gives each that takes datagrams
-// from relays where it notes what is to outlive the process, once
-// server.state_dir is open (openState).
+// PROXY trust (proxy.Trust.SetStart), and remembers the addresses that
+// have http3 set (h3Addrs). Where the trusts note what is to outlive the
+// process is given by noteTrusts.
 func (e *Engine) beginTrust(listeners []*ListenerConfig) {
-	relayed := relayedDatagrams(listeners)
+	if e.h3Addrs == nil {
+		e.h3Addrs = make(map[string]bool)
+	}
 	for _, l := range listeners {
+		if l.Protocol == "https" && l.HTTP3 {
+			e.h3Addrs[l.Addr] = true
+		}
 		if t := l.proxyTrust.shared(); t != nil {
 			t.SetStart(e.started)
-			if e.notes != nil && relayed(l) {
-				t.SetNotes(e.notes.of)
-			}
 		}
 	}
 }
@@ -778,6 +785,10 @@ func (e *Engine) Reload(cfg *config.Config) error {
 		running.proxyTrust.shared().SetReplayWindow(l.proxyTrust.shared().ReplayWindowRequired())
 		running.proxyTrust.shared().SetClockSkew(l.proxyTrust.shared().ClockSkew())
 	}
+	// server.state_dir: the running listeners have their keys now. The
+	// trusts of this configuration note, and the keys it took out are
+	// noted no further.
+	e.noteTrusts(expanded)
 	warnInsecureBackendTLS(cfg.Backends)
 	e.Config = cfg
 	e.shutdownTimeout.Store(int64(cfg.Server.ResolveShutdownTimeout()))

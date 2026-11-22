@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"nvelox/config"
+	"nvelox/core/logging"
 	"nvelox/core/replaystate"
 	"nvelox/proxy"
 )
@@ -656,25 +658,303 @@ func udpTestReplayState_WhenTheNotesCannotBeWritten(t *testing.T) {
 	stNoteReaches(t, e, dir, sigKeyA, signed)
 }
 
-// Which listeners take datagrams from relays: the udp ones, and every
-// https one of an address that serves HTTP/3 (its sites share the trust
-// its datagrams are checked with).
-func TestRelayedDatagrams(t *testing.T) {
-	listeners := []*ListenerConfig{
-		{Name: "udp", Protocol: "udp", Addr: "127.0.0.1:5300"},
-		{Name: "tcp", Protocol: "tcp", Addr: "127.0.0.1:5301"},
-		{Name: "http", Protocol: "http", Addr: "127.0.0.1:8080"},
-		{Name: "https without http3", Protocol: "https", Addr: "127.0.0.1:8443"},
-		{Name: "first site of an http3 address", Protocol: "https", Addr: "127.0.0.1:9443"},
-		{Name: "the site that has http3", Protocol: "https", Addr: "127.0.0.1:9443", HTTP3: true},
-		{Name: "http on a port an https address has", Protocol: "http", Addr: "127.0.0.1:9443"},
+// The trusts that datagrams from relays are checked with, and so the keys
+// that are noted: those of the udp listeners that run, and of every https
+// listener of an address that has had http3 set since the start. A reload
+// neither starts nor stops HTTP/3 on an address: one that had it may
+// still serve it when the configuration in force no longer says so.
+func TestRelayTrusts(t *testing.T) {
+	trusted := func(name, protocol, addr string, http3 bool) *ListenerConfig {
+		return &ListenerConfig{Name: name, Protocol: protocol, Addr: addr, HTTP3: http3, rangeSize: 1,
+			proxyTrust: newProxyTrust([]string{"127.0.0.0/8"}, [][]byte{sigKeyA}, true, time.Second)}
 	}
-	want := map[string]bool{"udp": true, "first site of an http3 address": true, "the site that has http3": true}
-	relayed := relayedDatagrams(listeners)
-	for _, l := range listeners {
-		if got := relayed(l); got != want[l.Name] {
-			t.Errorf("%s: takes datagrams from relays: %v, want %v", l.Name, got, want[l.Name])
+	names := func(e *Engine, listeners []*ListenerConfig) string {
+		var out []string
+		for _, rt := range e.relayTrusts(listeners) {
+			out = append(out, rt.name)
 		}
+		return strings.Join(out, ", ")
+	}
+	portA, portB := trusted("range-7300", "udp", "127.0.0.1:7300", false), trusted("range-7301", "udp", "127.0.0.1:7301", false)
+	portA.rangeSize, portA.Port, portB.rangeSize, portB.Port = 2, 7300, 2, 7301
+	portB.proxyTrust = portA.proxyTrust // the ports of a range share their trust
+	start := []*ListenerConfig{
+		trusted("udp", "udp", "127.0.0.1:5300", false),
+		portA, portB,
+		trusted("tcp", "tcp", "127.0.0.1:5301", false),
+		trusted("http", "http", "127.0.0.1:8080", false),
+		trusted("https without http3", "https", "127.0.0.1:8443", false),
+		trusted("first site of an http3 address", "https", "127.0.0.1:9443", false),
+		trusted("the site that has http3", "https", "127.0.0.1:9443", true),
+		trusted("http on a port an https address has", "http", "127.0.0.1:9443", false),
+		{Name: "udp without relays", Protocol: "udp", Addr: "127.0.0.1:5302"},
+	}
+	e := NewEngine(&config.Config{})
+	e.beginTrust(start)
+	if got, want := names(e, start), "udp, range, first site of an http3 address, the site that has http3"; got != want {
+		t.Fatalf("at the start, the listeners whose trusts note: %s; want %s", got, want)
+	}
+	// The udp listeners run with the trusts they started with. A reload
+	// reads the configuration again: its udp listeners are others, with
+	// trusts of their own that check no datagram, and it takes http3 off
+	// the address that had it.
+	e.l4Running = map[string]*ListenerConfig{}
+	for _, l := range start {
+		if l.Protocol == "udp" || l.Protocol == "tcp" {
+			e.l4Running[l4Key(l)] = l
+		}
+	}
+	reloaded := []*ListenerConfig{
+		trusted("udp", "udp", "127.0.0.1:5300", false),
+		trusted("https without http3", "https", "127.0.0.1:8443", false),
+		trusted("first site of an http3 address", "https", "127.0.0.1:9443", false),
+		trusted("the site that had http3", "https", "127.0.0.1:9443", false),
+	}
+	e.beginTrust(reloaded)
+	got := e.relayTrusts(reloaded)
+	if names := names(e, reloaded); names != "range, udp, first site of an http3 address, the site that had http3" {
+		t.Fatalf("after a reload that took http3 off its address, the listeners whose trusts note: %s; want the two udp listeners that run, and both sites of the address that had http3", names)
+	}
+	for _, rt := range got {
+		if rt.name == "udp" && rt.trust != start[0].proxyTrust.shared() {
+			t.Fatal("after a reload, the trust that notes for the udp listener is the one the reload read, not the one that runs")
+		}
+	}
+}
+
+// An address that serves HTTP/3 through relays, and a reload that takes
+// http3 from its sites: HTTP/3 goes on being served there until the
+// restart, and its datagrams go on being held to the file and noted.
+func TestReplayState_AnAddressThatHadHTTP3KeepsItsNotes(t *testing.T) {
+	pki := newSTPKI(t, "notes-h3")
+	web, _ := stTCPEchoBackend(t)
+	dir := stStateDir(t)
+	addr := stFreeTCPAddr(t)
+	mk := func(http3 bool) *config.Config {
+		return &config.Config{Version: "2", Server: config.ServerConfig{StateDir: dir, ShutdownTimeout: "1s"},
+			Listeners: []config.Listener{{Name: "site", Bind: addr, Protocol: "https", HTTP3: http3, Backend: "web",
+				TLS:             config.TLSConfig{Cert: pki.srvCert, Key: pki.srvKey},
+				AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"}},
+			Backends: []config.Backend{{Name: "web", Servers: []string{web}}}}
+	}
+	e := stStart(t, mk(true), nil)
+	// The trust the address checks its relays' datagrams with now.
+	trust := func() *proxy.Trust {
+		e.reloadMu.Lock()
+		defer e.reloadMu.Unlock()
+		return e.Listeners[0].proxyTrust.shared()
+	}
+	_, ends := stRelaySocket(t, stFreeUDPAddr(t))
+	counter := uint64(0)
+	ahead := func(seconds int) (time.Time, error) {
+		counter++
+		now := time.Now()
+		signed := now.Add(time.Duration(seconds) * time.Second)
+		d := signedUDPDatagramV2At(t, sigKeyA, "198.51.100.90:4000", ends.Receiver.String(), []byte("x"), ends, counter, signed)
+		h, consumed, err := proxy.ParseDatagramStrict(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = trust().VerifyFromAt(h, d[consumed:], true, ends, now)
+		return signed, err
+	}
+	signed, err := ahead(20)
+	if !errors.Is(err, proxy.ErrSignedPastNote) {
+		t.Fatalf("http3 on, a datagram signed 20 s ahead: %v; want it to wait for its note", err)
+	}
+	stNoteReaches(t, e, dir, sigKeyA, signed)
+
+	before := trust()
+	if err := e.Reload(mk(false)); err != nil {
+		t.Fatal(err)
+	}
+	if trust() == before {
+		t.Fatal("the reload left the address its trust: the test shows nothing")
+	}
+	signed, err = ahead(29)
+	if !errors.Is(err, proxy.ErrSignedPastNote) {
+		t.Fatalf("http3 taken off by a reload, a datagram signed 29 s ahead, checked with the trust the address has now: %v; want it to wait for its note as before the reload", err)
+	}
+	stNoteReaches(t, e, dir, sigKeyA, signed)
+}
+
+// A key that a reload takes out is a key no listener has: it is led by
+// the clock no further and keeps what was noted for it; when a reload
+// brings it back, its datagrams signed up to then are refused. However
+// many keys the reloads of one nvelox rotate through, the keys in use
+// are the ones its listeners have.
+func TestReplayState_AKeyAReloadTakesOut(t *testing.T) {
+	be, got := stUDPBackend(t, nil)
+	dir := stStateDir(t)
+	addr := stFreeUDPAddr(t)
+	keyOf := func(i int) []byte { return fmt.Appendf(nil, "signing-key-rotated-%02d-0123456789abcdef", i) }
+	e := stStart(t, stStateConfig(dir, addr, be, sigKeyA), func(e *Engine) { e.udpNoReplyTimeout = 300 * time.Millisecond })
+	table := func() (inUse, all int, a *replayNote) {
+		e.reloadMu.Lock()
+		n := e.notes
+		e.reloadMu.Unlock()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for _, note := range n.m {
+			if note.used {
+				inUse++
+			}
+		}
+		return inUse, len(n.m), n.m[proxy.KeyIDOf(sigKeyA)]
+	}
+	relay, ends := stRelaySocket(t, addr)
+	taken := time.Now()
+	stSend(t, relay, signedUDPDatagramV2At(t, sigKeyA, "198.51.100.91:4000", addr, []byte("taken with the first key"), ends, 9000, taken))
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "taken with the first key" {
+		t.Fatalf("the datagram: backend got %q (ok=%v)", b, ok)
+	}
+	// Twenty reloads, each with a new key in the place of the one before.
+	for i := range 20 {
+		if err := e.Reload(stStateConfig(dir, addr, be, keyOf(i))); err != nil {
+			t.Fatal(err)
+		}
+		if inUse, _, _ := table(); inUse != 1 {
+			t.Fatalf("after reload %d, which put one key in the place of another, %d keys are in use; want the one the listener has", i+1, inUse)
+		}
+	}
+	inUse, all, a := table()
+	if inUse != 1 || all != 21 || a == nil || a.used {
+		t.Fatalf("after the reloads %d keys are in use of %d noted; want 1 of 21, and the first key not among those in use", inUse, all)
+	}
+	// The key that is out keeps a note that holds what was taken with it,
+	// and the note stands still.
+	held, _ := stNoted(t, dir, sigKeyA)
+	if held < uint64(taken.Unix()) {
+		t.Fatalf("the key that was taken out is noted at %d; a datagram signed at %d was taken with it", held, taken.Unix())
+	}
+	last := keyOf(19)
+	now, _ := stNoted(t, dir, last)
+	waitFor(t, "the note of the key in use to go on with the clock", func() bool {
+		later, _ := stNoted(t, dir, last)
+		return later >= now+2
+	})
+	if still, _ := stNoted(t, dir, sigKeyA); still != held {
+		t.Fatalf("no listener has the key, and its note went from %d to %d", held, still)
+	}
+	// It comes back: what was signed with it up to its note is refused,
+	// from another relay socket too (which has no window to say so).
+	if err := e.Reload(stStateConfig(dir, addr, be, sigKeyA)); err != nil {
+		t.Fatal(err)
+	}
+	beforeStart := e.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropBeforeStart}).Get
+	n := beforeStart()
+	other, otherEnds := stRelaySocket(t, addr)
+	stSend(t, other, signedUDPDatagramV2At(t, sigKeyA, "198.51.100.91:4000", addr, []byte("signed when the key was in use before"), otherEnds, 9001, taken))
+	if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+		t.Fatalf("the key came back, and a datagram signed with it when it was in use before was forwarded: %q", b)
+	}
+	waitFor(t, "it counted as signed_before_start", func() bool { return beforeStart() == n+1 })
+	fresh := time.Unix(int64(held)+1, 0)
+	stNoteReaches(t, e, dir, sigKeyA, fresh)
+	stSend(t, other, signedUDPDatagramV2At(t, sigKeyA, "198.51.100.91:4000", addr, []byte("signed past its note"), otherEnds, 9002, fresh))
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "signed past its note" {
+		t.Fatalf("the key came back, a datagram signed past its note: backend got %q (ok=%v)", b, ok)
+	}
+}
+
+// A reload before nvelox serves (it has bound its ports and not yet
+// switched its user): the udp listeners that run are the ones the start
+// made, and they note, not the ones the reload read.
+func TestReplayState_AReloadBeforeServing(t *testing.T) {
+	be, got := stUDPBackend(t, nil)
+	dir := stStateDir(t)
+	addr := stFreeUDPAddr(t)
+	cfg := stStateConfig(dir, addr, be, sigKeyA)
+	cfg.Version = "2"
+	exp, err := ExpandListeners(cfg.Listeners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(cfg)
+	e.Listeners = exp
+	e.udpNoReplyTimeout = 300 * time.Millisecond
+	e.HoldServing()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Start(ctx) }()
+	select {
+	case <-e.Ready():
+	case err := <-done:
+		t.Fatalf("the engine did not bind: %v", err)
+	}
+	defer func() { cancel(); <-done }()
+	again := stStateConfig(dir, addr, be, sigKeyA)
+	again.Version = "2"
+	if err := e.Reload(again); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Serve(); err != nil {
+		t.Fatal(err)
+	}
+	relay, ends := stRelaySocket(t, addr)
+	signed := time.Now().Add(20 * time.Second)
+	d := signedUDPDatagramV2At(t, sigKeyA, "198.51.100.92:4000", addr, []byte("signed 20 s ahead"), ends, 9100, signed)
+	pastNote := e.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropPastNote}).Get
+	n := pastNote()
+	stSend(t, relay, d)
+	if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+		t.Fatalf("after a reload before serving, a datagram signed 20 s ahead was forwarded at once: %q (the listener that runs has no notes)", b)
+	}
+	waitFor(t, "it counted as signed_past_note", func() bool { return pastNote() == n+1 })
+	stNoteReaches(t, e, dir, sigKeyA, signed)
+	stSend(t, relay, d)
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "signed 20 s ahead" {
+		t.Fatalf("the datagram again, once the file holds its time: backend got %q (ok=%v)", b, ok)
+	}
+}
+
+// What the log says of a note that is ahead of the clock: at the start,
+// and at a reload that brings the key back.
+func TestReplayState_ANoteAheadIsSaid(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "error.log")
+	if err := logging.Init("info", filepath.Join(t.TempDir(), "access.log"), logPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logging.Init("warning", "", "") })
+	said := func() (lines []string) {
+		data, _ := os.ReadFile(logPath)
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, "its relays' datagrams are refused for the next") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	be, _ := stUDPBackend(t, nil)
+	dir := stStateDir(t)
+	addr := stFreeUDPAddr(t)
+	seed, _, err := replaystate.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ahead := uint64(time.Now().Unix()) + 300
+	if err := seed.Save([]replaystate.Note{{Key: proxy.KeyIDOf(sigKeyA), Time: ahead}, {Key: proxy.KeyIDOf(sigKeyB), Time: ahead}}); err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+	e := stStart(t, stStateConfig(dir, addr, be, sigKeyA), nil)
+	lines := said()
+	if len(lines) != 1 || !strings.Contains(lines[0], "listener noted") || !strings.Contains(lines[0], "[WARN]") {
+		t.Fatalf("a start with a note 300 s ahead of the clock: the log says %q; want one warning that names the listener", lines)
+	}
+	// A reload that changes nothing says nothing again; one that brings
+	// the second key, whose note is ahead too, says so.
+	if err := e.Reload(stStateConfig(dir, addr, be, sigKeyA)); err != nil {
+		t.Fatal(err)
+	}
+	if lines := said(); len(lines) != 1 {
+		t.Fatalf("a reload that brought no key: the log says %q; want nothing more", lines[1:])
+	}
+	if err := e.Reload(stStateConfig(dir, addr, be, sigKeyA, sigKeyB)); err != nil {
+		t.Fatal(err)
+	}
+	if lines := said(); len(lines) != 2 || !strings.Contains(lines[1], "listener noted") {
+		t.Fatalf("a reload that brought a key whose note is 300 s ahead: the log says %q; want a second line for the listener", lines)
 	}
 }
 

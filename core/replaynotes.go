@@ -92,6 +92,8 @@ type replayNotes struct {
 	clock   relayTime
 	lastErr time.Time // when a write that failed was last logged
 	said    bool      // it was logged since the notes were last written
+	// fresh are the keys that came into use since keep was last asked.
+	fresh map[proxy.KeyID]bool
 
 	// failing: the notes cannot be written (the last write failed, or
 	// took longer than replayNoteStuck, whether it has ended or not).
@@ -148,12 +150,35 @@ func (n *replayNotes) of(id proxy.KeyID) proxy.KeyNote {
 		n.m[id] = e
 	}
 	if !e.used {
-		// A key this process did not have (a reload brought it): its
-		// note is written now, not at the next turn.
+		// A key no listener had (a reload brought it): its note is
+		// written now, not at the next turn.
 		e.used = true
+		if n.fresh == nil {
+			n.fresh = make(map[proxy.KeyID]bool)
+		}
+		n.fresh[id] = true
 		n.kick()
 	}
 	return proxy.KeyNote{Newest: &e.newest, Floor: e.floor, Noted: &e.noted, Past: n.past(e)}
+}
+
+// keep tells the notes which keys the listeners have now. A key that a
+// reload took out is led by the clock no further, and is no longer
+// written each second: it keeps what the file holds for it and what was
+// taken with it, as a key no listener has (notes), and when a reload
+// brings it back, its datagrams signed up to then are refused. keep
+// returns the keys that came into use since it was last asked.
+func (n *replayNotes) keep(inUse map[proxy.KeyID]bool) (fresh map[proxy.KeyID]bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id, e := range n.m {
+		if e.used && !inUse[id] {
+			e.used = false
+			e.floor = max(e.floor, e.wrote, e.newest.Load())
+		}
+	}
+	fresh, n.fresh = n.fresh, nil
+	return fresh
 }
 
 // kick has the notes written now.
@@ -264,6 +289,11 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 	}
 	out = make([]replaystate.Note, 0, len(n.m))
 	for id, e := range n.m {
+		if !e.used && e.wanted.Load() > e.floor {
+			// A datagram signed with it was refused for its note: a
+			// listener has the key after all.
+			e.used = true
+		}
 		t := e.floor
 		switch {
 		case last:
@@ -416,19 +446,95 @@ func (n *replayNotes) close() {
 	}
 }
 
-// relayedDatagrams returns which of listeners take datagrams from relays:
-// the udp ones, and the https ones of an address that serves HTTP/3 (the
-// sites of an address share one PROXY trust for it). Only their keys are
-// noted: a connection's header has no window to have lost.
-func relayedDatagrams(listeners []*ListenerConfig) func(*ListenerConfig) bool {
-	h3 := make(map[string]bool)
-	for _, l := range listeners {
-		if l.Protocol == "https" && l.HTTP3 {
-			h3[l.Addr] = true
+// relayTrust is a PROXY trust that datagrams from relays are checked
+// with, and the name of its listener for the log.
+type relayTrust struct {
+	trust *proxy.Trust
+	name  string
+}
+
+// relayTrusts returns the trusts that datagrams from relays are checked
+// with, listeners being the configuration in force: those of the udp
+// listeners that run, which keep the trust they started with whatever a
+// reload reads, and those of the https listeners of every address that
+// has had http3 set since the engine started (h3Addrs). Only their keys
+// are noted: a connection's header has no window to have lost.
+func (e *Engine) relayTrusts(listeners []*ListenerConfig) []relayTrust {
+	var out []relayTrust
+	seen := make(map[*proxy.Trust]bool)
+	add := func(l *ListenerConfig) {
+		t := l.proxyTrust.shared()
+		if t == nil || seen[t] {
+			return // the ports of a range share their trust
+		}
+		seen[t] = true
+		name := l.Name
+		if l.rangeSize > 1 {
+			name = strings.TrimSuffix(name, "-"+strconv.Itoa(l.Port))
+		}
+		out = append(out, relayTrust{t, name})
+	}
+	udp := listeners
+	if len(e.l4Running) > 0 {
+		udp = make([]*ListenerConfig, 0, len(e.l4Running))
+		for _, l := range e.l4Running {
+			udp = append(udp, l)
+		}
+		sort.Slice(udp, func(i, j int) bool { return udp[i].Name < udp[j].Name })
+	}
+	for _, l := range udp {
+		if l.Protocol == "udp" {
+			add(l)
 		}
 	}
-	return func(l *ListenerConfig) bool {
-		return l.Protocol == "udp" || l.Protocol == "https" && h3[l.Addr]
+	for _, l := range listeners {
+		if l.Protocol == "https" && e.h3Addrs[l.Addr] {
+			add(l)
+		}
+	}
+	return out
+}
+
+// noteTrusts gives the trusts that datagrams from relays are checked with
+// (relayTrusts) where they note what is to outlive the process, tells the
+// notes which keys are in use now, and says in the log for which
+// listeners a key that came into use has a note ahead of the clock. It is
+// called once server.state_dir is open, and by every reload once the
+// running listeners have their keys. The caller holds reloadMu.
+func (e *Engine) noteTrusts(listeners []*ListenerConfig) {
+	n := e.notes
+	if n == nil {
+		return
+	}
+	trusts := e.relayTrusts(listeners)
+	inUse := make(map[proxy.KeyID]bool)
+	for _, rt := range trusts {
+		rt.trust.SetNotes(n.of)
+		for _, k := range rt.trust.Keys() {
+			inUse[proxy.KeyIDOf(k)] = true
+		}
+	}
+	fresh := n.keep(inUse)
+	// Said whenever a listener's relays are refused for a note: for a few
+	// seconds after a nvelox that was killed (its notes reach
+	// replayNoteAhead past the clock) or one of whose relays runs ahead;
+	// for longer when the clock was set back.
+	now := time.Now()
+	for _, rt := range trusts {
+		var came [][]byte
+		for _, k := range rt.trust.Keys() {
+			if fresh[proxy.KeyIDOf(k)] {
+				came = append(came, k)
+			}
+		}
+		d := n.refusedFor(now, came)
+		switch {
+		case d <= 0:
+		case d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second:
+			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", rt.name, d.Round(time.Second))
+		default:
+			logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted, which is ahead of the clock as it reads now (the clock was set back, or was ahead while they were noted). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", rt.name, d.Round(time.Second))
+		}
 	}
 }
 
@@ -454,31 +560,7 @@ func (e *Engine) beginNotes(n *replayNotes) {
 	if e.Metrics != nil {
 		n.failed = e.Metrics.GetCounter("nvelox_state_dir_write_errors_total", nil).Inc
 	}
-	e.beginTrust(e.Listeners)
-	// Said whenever a listener's relays are refused for a note: for a few
-	// seconds after a nvelox that was killed (its notes reach
-	// replayNoteAhead past the clock) or one of whose relays runs ahead;
-	// for longer when the clock was set back.
-	now, relayed, said := time.Now(), relayedDatagrams(e.Listeners), make(map[*proxy.Trust]bool)
-	for _, l := range e.Listeners {
-		t := l.proxyTrust.shared()
-		if t == nil || !relayed(l) || said[t] {
-			continue
-		}
-		said[t] = true // the ports of a range share their trust: said once
-		name := l.Name
-		if l.rangeSize > 1 {
-			name = strings.TrimSuffix(name, "-"+strconv.Itoa(l.Port))
-		}
-		d := n.refusedFor(now, t.Keys())
-		switch {
-		case d <= 0:
-		case d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second:
-			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", name, d.Round(time.Second))
-		default:
-			logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then, which is ahead of the clock as it reads now (the clock was set back, or was ahead while that nvelox ran). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", name, d.Round(time.Second))
-		}
-	}
+	e.noteTrusts(e.Listeners)
 	// The first notes, ahead of the clock, before a datagram is taken. A
 	// write that does not end does not hold the start up: after
 	// replayNoteStuck the notes count as ones that cannot be written
