@@ -9,7 +9,10 @@ package core
 // ahead of what is taken: every replayNoteEvery a key's note is written
 // replayNoteAhead past the clock, whether datagrams come or not, and a
 // datagram signed past what the file holds is not taken: the note is
-// extended at once, and the relay's next one passes (past). Only while
+// extended at once, to replayNoteAhead past it (past). The clock counts
+// only once a relay's datagram was signed by it (lead): a nvelox that has
+// just started writes no note before its relays' first datagram, which
+// waits for its note like any other signed past it. Only while
 // the notes cannot be written are such datagrams taken all the same; that
 // is logged and counted, and a nvelox that ends then, stopped or killed,
 // leaves the notes of the last write that went through.
@@ -88,8 +91,10 @@ type replayNotes struct {
 	mu     sync.Mutex
 	m      map[proxy.KeyID]*replayNote
 	inFile int // how many notes the file holds
-	// clock is the reading of the two clocks the notes go on from (lead).
+	// clock is the reading of the two clocks the notes go on from, once
+	// they are led by it (lead).
 	clock   relayTime
+	led     bool
 	lastErr time.Time // when a write that failed was last logged
 	said    bool      // it was logged since the notes were last written
 	// fresh are the keys that came into use since keep was last asked.
@@ -123,7 +128,7 @@ func openReplayNotes(dir string) (*replayNotes, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &replayNotes{store: store, m: make(map[proxy.KeyID]*replayNote, len(loaded)), clock: relayNow(),
+	n := &replayNotes{store: store, m: make(map[proxy.KeyID]*replayNote, len(loaded)),
 		wake: make(chan struct{}, 1), stuck: replayNoteStuck, stop: make(chan struct{}), done: make(chan struct{})}
 	for _, l := range loaded {
 		e := n.m[l.Key]
@@ -231,37 +236,47 @@ func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration)
 }
 
 // lead returns the time (unix seconds) the notes are kept ahead of at
-// now: the system's clock, as far as it can be gone by. Set back, it is
-// followed at once. Set forward, it is followed only as far as a relay's
-// datagram was signed: asked is the newest time one was refused for (0:
-// none since the last write), and relays do sign by that time. Until then
-// the time goes on from the last reading, at the pace of the time since
-// the process began. A clock that jumps ahead and is set right again so
-// leaves no note for a time no relay signed at: after a kill, such a note
-// would refuse the relays until the clock had passed it. The caller holds
-// mu.
+// now, 0 while there is none: the system's clock, as far as it can be
+// gone by. asked is the newest time a relay's datagram was refused for
+// its note (0: none since the last write): relays do sign by that time.
+//
+// The clock counts for nothing until a relay's datagram was signed by it.
+// A nvelox that starts with its clock ahead so leaves no note for a time
+// no relay signed at: after a kill, such a note would refuse the relays
+// until the clock had passed it, and only a new key would end that. With
+// the first datagram that asks, the notes begin at the time it was signed
+// at, and go on from there at the pace of the time since the process
+// began. After that the clock is followed: set back, at once; set
+// forward, only as far as a datagram that asks was signed. The caller
+// holds mu.
 func (n *replayNotes) lead(now relayTime, asked uint64) uint64 {
+	// A relay signed in the second asked: its clock read less than a
+	// second past it.
+	signed := min(now.wall, int64(asked+1)*int64(time.Second))
+	if !n.led {
+		if asked == 0 {
+			return 0
+		}
+		n.led, n.clock = true, relayTime{wall: signed, since: now.since}
+	}
 	run := n.clock.wall + (now.since - n.clock.since)
 	switch {
 	case now.wall < run:
 		n.clock, run = now, now.wall
-	case asked != 0:
-		// A relay signed in the second asked: its clock read less than
-		// a second past it.
-		if to := min(now.wall, int64(asked+1)*int64(time.Second)); to > run {
-			n.clock, run = relayTime{wall: to, since: now.since}, to
-		}
+	case asked != 0 && signed > run:
+		n.clock, run = relayTime{wall: signed, since: now.since}, signed
 	}
 	return uint64(max(run, 0) / int64(time.Second))
 }
 
 // notes returns what the file is to hold at now, and whether that differs
 // from what it holds. While nvelox runs: for each key that is in use the
-// newest time it took, the newest one asked for, or the clock (lead),
-// whichever is latest, and replayNoteAhead more; never less than the file
-// holds already, as datagrams signed up to then are taken meanwhile. At
-// the stop (last): the newest time taken. Never less than the process
-// before noted.
+// newest time it took, the newest one asked for, or the clock once the
+// notes are led by it (lead), whichever is latest, and replayNoteAhead
+// more; never less than the file holds already, as datagrams signed up to
+// then are taken meanwhile. A key nothing was signed with, before the
+// clock counts, has no note to write. At the stop (last): the newest time
+// taken. Never less than the process before noted.
 func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, changed bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -299,7 +314,10 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 		case last:
 			t = max(t, e.newest.Load())
 		case e.used:
-			t = max(t, e.wrote, max(e.newest.Load(), e.wanted.Load(), clock)+replayNoteAhead)
+			t = max(t, e.wrote)
+			if ahead := max(e.newest.Load(), e.wanted.Load(), clock); ahead != 0 {
+				t = max(t, ahead+replayNoteAhead)
+			}
 		}
 		if t = min(t, replaystate.MaxTime); t == 0 {
 			continue
@@ -554,27 +572,16 @@ func (e *Engine) openState() error {
 }
 
 // beginNotes has the listeners' trusts note in n, the open
-// server.state_dir, and returns once the first notes are written.
+// server.state_dir, and starts its writer.
 func (e *Engine) beginNotes(n *replayNotes) {
 	e.notes = n
 	if e.Metrics != nil {
 		n.failed = e.Metrics.GetCounter("nvelox_state_dir_write_errors_total", nil).Inc
 	}
 	e.noteTrusts(e.Listeners)
-	// The first notes, ahead of the clock, before a datagram is taken. A
-	// write that does not end does not hold the start up: after
-	// replayNoteStuck the notes count as ones that cannot be written
-	// (save), and nvelox serves.
-	first := make(chan struct{})
-	go func() {
-		n.save(relayNow(), false)
-		close(first)
-		n.run()
-	}()
-	select {
-	case <-first:
-	case <-time.After(n.stuck):
-	}
+	// No note is written at a start: the first one comes with the first
+	// datagram a relay signs (lead).
+	go n.run()
 }
 
 // closeState writes the notes a last time and gives server.state_dir up.
