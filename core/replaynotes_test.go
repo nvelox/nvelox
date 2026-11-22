@@ -1869,6 +1869,23 @@ func TestReplayNotes_KeysNoListenerHas(t *testing.T) {
 	if len(notes) != replayNotesUnused+1 || oldest != 2010 {
 		t.Fatalf("%d notes kept, the oldest of the keys no listener has at %d; want %d and 2010 (the ten oldest gone)", len(notes), oldest, replayNotesUnused+1)
 	}
+	// A key that this nvelox had, and that a reload took out, counts by
+	// the time of its note like the others: it has no time from a nvelox
+	// before, and is not the first to go for that.
+	keyC := []byte("signing-key-C-0123456789abcdef0123456789")
+	idC := proxy.KeyIDOf(keyC)
+	c := n.of(idC)
+	stFirstDatagram(t, n, c, 6000)
+	n.save(stNoteTime(6000, 1), false)
+	n.keep(map[proxy.KeyID]bool{idA: true})
+	notes, _ = n.notes(stNoteTime(6001, 2), false)
+	kept := false
+	for _, note := range notes {
+		kept = kept || note.Key == idC && note.Time == 6000+replayNoteAhead
+	}
+	if !kept || len(notes) != replayNotesUnused+1 {
+		t.Fatalf("a key this nvelox had, taken out by a reload, with %d notes of keys no listener has: its note of %d was kept: %v, %d notes in all; want it kept, as its note is far from the oldest of them, and %d notes", replayNotesUnused, 6000+replayNoteAhead, kept, len(notes), replayNotesUnused+1)
+	}
 	go n.run()
 	n.close()
 }
