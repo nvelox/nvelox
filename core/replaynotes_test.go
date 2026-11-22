@@ -1549,6 +1549,67 @@ func TestReplayNotes_AStopDoesNotWaitForAWriteThatDoesNotEnd(t *testing.T) {
 	}
 }
 
+// A key that a reload takes out, at the notes' table: it is led by the
+// clock no further and keeps its note; when a reload brings it back it
+// comes with the time up to which its datagrams are refused; and a key
+// that was taken for out while a listener has it after all is in use again
+// with the first datagram that asks for its note.
+func TestReplayNotes_AKeyTakenOut(t *testing.T) {
+	dir := stStateDir(t)
+	n, err := openReplayNotes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyC := []byte("signing-key-C-0123456789abcdef0123456789")
+	idA, idC := proxy.KeyIDOf(sigKeyA), proxy.KeyIDOf(keyC)
+	a, c := n.of(idA), n.of(idC)
+	// The keys that came into use, told once.
+	if fresh := n.keep(map[proxy.KeyID]bool{idA: true, idC: true}); len(fresh) != 2 || !fresh[idA] || !fresh[idC] {
+		t.Fatalf("two keys came into use: keep tells of %d", len(fresh))
+	}
+	if fresh := n.keep(map[proxy.KeyID]bool{idA: true, idC: true}); len(fresh) != 0 {
+		t.Fatalf("asked again, keep tells of %d keys that came into use; want none", len(fresh))
+	}
+	at := func(s int64) relayTime { return stNoteTime(s, s-2000) }
+	n.save(at(2000), false)
+	a.Newest.Store(2002)
+	// A reload takes the first key out.
+	n.keep(map[proxy.KeyID]bool{idC: true})
+	n.save(at(2010), false)
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != 2000+replayNoteAhead || c.Noted.Load() != 2010+replayNoteAhead {
+		t.Fatalf("ten seconds after the first key was taken out, the file holds %d for it and %d for the key in use; want %d still, and %d", noted, c.Noted.Load(), 2000+replayNoteAhead, 2010+replayNoteAhead)
+	}
+	// It comes back, with what was noted for it as the time up to which
+	// its datagrams are refused, and is told of as a key that came.
+	back := n.of(idA)
+	if back.Floor != 2000+replayNoteAhead || back.Newest != a.Newest {
+		t.Fatalf("the key came back with the floor %d; want %d, what the file held for it when it went", back.Floor, 2000+replayNoteAhead)
+	}
+	if fresh := n.keep(map[proxy.KeyID]bool{idA: true, idC: true}); len(fresh) != 1 || !fresh[idA] {
+		t.Fatalf("the key came back: keep tells of %d keys that came into use; want it alone", len(fresh))
+	}
+	n.save(at(2011), false)
+	if a.Noted.Load() != 2011+replayNoteAhead {
+		t.Fatalf("back in use, the key's note is %d, want %d, ahead of the clock again", a.Noted.Load(), 2011+replayNoteAhead)
+	}
+	// Taken for out although a listener has it: a datagram signed with
+	// it asks for its note, and the key is in use again.
+	n.keep(map[proxy.KeyID]bool{idC: true})
+	n.save(at(2020), false)
+	if a.Noted.Load() != 2011+replayNoteAhead {
+		t.Fatalf("taken for out, the key's note went to %d", a.Noted.Load())
+	}
+	if take := a.Past(2019); take {
+		t.Fatal("a datagram signed past the note of a key that was taken for out: taken")
+	}
+	n.save(at(2020), false)
+	if a.Noted.Load() != 2020+replayNoteAhead {
+		t.Fatalf("a datagram asked for the note of a key that was taken for out: the note is %d; want %d, ahead of the clock again", a.Noted.Load(), 2020+replayNoteAhead)
+	}
+	go n.run()
+	n.close()
+}
+
 // A file that holds two notes for one key (no nvelox writes one): the
 // later one counts.
 func TestReplayNotes_ANoteWrittenTwice(t *testing.T) {
