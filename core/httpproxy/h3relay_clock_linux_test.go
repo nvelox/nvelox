@@ -56,6 +56,26 @@ func h3Relayed(t *testing.T, from netip.AddrPort, client string, signed int64, c
 	return append(hdr, payload...)
 }
 
+// relayedAt is relayed at the time at of the two clocks.
+func (c *h3RelayConn) relayedAt(tr *proxy.Trust, from, to netip.AddrPort, data []byte, at h3Time) ([]byte, string, error) {
+	hdr, payload, reason, cause := h3RelayParse(tr, data)
+	if reason != "" {
+		return nil, reason, cause
+	}
+	return c.verified(tr, from, to, hdr, payload, at)
+}
+
+// relayedAt is Datagram for a trusted relay's datagram, at the time at of
+// the two clocks.
+func (h fastHost) relayedAt(state *any, tr *proxy.Trust, from netip.AddrPort, to web.Dest, d []byte, at h3Time) ([]byte, netip.AddrPort, bool) {
+	hdr, payload, reason, cause := h3RelayParse(tr, d)
+	if reason != "" {
+		h.g.proxyRejected(net.UDPAddrFromAddrPort(from), reason, cause)
+		return nil, netip.AddrPort{}, false
+	}
+	return h.verified(state, tr, from, to, hdr, payload, at)
+}
+
 // h3Path is one of the two paths a relay's HTTP/3 datagram takes: take
 // gives it the datagram d of the relay socket from at the time at of the
 // two clocks, and returns why it was dropped ("": passed on to QUIC); pins
@@ -319,6 +339,52 @@ func TestH3Pins_AFullTableMakesRoom(t *testing.T) {
 	})
 }
 
+// A table that is full of pins in use has no room to find: it is looked
+// through for room once in h3RelayFullEvery at most, so that the datagrams
+// of relay sockets it has no room for do not each cost a walk through
+// 65,536 pins. Room that appears is found at the next look.
+func TestH3Pins_AFullTableIsLookedThroughOnceASecond(t *testing.T) {
+	h3BothPaths(t, func(t *testing.T, p h3Path) {
+		first := netip.MustParseAddrPort("127.0.0.70:7000")
+		c := h3Clocks{wall: h3SignedAt, since: 500}
+		if reason := p.take(first, h3Relayed(t, first, "203.0.113.9:4321", c.wall, 5), c.now()); reason != "" {
+			t.Fatalf("the datagram: %q", reason)
+		}
+		pins := p.pins()
+		busy := netip.MustParseAddr("127.0.0.72")
+		for port := 1; len(pins.pins) < h3RelayPinsMax; port++ {
+			pins.pins[netip.AddrPortFrom(busy, uint16(port))] = h3Pin{client: netip.MustParseAddrPort("203.0.113.1:1"), seen: c.now().since}
+		}
+		fresh := netip.MustParseAddrPort("127.0.0.71:7000")
+		d := h3Relayed(t, fresh, "203.0.113.9:4321", c.wall, 1)
+		if reason := p.take(fresh, d, c.now()); reason != h3RelayTableFull {
+			t.Fatalf("a new relay socket with the table full of pins in use: %q, want %q", reason, h3RelayTableFull)
+		}
+		// Ten pins run out: there would be room now.
+		for port := 1; port <= 10; port++ {
+			k := netip.AddrPortFrom(busy, uint16(port))
+			old := pins.pins[k]
+			old.seen -= int64(h3RelayPinTTL) + 1
+			pins.pins[k] = old
+		}
+		half := c.now()
+		half.wall += int64(h3RelayFullEvery) / 2
+		half.since += int64(h3RelayFullEvery) / 2
+		if reason := p.take(fresh, d, half); reason != h3RelayTableFull {
+			t.Fatalf("half of h3RelayFullEvery after the table was looked through and found full: %q, want %q (it is not looked through again yet)", reason, h3RelayTableFull)
+		}
+		if len(pins.pins) != h3RelayPinsMax {
+			t.Fatalf("%d pins: the table was looked through again within h3RelayFullEvery", len(pins.pins))
+		}
+		later := c.now()
+		later.wall += int64(h3RelayFullEvery)
+		later.since += int64(h3RelayFullEvery)
+		if reason := p.take(fresh, d, later); reason != "" {
+			t.Fatalf("h3RelayFullEvery after the table was found full, with room in it now: %q, want the datagram passed on", reason)
+		}
+	})
+}
+
 // Both paths give a pin both clocks and the time its header was signed
 // at: the quic-go path from one reading of the clock, a loop from its own
 // clock and the system's.
@@ -333,13 +399,14 @@ func TestH3Pins_ClocksAndSignedTimeReachThePin(t *testing.T) {
 	// time of arrival.
 	signed := time.Now().Add(3 * time.Second)
 
-	now := time.Now()
-	if _, reason, _ := c.relayed(tr, relay, h3ClockServer, h3Relayed(t, relay, "203.0.113.9:4321", signed.Unix(), 5), now); reason != "" {
+	earlier := int64(proxy.Elapsed(time.Now()))
+	if _, reason, _ := c.relayed(tr, relay, h3ClockServer, h3Relayed(t, relay, "203.0.113.9:4321", signed.Unix(), 5)); reason != "" {
 		t.Fatalf("the quic-go path: %q", reason)
 	}
-	if pin := c.pins[relay]; pin.latest != uint64(signed.Unix()) || pin.seen != int64(proxy.Elapsed(now)) {
-		t.Errorf("the quic-go path: the pin's newest time is %d and it was seen at %d; want %d, when its header was signed, and %d, by the clock that cannot be set",
-			pin.latest, pin.seen, signed.Unix(), int64(proxy.Elapsed(now)))
+	later := int64(proxy.Elapsed(time.Now()))
+	if pin := c.pins[relay]; pin.latest != uint64(signed.Unix()) || pin.seen < earlier || pin.seen > later {
+		t.Errorf("the quic-go path: the pin's newest time is %d and it was seen at %d; want %d, when its header was signed, and between %d and %d, by the clock that cannot be set",
+			pin.latest, pin.seen, signed.Unix(), earlier, later)
 	}
 
 	var state any

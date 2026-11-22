@@ -319,17 +319,17 @@ func TestH3RelayPins(t *testing.T) {
 		c.mu.Unlock()
 	}
 
-	payload, reason, _ := c.relayed(tr, relay, server, datagram("203.0.113.9:4321"), time.Now())
+	payload, reason, _ := c.relayed(tr, relay, server, datagram("203.0.113.9:4321"))
 	if reason != "" || string(payload) != "a QUIC packet" {
 		t.Fatalf("first datagram: %q, reason %q", payload, reason)
 	}
 	if got, ok := c.client(relay); !ok || got.String() != "203.0.113.9:4321" {
 		t.Fatalf("pinned client %v, %v", got, ok)
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5"), time.Now()); reason != h3RelayClientChanged {
+	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5")); reason != h3RelayClientChanged {
 		t.Errorf("another client on the same relay socket: reason %q, want %q", reason, h3RelayClientChanged)
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, datagram("203.0.113.9:4321"), time.Now()); reason != "" {
+	if _, reason, _ := c.relayed(tr, relay, server, datagram("203.0.113.9:4321")); reason != "" {
 		t.Errorf("the pinned client again: reason %q", reason)
 	}
 	// Once the pin has expired the socket may serve another client, and
@@ -338,7 +338,7 @@ func TestH3RelayPins(t *testing.T) {
 	if _, ok := c.client(relay); ok {
 		t.Errorf("an expired pin still names a client")
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5"), time.Now()); reason != "" {
+	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5")); reason != "" {
 		t.Errorf("another client after the pin expired: reason %q", reason)
 	}
 
@@ -353,10 +353,10 @@ func TestH3RelayPins(t *testing.T) {
 	c.swept = now
 	c.mu.Unlock()
 	fresh := netip.MustParseAddrPort("192.0.2.11:7001")
-	if _, reason, _ := c.relayed(tr, fresh, server, datagram("203.0.113.9:4321"), time.Now()); reason != h3RelayTableFull {
+	if _, reason, _ := c.relayed(tr, fresh, server, datagram("203.0.113.9:4321")); reason != h3RelayTableFull {
 		t.Errorf("a new relay socket with the table full: reason %q, want %q", reason, h3RelayTableFull)
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5"), time.Now()); reason != "" {
+	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5")); reason != "" {
 		t.Errorf("a known relay socket with the table full: reason %q", reason)
 	}
 	c.mu.Lock()
@@ -367,7 +367,9 @@ func TestH3RelayPins(t *testing.T) {
 		}
 	}
 	c.mu.Unlock()
-	if _, reason, _ := c.relayed(tr, fresh, server, datagram("203.0.113.9:4321"), time.Now()); reason != "" {
+	// (A full table is looked through for room once in h3RelayFullEvery:
+	// TestH3Pins_AFullTableIsLookedThroughOnceASecond.)
+	if _, reason, _ := c.relayedAt(tr, fresh, server, datagram("203.0.113.9:4321"), h3Now(time.Now().Add(h3RelayFullEvery))); reason != "" {
 		t.Errorf("a new relay socket once the old pins expired: reason %q", reason)
 	}
 	c.mu.Lock()
@@ -378,7 +380,7 @@ func TestH3RelayPins(t *testing.T) {
 	}
 
 	// Without keys nothing a relay sends is taken.
-	if _, reason, _ := c.relayed(proxy.NewTrust([]string{"192.0.2.0/24"}, nil), fresh, server, datagram("203.0.113.9:4321"), time.Now()); reason != proxy.RefusedSignature {
+	if _, reason, _ := c.relayed(proxy.NewTrust([]string{"192.0.2.0/24"}, nil), fresh, server, datagram("203.0.113.9:4321")); reason != proxy.RefusedSignature {
 		t.Errorf("trust without keys: reason %q, want %q", reason, proxy.RefusedSignature)
 	}
 }
@@ -421,10 +423,10 @@ func TestH3RelayPins_Counted(t *testing.T) {
 		c.mu.Unlock()
 	}
 	first := datagram("203.0.113.9:4321", relay, 500)
-	if _, reason, _ := c.relayed(tr, relay, server, first, time.Now()); reason != "" {
+	if _, reason, _ := c.relayed(tr, relay, server, first); reason != "" {
 		t.Fatalf("first datagram: reason %q", reason)
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, first, time.Now()); reason != proxy.RefusedReplayed {
+	if _, reason, _ := c.relayed(tr, relay, server, first); reason != proxy.RefusedReplayed {
 		t.Errorf("a copy: reason %q, want %q", reason, proxy.RefusedReplayed)
 	}
 	for what, e := range map[string][2]netip.AddrPort{
@@ -433,7 +435,7 @@ func TestH3RelayPins_Counted(t *testing.T) {
 		"to another address":           {relay, netip.MustParseAddrPort("192.0.2.2:443")},
 		"to another port":              {relay, netip.MustParseAddrPort("192.0.2.1:8443")},
 	} {
-		if _, reason, _ := c.relayed(tr, e[0], e[1], first, time.Now()); reason != proxy.RefusedSignature {
+		if _, reason, _ := c.relayed(tr, e[0], e[1], first); reason != proxy.RefusedSignature {
 			t.Errorf("a copy %s: reason %q, want %q", what, reason, proxy.RefusedSignature)
 		}
 	}
@@ -442,10 +444,10 @@ func TestH3RelayPins_Counted(t *testing.T) {
 	// the header still passes its time check). The client may change, the
 	// window holds.
 	age(h3RelayPinTTL)
-	if _, reason, _ := c.relayed(tr, relay, server, first, time.Now()); reason != proxy.RefusedReplayed {
+	if _, reason, _ := c.relayed(tr, relay, server, first); reason != proxy.RefusedReplayed {
 		t.Errorf("a copy once the pin stands for no client: reason %q, want %q", reason, proxy.RefusedReplayed)
 	}
-	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5", relay, 501), time.Now()); reason != "" {
+	if _, reason, _ := c.relayed(tr, relay, server, datagram("198.51.100.1:5", relay, 501)); reason != "" {
 		t.Errorf("another client once the pin stands for none: reason %q", reason)
 	}
 	// Both clocks run on past h3RelayPinTTL: no header the pin took can
@@ -464,7 +466,7 @@ func TestH3RelayPins_Counted(t *testing.T) {
 	if newest == 0 || floor != newest {
 		t.Fatalf("the floor of the relay's address is %d, want %d, the time of the newest header the pin took", floor, newest)
 	}
-	if _, reason, cause := c.relayed(tr, relay, server, first, later); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignatureExpired) {
+	if _, reason, cause := c.relayedAt(tr, relay, server, first, h3Now(later)); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignatureExpired) {
 		t.Errorf("a copy once the pin was swept: reason %q (%v), want %q: it passes its time check no longer", reason, cause, proxy.RefusedSignature)
 	}
 }
@@ -492,18 +494,18 @@ func TestH3Relay_SignedBeforeTheStart(t *testing.T) {
 	old := datagram(time.Now().Add(-5*time.Second), 500)
 	tr := proxy.NewTrust([]string{"192.0.2.0/24"}, [][]byte{h3RelayKey})
 	c := newH3RelayConn(nil, nil)
-	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, old, time.Now()); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, old); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
 		t.Fatalf("a datagram signed 5 s before the listener began: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
 	}
 	if _, _, _, reason, cause := h3RelayHeader(tr, old, ends, time.Now()); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
 		t.Fatalf("the header check: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
 	}
-	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 501), time.Now()); reason != "" {
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 501)); reason != "" {
 		t.Fatalf("a datagram signed after the listener began: reason %q (%v)", reason, cause)
 	}
 	// The same datagram, to a listener that has run for two minutes.
 	tr.SetStart(tr.Start().Add(-2 * time.Minute))
-	if _, reason, cause := newH3RelayConn(nil, nil).relayed(tr, ends.Relay, ends.Receiver, old, time.Now()); reason != "" {
+	if _, reason, cause := newH3RelayConn(nil, nil).relayed(tr, ends.Relay, ends.Receiver, old); reason != "" {
 		t.Fatalf("the same datagram, the listener two minutes old: reason %q (%v), want it taken", reason, cause)
 	}
 
@@ -514,13 +516,13 @@ func TestH3Relay_SignedBeforeTheStart(t *testing.T) {
 	start := time.Now().Add(20 * time.Second)
 	tr.SetStart(start)
 	c = newH3RelayConn(nil, nil)
-	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 502), time.Now()); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(time.Now(), 502)); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
 		t.Fatalf("the clock reads 20 s before the start, a datagram signed by it: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
 	}
 	if _, _, _, reason, cause := h3RelayHeader(tr, datagram(start.Add(-10*time.Second), 503), ends, time.Now()); reason != proxy.RefusedSignature || !errors.Is(cause, proxy.ErrSignedBeforeStart) {
 		t.Fatalf("the header check, a datagram signed 10 s before the start: reason %q (%v), want %q for its time", reason, cause, proxy.RefusedSignature)
 	}
-	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(start.Add(2*time.Second), 504), time.Now()); reason != "" {
+	if _, reason, cause := c.relayed(tr, ends.Relay, ends.Receiver, datagram(start.Add(2*time.Second), 504)); reason != "" {
 		t.Fatalf("the clock reads 20 s before the start, a datagram signed past the start: reason %q (%v), want it taken", reason, cause)
 	}
 }

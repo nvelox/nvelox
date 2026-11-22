@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pires/go-proxyproto"
+
 	"nvelox/core/logging"
 	"nvelox/proxy"
 )
@@ -64,6 +66,9 @@ const (
 	h3RelayPinsMax = 1 << 16
 	// h3RelaySweepEvery is how often expired pins are removed.
 	h3RelaySweepEvery = 15 * time.Second
+	// h3RelayFullEvery is how often a full table is looked through for
+	// room.
+	h3RelayFullEvery = time.Second
 	// h3RelayDatagramMax: the largest datagram read, with its header.
 	h3RelayDatagramMax = 64 << 10
 )
@@ -139,6 +144,11 @@ type h3Pins struct {
 	// newer (h3Pin.floor; proxy.Floors).
 	floors proxy.Floors
 	swept  int64 // h3Time.since
+	// full is when the table was last looked through for room and had
+	// none (h3Time.since; 0: never): while it stays full it is looked
+	// through once in h3RelayFullEvery at most, so that the datagrams of
+	// relay sockets it has no room for cost nothing more than that.
+	full int64
 }
 
 // h3RelayConn is the QUIC socket of a bind group with trusted relays. Only
@@ -179,7 +189,7 @@ func (c *h3RelayConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if !trustsAddr(tr, from.Addr()) {
 			return copy(p, c.buf[:n]), net.UDPAddrFromAddrPort(from), nil
 		}
-		payload, reason, cause := c.relayed(tr, from, to, c.buf[:n], time.Now())
+		payload, reason, cause := c.relayed(tr, from, to, c.buf[:n])
 		if reason != "" {
 			c.g.proxyRejected(net.UDPAddrFromAddrPort(from), reason, cause)
 			continue
@@ -189,15 +199,22 @@ func (c *h3RelayConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 // relayed checks a datagram from the trusted relay socket from, sent to to,
-// which came at now (one reading of the clock), and returns what follows
-// its header, or why it is dropped.
-func (c *h3RelayConn) relayed(tr *proxy.Trust, from, to netip.AddrPort, data []byte, now time.Time) (payload []byte, reason string, cause error) {
-	return c.relayedAt(tr, from, to, data, h3Now(now))
+// and returns what follows its header, or why it is dropped. The clock is
+// read once, and only for a datagram whose header parses.
+func (c *h3RelayConn) relayed(tr *proxy.Trust, from, to netip.AddrPort, data []byte) (payload []byte, reason string, cause error) {
+	hdr, payload, reason, cause := h3RelayParse(tr, data)
+	if reason != "" {
+		return nil, reason, cause
+	}
+	return c.verified(tr, from, to, hdr, payload, h3Now(time.Now()))
 }
 
-// relayedAt is relayed at the time at of the two clocks.
-func (c *h3RelayConn) relayedAt(tr *proxy.Trust, from, to netip.AddrPort, data []byte, at h3Time) (payload []byte, reason string, cause error) {
-	payload, client, count, reason, cause := h3RelayHeader(tr, data, proxy.Ends{Relay: from, Receiver: to}, time.Unix(0, at.wall))
+// verified checks, at the time at of the two clocks, the signature of the
+// header hdr of a datagram from the trusted relay socket from, sent to to,
+// and pins the socket to the client it names: it returns payload, what
+// follows the header, or why the datagram is dropped.
+func (c *h3RelayConn) verified(tr *proxy.Trust, from, to netip.AddrPort, hdr *proxyproto.Header, payload []byte, at h3Time) ([]byte, string, error) {
+	client, count, reason, cause := h3RelayVerify(tr, hdr, payload, proxy.Ends{Relay: from, Receiver: to}, time.Unix(0, at.wall))
 	if reason != "" {
 		return nil, reason, cause
 	}
@@ -209,36 +226,54 @@ func (c *h3RelayConn) relayedAt(tr *proxy.Trust, from, to netip.AddrPort, data [
 	return payload, "", nil
 }
 
-// h3RelayHeader checks the header of a datagram from a trusted relay's
-// socket, with the ends ends, at the time now of the system's clock (it
-// must name a datagram client and be signed over what follows it, for
-// those ends) and returns what follows it, the client it names, and the
-// counter it carries with the time it was signed at (Counted false:
-// none), or why the datagram is dropped.
-func h3RelayHeader(tr *proxy.Trust, data []byte, ends proxy.Ends, now time.Time) (payload []byte, client netip.AddrPort, count proxy.Count, reason string, cause error) {
+// h3RelayParse parses the header a datagram from a trusted relay's socket
+// must begin with (it must name a datagram client) and returns it with
+// what follows it, or why the datagram is dropped.
+func h3RelayParse(tr *proxy.Trust, data []byte) (hdr *proxyproto.Header, payload []byte, reason string, cause error) {
 	hdr, consumed, err := proxy.ParseDatagramStrict(data)
 	switch {
 	case errors.Is(err, proxy.ErrNoHeader):
-		return nil, client, count, proxy.RefusedMissing, err
+		return nil, nil, proxy.RefusedMissing, err
 	case err != nil:
-		return nil, client, count, proxy.RefusedMalformed, err
+		return nil, nil, proxy.RefusedMalformed, err
 	}
-	payload = data[consumed:]
 	// Without keys nothing could tell a relay's datagram from one with a
 	// forged source address (the configuration is refused at load; a
 	// reload that drops the key file must not open this).
 	if len(tr.Keys()) == 0 {
-		return nil, client, count, proxy.RefusedSignature, proxy.ErrSignatureMissing
+		return nil, nil, proxy.RefusedSignature, proxy.ErrSignatureMissing
 	}
-	if count, err = tr.VerifyFromAt(hdr, payload, true, ends, now); err != nil {
-		return nil, client, proxy.Count{}, proxy.RefusedSignature, err
+	return hdr, data[consumed:], "", nil
+}
+
+// h3RelayVerify checks that the header hdr of a relay's datagram, which
+// has the ends ends, is signed over payload for those ends, at the time
+// now of the system's clock, and returns the client it names, and the
+// counter it carries with the time it was signed at (Counted false: none),
+// or why the datagram is dropped.
+func h3RelayVerify(tr *proxy.Trust, hdr *proxyproto.Header, payload []byte, ends proxy.Ends, now time.Time) (client netip.AddrPort, count proxy.Count, reason string, cause error) {
+	count, err := tr.VerifyFromAt(hdr, payload, true, ends, now)
+	if err != nil {
+		return client, proxy.Count{}, proxy.RefusedSignature, err
 	}
 	ua := hdr.SourceAddr.(*net.UDPAddr)
 	ip, ok := netip.AddrFromSlice(ua.IP)
 	if !ok {
-		return nil, client, proxy.Count{}, proxy.RefusedMalformed, proxy.ErrBadHeader
+		return client, proxy.Count{}, proxy.RefusedMalformed, proxy.ErrBadHeader
 	}
-	return payload, netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), count, "", nil
+	return netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), count, "", nil
+}
+
+// h3RelayHeader is h3RelayParse and h3RelayVerify, one after the other.
+func h3RelayHeader(tr *proxy.Trust, data []byte, ends proxy.Ends, now time.Time) (payload []byte, client netip.AddrPort, count proxy.Count, reason string, cause error) {
+	hdr, payload, reason, cause := h3RelayParse(tr, data)
+	if reason != "" {
+		return nil, client, count, reason, cause
+	}
+	if client, count, reason, cause = h3RelayVerify(tr, hdr, payload, ends, now); reason != "" {
+		return nil, client, count, reason, cause
+	}
+	return payload, client, count, "", nil
 }
 
 // pin notes, at the time now, that the relay socket from stands for
@@ -261,9 +296,15 @@ func (t *h3Pins) pin(from, client netip.AddrPort, now h3Time, c proxy.Count) (re
 	case ok && now.since-pin.seen < int64(h3RelayPinTTL) && pin.client != client:
 		return h3RelayClientChanged, errH3RelayClientChanged
 	case !ok && len(t.pins) >= h3RelayPinsMax:
-		t.sweep(now)
-		if len(t.pins) >= h3RelayPinsMax {
-			t.evict(now)
+		if t.full == 0 || now.since-t.full >= int64(h3RelayFullEvery) {
+			t.sweep(now)
+			if len(t.pins) >= h3RelayPinsMax {
+				t.evict(now)
+			}
+			t.full = 0
+			if len(t.pins) >= h3RelayPinsMax {
+				t.full = max(now.since, 1)
+			}
 		}
 		if len(t.pins) >= h3RelayPinsMax {
 			return h3RelayTableFull, nil
