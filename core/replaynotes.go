@@ -156,8 +156,13 @@ func (n *replayNotes) of(id proxy.KeyID) proxy.KeyNote {
 	}
 	if !e.used {
 		// A key no listener had (a reload brought it): its note is
-		// written now, not at the next turn.
+		// written now, not at the next turn. One that a reload had
+		// taken out comes back with the newest time taken with it:
+		// what was signed up to then is refused, as its relay
+		// sockets' windows may be gone. (Not with what the file
+		// holds for it, which is ahead of anything taken.)
 		e.used = true
+		e.floor = max(e.floor, e.newest.Load())
 		if n.fresh == nil {
 			n.fresh = make(map[proxy.KeyID]bool)
 		}
@@ -168,18 +173,17 @@ func (n *replayNotes) of(id proxy.KeyID) proxy.KeyNote {
 }
 
 // keep tells the notes which keys the listeners have now. A key that a
-// reload took out is led by the clock no further, and is no longer
-// written each second: it keeps what the file holds for it and what was
-// taken with it, as a key no listener has (notes), and when a reload
-// brings it back, its datagrams signed up to then are refused. keep
-// returns the keys that came into use since it was last asked.
+// reload took out is led by the clock no further: it keeps what the file
+// holds for it, as a key no listener has (notes), and when a reload
+// brings it back, its datagrams signed up to the newest one taken with it
+// are refused (of). keep returns the keys that came into use since it was
+// last asked.
 func (n *replayNotes) keep(inUse map[proxy.KeyID]bool) (fresh map[proxy.KeyID]bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for id, e := range n.m {
 		if e.used && !inUse[id] {
 			e.used = false
-			e.floor = max(e.floor, e.wrote, e.newest.Load())
 		}
 	}
 	fresh, n.fresh = n.fresh, nil
@@ -273,10 +277,9 @@ func (n *replayNotes) lead(now relayTime, asked uint64) uint64 {
 // from what it holds. While nvelox runs: for each key that is in use the
 // newest time it took, the newest one asked for, or the clock once the
 // notes are led by it (lead), whichever is latest, and replayNoteAhead
-// more; never less than the file holds already, as datagrams signed up to
-// then are taken meanwhile. A key nothing was signed with, before the
-// clock counts, has no note to write. At the stop (last): the newest time
-// taken. Never less than the process before noted.
+// more. A key nothing was signed with, before the clock counts, has no
+// note to write; a key no listener has keeps the note it has. At the stop
+// (last): the newest time taken.
 func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, changed bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -287,7 +290,8 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 		}
 	}
 	if len(unused) > replayNotesUnused {
-		sort.Slice(unused, func(i, j int) bool { return n.m[unused[i]].floor < n.m[unused[j]].floor })
+		held := func(id proxy.KeyID) uint64 { return max(n.m[id].floor, n.m[id].wrote) }
+		sort.Slice(unused, func(i, j int) bool { return held(unused[i]) < held(unused[j]) })
 		for _, id := range unused[:len(unused)-replayNotesUnused] {
 			delete(n.m, id)
 		}
@@ -304,17 +308,20 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 	}
 	out = make([]replaystate.Note, 0, len(n.m))
 	for id, e := range n.m {
-		if !e.used && e.wanted.Load() > e.floor {
+		// Never less than the process before noted. And while nvelox
+		// runs, never less than the file holds: datagrams signed up to
+		// then are taken meanwhile, with a key that a reload took out
+		// too, for as long as something still checks with it.
+		t := max(e.floor, e.wrote)
+		if !e.used && e.wanted.Load() > t {
 			// A datagram signed with it was refused for its note: a
 			// listener has the key after all.
 			e.used = true
 		}
-		t := e.floor
 		switch {
 		case last:
-			t = max(t, e.newest.Load())
+			t = max(e.floor, e.newest.Load())
 		case e.used:
-			t = max(t, e.wrote)
 			if ahead := max(e.newest.Load(), e.wanted.Load(), clock); ahead != 0 {
 				t = max(t, ahead+replayNoteAhead)
 			}
@@ -549,7 +556,7 @@ func (e *Engine) noteTrusts(listeners []*ListenerConfig) {
 		switch {
 		case d <= 0:
 		case d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second:
-			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", rt.name, d.Round(time.Second))
+			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted (by a nvelox that was killed, whose notes reach a few seconds ahead; or for a relay whose clock runs ahead)", rt.name, d.Round(time.Second))
 		default:
 			logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted, which is ahead of the clock as it reads now (the clock was set back, or was ahead while they were noted). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", rt.name, d.Round(time.Second))
 		}

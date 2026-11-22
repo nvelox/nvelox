@@ -912,8 +912,11 @@ func TestReplayState_AKeyAReloadTakesOut(t *testing.T) {
 	if still, _ := stNoted(t, dir, sigKeyA); still != held {
 		t.Fatalf("no listener has the key, and its note went from %d to %d", held, still)
 	}
-	// It comes back: what was signed with it up to its note is refused,
-	// from another relay socket too (which has no window to say so).
+	// It comes back: what was signed with it up to the newest datagram
+	// taken with it is refused, from another relay socket too (which has
+	// no window to say so). What a relay signs by the clock is taken: the
+	// time the key was out, and the seconds its note was ahead when it
+	// went, cost its relays nothing.
 	if err := e.Reload(stStateConfig(dir, addr, be, sigKeyA)); err != nil {
 		t.Fatal(err)
 	}
@@ -925,11 +928,18 @@ func TestReplayState_AKeyAReloadTakesOut(t *testing.T) {
 		t.Fatalf("the key came back, and a datagram signed with it when it was in use before was forwarded: %q", b)
 	}
 	waitFor(t, "it counted as signed_before_start", func() bool { return beforeStart() == n+1 })
-	fresh := time.Unix(int64(held)+1, 0)
-	stNoteReaches(t, e, dir, sigKeyA, fresh)
-	stSend(t, other, signedUDPDatagramV2At(t, sigKeyA, "198.51.100.91:4000", addr, []byte("signed past its note"), otherEnds, 9002, fresh))
-	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "signed past its note" {
-		t.Fatalf("the key came back, a datagram signed past its note: backend got %q (ok=%v)", b, ok)
+	// A second after the newest one taken with it: less than its note
+	// was ahead when it went.
+	after := taken.Add(time.Second)
+	if uint64(after.Unix()) > held {
+		t.Fatalf("the key's note (%d) is not ahead of the second after the datagram taken with it (%d): the test shows nothing", held, after.Unix())
+	}
+	stSend(t, other, signedUDPDatagramV2At(t, sigKeyA, "198.51.100.91:4000", addr, []byte("signed a second after the newest one taken"), otherEnds, 9002, after))
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "signed a second after the newest one taken" {
+		t.Fatalf("the key came back, a datagram signed a second after the newest one taken with it, which is before what its note held when it went: backend got %q (ok=%v); want it taken", b, ok)
+	}
+	if beforeStart() != n+1 {
+		t.Fatalf("the key came back, and %d datagrams of its relays counted as signed_before_start; want the one signed when it was in use before", beforeStart()-n)
 	}
 }
 
@@ -1632,9 +1642,9 @@ func TestReplayNotes_AStopDoesNotWaitForAWriteThatDoesNotEnd(t *testing.T) {
 
 // A key that a reload takes out, at the notes' table: it is led by the
 // clock no further and keeps its note; when a reload brings it back it
-// comes with the time up to which its datagrams are refused; and a key
-// that was taken for out while a listener has it after all is in use again
-// with the first datagram that asks for its note.
+// comes with the newest time taken with it, up to which its datagrams are
+// refused; and a key that was taken for out while a listener has it after
+// all is in use again with the first datagram that asks for its note.
 func TestReplayNotes_AKeyTakenOut(t *testing.T) {
 	dir := stStateDir(t)
 	n, err := openReplayNotes(dir)
@@ -1661,11 +1671,13 @@ func TestReplayNotes_AKeyTakenOut(t *testing.T) {
 	if noted, _ := stNoted(t, dir, sigKeyA); noted != 2000+replayNoteAhead || c.Noted.Load() != 2010+replayNoteAhead {
 		t.Fatalf("ten seconds after the first key was taken out, the file holds %d for it and %d for the key in use; want %d still, and %d", noted, c.Noted.Load(), 2000+replayNoteAhead, 2010+replayNoteAhead)
 	}
-	// It comes back, with what was noted for it as the time up to which
-	// its datagrams are refused, and is told of as a key that came.
+	// It comes back, with the newest time taken with it as the time up
+	// to which its datagrams are refused (not with what the file held,
+	// which was ahead of anything taken), and is told of as a key that
+	// came. What it waits for is what the file holds for it still.
 	back := n.of(idA)
-	if back.Floor != 2000+replayNoteAhead || back.Newest != a.Newest {
-		t.Fatalf("the key came back with the floor %d; want %d, what the file held for it when it went", back.Floor, 2000+replayNoteAhead)
+	if back.Floor != 2002 || back.Newest != a.Newest || back.Noted.Load() != 2000+replayNoteAhead {
+		t.Fatalf("the key came back with the floor %d, and its datagrams wait for %d; want 2002, the newest time taken with it, and %d, what the file holds for it", back.Floor, back.Noted.Load(), 2000+replayNoteAhead)
 	}
 	if fresh := n.keep(map[proxy.KeyID]bool{idA: true, idC: true}); len(fresh) != 1 || !fresh[idA] {
 		t.Fatalf("the key came back: keep tells of %d keys that came into use; want it alone", len(fresh))
@@ -1687,6 +1699,49 @@ func TestReplayNotes_AKeyTakenOut(t *testing.T) {
 	n.save(at(2020), false)
 	if a.Noted.Load() != 2020+replayNoteAhead {
 		t.Fatalf("a datagram asked for the note of a key that was taken for out: the note is %d; want %d, ahead of the clock again", a.Noted.Load(), 2020+replayNoteAhead)
+	}
+	go n.run()
+	n.close()
+}
+
+// A key that a reload takes out while a write of the notes is on its way:
+// the write lands with a later time for it, and datagrams signed up to
+// then are taken by whatever still checks with the key (an HTTP/3 address
+// that a reload took away serves its connections for a while). The note
+// does not go back to what the file held when the key went.
+func TestReplayNotes_AKeyGoesOutDuringAWrite(t *testing.T) {
+	dir := stStateDir(t)
+	n, err := openReplayNotes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &stNoteStore{replayNoteStore: n.store, begun: make(chan struct{}, 16)}
+	n.store = st
+	id := proxy.KeyIDOf(sigKeyA)
+	a := n.of(id)
+	stFirstDatagram(t, n, a, 5000)
+	n.save(stNoteTime(5000, 0), false)
+	<-st.begun
+	if a.Noted.Load() != 5000+replayNoteAhead {
+		t.Fatalf("the first notes: datagrams wait for %d", a.Noted.Load())
+	}
+	// A write begins, a second on; the reload takes the key out before
+	// the write has ended.
+	release := st.block()
+	done := make(chan struct{})
+	go func() { n.save(stNoteTime(5001, 1), false); close(done) }()
+	<-st.begun
+	n.keep(map[proxy.KeyID]bool{})
+	close(release)
+	<-done
+	if a.Noted.Load() != 5001+replayNoteAhead {
+		t.Fatalf("the write that was on its way landed: datagrams wait for %d, want %d", a.Noted.Load(), 5001+replayNoteAhead)
+	}
+	// The next writes leave the key's note where it is.
+	n.save(stNoteTime(5002, 2), false)
+	n.save(stNoteTime(5003, 3), false)
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != 5001+replayNoteAhead || a.Noted.Load() != 5001+replayNoteAhead {
+		t.Fatalf("after the next writes the file holds %d for the key that went out, and its datagrams wait for %d; want %d still: a note does not go back while nvelox runs", noted, a.Noted.Load(), 5001+replayNoteAhead)
 	}
 	go n.run()
 	n.close()
