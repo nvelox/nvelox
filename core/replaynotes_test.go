@@ -688,9 +688,10 @@ func stNoteTime(wall, since int64) relayTime {
 // fail, and not to end.
 type stNoteStore struct {
 	replayNoteStore
-	mu   sync.Mutex
-	err  error
-	hold chan struct{}
+	mu    sync.Mutex
+	err   error
+	hold  chan struct{}
+	begun chan struct{} // gets one value for each write that begins
 }
 
 func (s *stNoteStore) fail(err error) {
@@ -712,6 +713,9 @@ func (s *stNoteStore) Save(notes []replaystate.Note) error {
 	err, hold := s.err, s.hold
 	s.hold = nil
 	s.mu.Unlock()
+	if s.begun != nil {
+		s.begun <- struct{}{}
+	}
 	if hold != nil {
 		<-hold
 	}
@@ -831,9 +835,14 @@ func TestReplayNotes(t *testing.T) {
 	if take := a.Past(2030); take || !stKicked(n) {
 		t.Fatalf("a datagram signed past its note: taken %v; want it refused, and the notes written at once", take)
 	}
+	// One signed earlier, refused after it, takes nothing back.
+	if take := a.Past(2010); take {
+		t.Fatal("a datagram signed past its note: taken")
+	}
+	stKicked(n)
 	n.save(at(2001), false)
 	if a.Noted.Load() != 2030+replayNoteAhead || c.Noted.Load() != 2001+replayNoteAhead {
-		t.Fatalf("after a datagram of 2030 was refused for the first key's note: the notes are %d and %d; want %d, and the other key's as it was", a.Noted.Load(), c.Noted.Load(), 2030+replayNoteAhead)
+		t.Fatalf("after datagrams of 2030 and 2010 were refused for the first key's note: the notes are %d and %d; want %d, and the other key's as it was", a.Noted.Load(), c.Noted.Load(), 2030+replayNoteAhead)
 	}
 	// The clock set back: a note does not go back while nvelox runs, as
 	// datagrams signed up to it are taken.
@@ -1036,17 +1045,100 @@ func TestReplayNotes_AFirstWriteThatDoesNotEnd(t *testing.T) {
 	})
 	e.closeState()
 
-	// One that ends: the notes are in the file when the start goes on.
+	// One that ends: the start waits for it, and the notes are in the
+	// file when it goes on.
 	e = NewEngine(cfg)
 	e.Listeners = exp
 	if n, err = openReplayNotes(dir); err != nil {
 		t.Fatal(err)
 	}
-	e.beginNotes(n)
+	st = &stNoteStore{replayNoteStore: n.store, begun: make(chan struct{}, 16)}
+	n.store = st
+	release = st.block()
+	began = make(chan struct{})
+	go func() { e.beginNotes(n); close(began) }()
+	<-st.begun
+	select {
+	case <-began:
+		t.Fatal("the first write is going on, and the start did not wait for it")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-began:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first write ended, and the start still waits")
+	}
 	if noted, _ := stNoted(t, dir, sigKeyA); noted < uint64(time.Now().Unix()) {
 		t.Fatalf("the start went on, and the file holds %d for the key: not ahead of the clock", noted)
 	}
 	e.closeState()
+}
+
+// At the stop, what nvelox goes by goes down to the newest times taken
+// before the file does: a datagram that still came while the last notes
+// are being written is taken only where those notes hold it.
+func TestReplayNotes_TheLastWrite(t *testing.T) {
+	dir := stStateDir(t)
+	n, err := openReplayNotes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &stNoteStore{replayNoteStore: n.store}
+	n.store = st
+	a := n.of(proxy.KeyIDOf(sigKeyA))
+	n.save(stNoteTime(2000, 0), false)
+	a.Newest.Store(2002)
+	if a.Noted.Load() != 2000+replayNoteAhead {
+		t.Fatalf("the first notes: datagrams wait for %d, want %d", a.Noted.Load(), 2000+replayNoteAhead)
+	}
+	st.begun = make(chan struct{}, 16)
+	release := st.block()
+	closed := make(chan struct{})
+	close(n.done) // no writer runs: close waits for none
+	go func() { n.close(); close(closed) }()
+	<-st.begun
+	// The last write is going on: the file still holds 2005.
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != 2000+replayNoteAhead {
+		t.Fatalf("while the last write is going on the file holds %d, want %d still", noted, 2000+replayNoteAhead)
+	}
+	if got := a.Noted.Load(); got != 2002 {
+		t.Fatalf("while the last write is going on, datagrams wait for %d; want 2002, the newest time taken, which is what that write holds", got)
+	}
+	if take := a.Past(2003); take {
+		t.Fatal("while the last write is going on, a datagram signed past it is taken")
+	}
+	close(release)
+	<-closed
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != 2002 {
+		t.Fatalf("after the stop the file holds %d, want 2002", noted)
+	}
+}
+
+// A file that holds two notes for one key (no nvelox writes one): the
+// later one counts.
+func TestReplayNotes_ANoteWrittenTwice(t *testing.T) {
+	for name, times := range map[string][2]uint64{"the earlier first": {1000, 1200}, "the later first": {1200, 1000}} {
+		dir := stStateDir(t)
+		id := proxy.KeyIDOf(sigKeyA)
+		seed, _, err := replaystate.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.Save([]replaystate.Note{{Key: id, Time: times[0]}, {Key: id, Time: times[1]}}); err != nil {
+			t.Fatal(err)
+		}
+		seed.Close()
+		n, err := openReplayNotes(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k := n.of(id); k.Floor != 1200 || k.Noted.Load() != 1200 {
+			t.Errorf("%s: the key's floor is %d, and its datagrams wait for %d; want the later of the two, 1200", name, k.Floor, k.Noted.Load())
+		}
+		go n.run()
+		n.close()
+	}
 }
 
 // More notes of keys no listener has than are kept: the oldest go.
