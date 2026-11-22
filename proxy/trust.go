@@ -219,8 +219,16 @@ func (p *Trust) SetReplayWindow(required bool) { p.counted.Store(required) }
 // ReplayWindowRequired reports whether a signed header must carry a counter.
 func (p *Trust) ReplayWindowRequired() bool { return p != nil && p.counted.Load() }
 
-// Keys returns the signing keys, nil when headers need no signature.
-func (p *Trust) Keys() [][]byte { return p.current().keys }
+// Keys returns the signing keys, nil when headers need no signature. (It
+// is asked for every relayed datagram: one load, and nothing copied.)
+func (p *Trust) Keys() [][]byte {
+	if p != nil {
+		if s := p.state.Load(); s != nil {
+			return s.keys
+		}
+	}
+	return nil
+}
 
 // VerifyFrom checks a trusted peer's header h, which came in a datagram or
 // on a stream with the ends ends: with keys configured it must name that
@@ -278,7 +286,9 @@ func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, data
 		return Count{}, ErrSignatureUncounted
 	}
 	if err == nil && datagram && c.Counted && s.newest != nil {
-		raise(s.newest[key], c.Time)
+		if n := s.newest[key]; n != nil {
+			raise(n, c.Time)
+		}
 	}
 	return c, err
 }
