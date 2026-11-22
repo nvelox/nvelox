@@ -89,9 +89,9 @@ type trustState struct {
 	// any time. Worked out when one of them is set, not for each
 	// datagram.
 	notBefore []int64
-	// newest[i] is where the newest signed time taken with keys[i] is
-	// noted (KeyNote.Newest). Nil: nothing is noted.
-	newest []*atomic.Uint64
+	// note[i] is where what is taken with keys[i] is noted (KeyNote). Nil:
+	// nothing is noted.
+	note []KeyNote
 }
 
 // KeyID names a signing key in a note that outlives the process, without
@@ -113,6 +113,11 @@ func KeyIDOf(key []byte) KeyID {
 // before it took after that time would be new to it. With the note, a
 // receiver takes no datagram signed with the key at or before the newest
 // time the receiver before it took one of.
+//
+// The note is to hold however the receiver ends, killed too. So it is
+// kept ahead of what is taken: Noted is the time the note that outlives
+// the receiver holds already, and a datagram signed past it is not taken
+// before the note reaches it (Past).
 type KeyNote struct {
 	// Newest is the newest signed time (unix seconds) of the datagram
 	// headers this receiver took with the key: it raises it.
@@ -120,6 +125,15 @@ type KeyNote struct {
 	// Floor is the newest time the receiver before this one noted for the
 	// key (0: none).
 	Floor uint64
+	// Noted is the time (unix seconds) the note that outlives this
+	// receiver holds for the key by now. Nil: no datagram waits for the
+	// note.
+	Noted *atomic.Uint64
+	// Past is told of a datagram signed past Noted, at signed (unix
+	// seconds): it has the note reach that time, and reports whether the
+	// datagram is taken without waiting for it (the note cannot be
+	// written). Nil: it is not taken.
+	Past func(signed uint64) bool
 }
 
 // current returns the state of p; of a Trust that NewTrust did not build
@@ -142,9 +156,9 @@ func (p *Trust) set(change func(s *trustState)) {
 	if !s.start.IsZero() {
 		started = s.start.UnixNano() - int64(s.skew)
 	}
-	s.notBefore, s.newest = make([]int64, len(s.keys)), nil
+	s.notBefore, s.note = make([]int64, len(s.keys)), nil
 	if s.notes != nil {
-		s.newest = make([]*atomic.Uint64, len(s.keys))
+		s.note = make([]KeyNote, len(s.keys))
 	}
 	for i, k := range s.keys {
 		s.notBefore[i] = started
@@ -152,7 +166,7 @@ func (p *Trust) set(change func(s *trustState)) {
 			continue
 		}
 		note := s.notes(KeyIDOf(k))
-		s.newest[i] = note.Newest
+		s.note[i] = note
 		if past := int64(note.Floor+1) * int64(time.Second); note.Floor != 0 && past > started {
 			s.notBefore[i] = past
 		}
@@ -240,8 +254,10 @@ func (p *Trust) Keys() [][]byte {
 // passes only while the window is not required. A datagram's version 2
 // header signed before this receiver began is refused for as long as the
 // receiver runs (SetStart): a stream has no window to have lost, its one
-// header is bound to its connection. Without keys every header passes,
-// uncounted.
+// header is bound to its connection. Where the receiver notes what is to
+// outlive it (SetNotes), such a header signed past the note is refused
+// until the note reaches it (ErrSignedPastNote). Without keys every header
+// passes, uncounted.
 func (p *Trust) VerifyFrom(h *proxyproto.Header, payload []byte, datagram bool, ends Ends) (Count, error) {
 	if s := p.signed(); s != nil {
 		return p.verify(s, h, payload, datagram, ends, time.Now())
@@ -285,9 +301,15 @@ func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, data
 	if err == nil && !c.Counted && p.counted.Load() {
 		return Count{}, ErrSignatureUncounted
 	}
-	if err == nil && datagram && c.Counted && s.newest != nil {
-		if n := s.newest[key]; n != nil {
-			raise(n, c.Time)
+	if err == nil && datagram && c.Counted && s.note != nil {
+		if n := &s.note[key]; n.Newest != nil {
+			// Taken only where the note that outlives this receiver
+			// holds its time already: a receiver that is killed leaves
+			// a note for whatever it took.
+			if n.Noted != nil && c.Time > n.Noted.Load() && (n.Past == nil || !n.Past(c.Time)) {
+				return Count{}, ErrSignedPastNote
+			}
+			raise(n.Newest, c.Time)
 		}
 	}
 	return c, err

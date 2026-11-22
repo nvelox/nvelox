@@ -48,6 +48,8 @@ func (p *proxyTrust) relayDatagram(h *proxyproto.Header, payload []byte, ends pr
 		return c, ""
 	case errors.Is(err, proxy.ErrSignedBeforeStart):
 		return proxy.Count{}, udpDropBeforeStart
+	case errors.Is(err, proxy.ErrSignedPastNote):
+		return proxy.Count{}, udpDropPastNote
 	}
 	return proxy.Count{}, udpDropBadSignature
 }

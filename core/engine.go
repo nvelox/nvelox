@@ -216,13 +216,15 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 // beginTrust sets the start of the engine as the start of every listener's
-// PROXY trust (proxy.Trust.SetStart), and gives each where it notes what
-// is to outlive the process, once server.state_dir is open (openState).
+// PROXY trust (proxy.Trust.SetStart), and gives each that takes datagrams
+// from relays where it notes what is to outlive the process, once
+// server.state_dir is open (openState).
 func (e *Engine) beginTrust(listeners []*ListenerConfig) {
+	relayed := relayedDatagrams(listeners)
 	for _, l := range listeners {
 		if t := l.proxyTrust.shared(); t != nil {
 			t.SetStart(e.started)
-			if e.notes != nil {
+			if e.notes != nil && relayed(l) {
 				t.SetNotes(e.notes.of)
 			}
 		}

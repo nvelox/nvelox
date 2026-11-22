@@ -68,8 +68,9 @@ func BenchmarkSignatureMACv2(b *testing.B) {
 // every relayed datagram, with the start guard as Trust.VerifyFrom has it
 // (it compares the header's time with the start, for as long as the
 // receiver runs), with the note of server.state_dir on top (noted: the
-// newest time taken is raised), and without either as before (VerifyFrom
-// alone), side by side.
+// header's time is compared with the time the note holds, and the newest
+// time taken is raised), and without either as before (VerifyFrom alone),
+// side by side.
 func BenchmarkTrustVerifyDatagram(b *testing.B) {
 	key := bytes.Repeat([]byte("k"), 32)
 	keys := [][]byte{key}
@@ -91,8 +92,12 @@ func BenchmarkTrustVerifyDatagram(b *testing.B) {
 		})
 		b.Run("noted/"+strconv.Itoa(size), func(b *testing.B) {
 			noted := NewTrust([]string{"0.0.0.0/0"}, keys)
-			newest := new(atomic.Uint64)
-			noted.SetNotes(func(KeyID) KeyNote { return KeyNote{Newest: newest} })
+			newest, held := new(atomic.Uint64), new(atomic.Uint64)
+			// As server.state_dir keeps it: ahead of the clock.
+			held.Store(uint64(time.Now().Unix()) + 5)
+			noted.SetNotes(func(KeyID) KeyNote {
+				return KeyNote{Newest: newest, Noted: held, Past: func(uint64) bool { return false }}
+			})
 			h := relayed(b, key, payload, time.Now(), testEnds, 7)
 			b.ReportAllocs()
 			b.ResetTimer()

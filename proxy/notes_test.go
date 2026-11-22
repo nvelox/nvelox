@@ -160,3 +160,128 @@ func TestTrust_NoteBeforeTheStart(t *testing.T) {
 		}
 	}
 }
+
+// A note that is to hold however the receiver ends, killed too, is kept
+// ahead of what is taken: a datagram signed past what the note holds by
+// now is not taken before the note reaches it. Past is told of it, and
+// says whether it is taken all the same.
+func TestTrust_SignedPastTheNote(t *testing.T) {
+	key, other := bytes.Repeat([]byte("k"), 32), bytes.Repeat([]byte("o"), 32)
+	payload := []byte("a datagram")
+	began := time.Unix(1_800_000_000, 0)
+	const noted = 1_800_000_010
+	var newest, held atomic.Uint64
+	held.Store(noted)
+	var told []uint64
+	take := false
+	tr := NewTrust([]string{"0.0.0.0/0"}, [][]byte{key})
+	tr.SetStart(began)
+	tr.SetNotes(func(KeyID) KeyNote {
+		return KeyNote{Newest: &newest, Noted: &held, Past: func(signed uint64) bool {
+			told = append(told, signed)
+			return take
+		}}
+	})
+	verify := func(signedWith []byte, signed int64, counter uint64) error {
+		at := time.Unix(signed, 0)
+		_, err := tr.VerifyFromAt(relayed(t, signedWith, payload, at, testEnds, counter), payload, true, testEnds, at)
+		return err
+	}
+	// Up to the time the note holds: taken, and nobody is asked.
+	for i, signed := range []int64{noted - 5, noted} {
+		if err := verify(key, signed, uint64(1+i)); err != nil {
+			t.Fatalf("a datagram signed %d s before the time the note holds: %v", noted-signed, err)
+		}
+		if newest.Load() != uint64(signed) {
+			t.Fatalf("taken, a datagram signed at %d: the newest time taken is %d", signed, newest.Load())
+		}
+	}
+	if len(told) != 0 {
+		t.Fatalf("no datagram was signed past the note, and Past was told of %v", told)
+	}
+	// A second past it: refused, Past is told its time, and it does not
+	// count as taken.
+	if err := verify(key, noted+1, 3); !errors.Is(err, ErrSignedPastNote) {
+		t.Fatalf("a datagram signed a second past the time the note holds: %v, want ErrSignedPastNote", err)
+	}
+	if len(told) != 1 || told[0] != noted+1 || newest.Load() != noted {
+		t.Fatalf("after it Past was told of %v and the newest time taken is %d; want [%d] and %d still", told, newest.Load(), int64(noted+1), int64(noted))
+	}
+	// Only a datagram a relay signed has the note extended: one signed
+	// with another key does not, nor one signed before the start.
+	if err := verify(other, noted+2, 3); err == nil || errors.Is(err, ErrSignedPastNote) {
+		t.Fatalf("signed with a key the receiver has not, past the note: %v, want its signature refused", err)
+	}
+	if err := verify(key, began.Unix()-10, 3); !errors.Is(err, ErrSignedBeforeStart) {
+		t.Fatalf("signed before the start: %v, want ErrSignedBeforeStart", err)
+	}
+	if len(told) != 1 {
+		t.Fatalf("a datagram with a signature that does not hold, and one signed before the start: Past was told of %v, want of neither", told[1:])
+	}
+	// The note reaches the time: the same datagram, which was not taken,
+	// passes.
+	held.Store(noted + 6)
+	if err := verify(key, noted+1, 3); err != nil {
+		t.Fatalf("the datagram again, once the note holds its time: %v", err)
+	}
+	if len(told) != 1 || newest.Load() != noted+1 {
+		t.Fatalf("after it Past was told of %v and the newest time taken is %d; want nothing more and %d", told, newest.Load(), int64(noted+1))
+	}
+	// While the note cannot be written, Past says so: a datagram signed
+	// past it is taken all the same, and counts as taken.
+	take = true
+	if err := verify(key, noted+20, 4); err != nil {
+		t.Fatalf("a datagram signed past the note, while Past says to take it: %v", err)
+	}
+	if len(told) != 2 || told[1] != noted+20 || newest.Load() != noted+20 {
+		t.Fatalf("after it Past was told of %v and the newest time taken is %d; want [%d %d] and %d", told, newest.Load(), int64(noted+1), int64(noted+20), int64(noted+20))
+	}
+
+	// A connection's header, and a version 1 header, wait for no note.
+	sh := proxyproto.HeaderProxyFromAddrs(2, &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5000}, &net.TCPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 443})
+	late := time.Unix(noted+60, 0)
+	if err := SignHeaderFrom(sh, key, late, testEnds); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := sh.Format()
+	stream, err := ReadStreamHeader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.VerifyFromAt(stream, nil, false, testEnds, late); err != nil {
+		t.Fatalf("a connection's header signed past the note: %v", err)
+	}
+	hdr := formatV2(proxyproto.PROXY, proxyproto.UDPv4, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5000}, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53})
+	signed, err := SignedHeaderBytes(hdr, key, payload, late)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, _, err := ParseDatagramStrict(append(signed, payload...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	take = false
+	if _, err := tr.VerifyFromAt(v1, payload, true, testEnds, late); err != nil {
+		t.Fatalf("a version 1 header signed past the note: %v", err)
+	}
+	if len(told) != 2 || newest.Load() != noted+20 {
+		t.Fatalf("a connection's header and a version 1 header: Past was told of %v and the newest time taken is %d; want neither told nor noted", told[2:], newest.Load())
+	}
+
+	// A note nobody can extend: what is signed past it is refused.
+	alone := NewTrust([]string{"0.0.0.0/0"}, [][]byte{key})
+	alone.SetStart(began)
+	var n2, h2 atomic.Uint64
+	h2.Store(noted)
+	alone.SetNotes(func(KeyID) KeyNote { return KeyNote{Newest: &n2, Noted: &h2} })
+	at := time.Unix(noted+1, 0)
+	if _, err := alone.VerifyFromAt(relayed(t, key, payload, at, testEnds, 9), payload, true, testEnds, at); !errors.Is(err, ErrSignedPastNote) {
+		t.Fatalf("a note without Past, a datagram signed past it: %v, want ErrSignedPastNote", err)
+	}
+	// And a note that holds no time to wait for: every datagram the start
+	// lets through is taken.
+	alone.SetNotes(func(KeyID) KeyNote { return KeyNote{Newest: &n2} })
+	if _, err := alone.VerifyFromAt(relayed(t, key, payload, at, testEnds, 9), payload, true, testEnds, at); err != nil || n2.Load() != noted+1 {
+		t.Fatalf("a note without Noted: %v, the newest time taken %d; want it taken", err, n2.Load())
+	}
+}

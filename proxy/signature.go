@@ -99,6 +99,13 @@ var (
 	// when it began, or was set back since the note was made, refuses its
 	// relays' headers with this until the clock has passed it.
 	ErrSignedBeforeStart = errors.New("PROXY header was signed before this receiver started, or no later than the newest one taken before it (a copy of an earlier datagram; a relay whose clock runs behind: accept_proxy_clock_skew; or the receiver's clock was set back: until it has passed that time, the way to take the relays' datagrams is a new key)")
+	// ErrSignedPastNote: a version 2 datagram header signed later than the
+	// note that is to outlive this receiver reaches for the header's key
+	// (KeyNote.Noted, server.state_dir). Taken now, it would be in no note
+	// if the receiver were killed before the next one is written. The
+	// note is extended at once (KeyNote.Past): the relay's next datagram
+	// passes.
+	ErrSignedPastNote = errors.New("PROXY header was signed past the time noted in server.state_dir so far: the note is extended at once, and the next datagram passes (a relay whose clock runs ahead of this receiver's; the first datagram after the clock was set forward, or with a new key)")
 )
 
 // Ends are the two ends of the connection, or of the datagram, that carries
