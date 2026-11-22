@@ -118,6 +118,11 @@ func way(abs string) (string, error) {
 			}
 		}
 		if li.Mode()&os.ModeSymlink == 0 {
+			if !li.IsDir() {
+				// The system goes through no file either, not even
+				// to come back up by "..".
+				return "", fmt.Errorf("%s, on the way to %s, is not a directory", next, abs)
+			}
 			at = next
 			continue
 		}

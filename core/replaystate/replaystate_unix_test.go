@@ -396,6 +396,20 @@ func TestStore_ALinkThatLeadsToALink(t *testing.T) {
 	} else {
 		s.Close()
 	}
+	// A link that leads through a file and back up leads nowhere, as for
+	// the system.
+	file := filepath.Join(mk("beside"), "a-file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	through := filepath.Join(mk("through"), "state")
+	if err := os.Symlink(file+sep+".."+sep+".."+sep+"kept"+sep+"state", through); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Open(through); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Errorf("a link that leads through a file and back up: %v, want it refused", err)
+	}
 	// Links that lead to one another lead nowhere.
 	round := mk("round")
 	if err := os.Symlink(filepath.Join(round, "b"), filepath.Join(round, "a")); err != nil {
