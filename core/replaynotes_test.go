@@ -665,6 +665,10 @@ func TestReplayState_AKeyAReloadBrings(t *testing.T) {
 	if got := inUse(); len(got) != 1 || !got[proxy.KeyIDOf(sigKeyA)] {
 		t.Fatalf("after the start %d keys are noted; want one, the udp listener's (the http listener takes no datagram)", len(got))
 	}
+	relay, ends := stRelaySocket(t, udpAddr)
+	began := time.Now()
+	first := signedUDPDatagramV2At(t, sigKeyA, "198.51.100.87:4000", udpAddr, []byte("signed with the first key"), ends, 5999, began)
+	stFirstRelayed(t, e, dir, relay, sigKeyA, first, began)
 	// A reload that brings a second key.
 	if err := e.Reload(mk(sigKeyB, sigKeyA)); err != nil {
 		t.Fatal(err)
@@ -672,8 +676,12 @@ func TestReplayState_AKeyAReloadBrings(t *testing.T) {
 	if got := inUse(); len(got) != 2 || !got[proxy.KeyIDOf(sigKeyB)] {
 		t.Fatalf("after a reload with a second key %d keys are noted; want two, the new one among them", len(got))
 	}
+	// Its relays' first datagram waits for its note, like the first key's
+	// did: a key goes by the clock only once its own relays signed by it.
+	if noted, notes := stNoted(t, dir, sigKeyB); noted != 0 || notes != 1 {
+		t.Fatalf("before a relay signed with the key the reload brought, the file holds %d notes, that key's at %d; want the first key's note alone", notes, noted)
+	}
 	now := time.Now()
-	relay, ends := stRelaySocket(t, udpAddr)
 	d := signedUDPDatagramV2At(t, sigKeyB, "198.51.100.87:4000", udpAddr, []byte("signed with the key the reload brought"), ends, 6000, now)
 	stFirstRelayed(t, e, dir, relay, sigKeyB, d, now)
 	stSend(t, relay, d)
@@ -935,6 +943,8 @@ func TestReplayState_AKeyAReloadTakesOut(t *testing.T) {
 		t.Fatalf("the key that was taken out is noted at %d; a datagram signed at %d was taken with it", held, taken.Unix())
 	}
 	last := keyOf(19)
+	signedLast := time.Now()
+	stFirstRelayed(t, e, dir, relay, last, signedUDPDatagramV2At(t, last, "198.51.100.91:4000", addr, []byte("signed with the key in use"), ends, 9050, signedLast), signedLast)
 	now, _ := stNoted(t, dir, last)
 	waitFor(t, "the note of the key in use to go on with the clock", func() bool {
 		later, _ := stNoted(t, dir, last)
@@ -1222,10 +1232,17 @@ func TestReplayNotes(t *testing.T) {
 		t.Fatalf("the clock at 2000, before a relay's datagram came: %v (changed: %v); want the two notes of the process before, unchanged", got, changed)
 	}
 	// The first datagram a relay signs, by the clock, with one of the
-	// keys: from then on the keys in use are noted ahead of the clock,
-	// whether datagrams come or not. The note of the key no listener has
-	// stays.
+	// keys: from then on that key is noted ahead of the clock, whether
+	// datagrams come or not. A key goes by the clock only once its own
+	// relays signed by it: the other key in use stays as it was.
 	stFirstDatagram(t, n, c, 2000)
+	got, changed = times(at(2000), false)
+	if !changed || len(got) != 3 || got[idC] != 2000+replayNoteAhead || got[idA] != 1000 || got[idB] != 900 {
+		t.Fatalf("the clock at 2000, once a relay's datagram came with one key: %v (changed: %v); want %d for that key, and the other two as they were", got, changed, 2000+replayNoteAhead)
+	}
+	// With the other key's first datagram, both are. The note of the key
+	// no listener has stays.
+	stFirstDatagram(t, n, a, 2000)
 	got, changed = times(at(2000), false)
 	if !changed || len(got) != 3 || got[idA] != 2000+replayNoteAhead || got[idC] != 2000+replayNoteAhead || got[idB] != 900 {
 		t.Fatalf("the clock at 2000, once a relay's datagram came: %v (changed: %v); want %d for both keys in use, and 900 still for the other", got, changed, 2000+replayNoteAhead)
@@ -1360,6 +1377,7 @@ func TestReplayNotes_TheClockTheNotesGoBy(t *testing.T) {
 	}
 	first, second := n.of(proxy.KeyIDOf(sigKeyA)), n.of(proxy.KeyIDOf(sigKeyB))
 	stFirstDatagram(t, n, first, 5000)
+	stFirstDatagram(t, n, second, 5000)
 	n.save(stNoteTime(5000, 0), false)
 	// With the first key, a relay 30 s ahead once asked for 5030.
 	if take := first.Past(5030); take {
@@ -1530,6 +1548,33 @@ func TestReplayNotes_AClockThatIsAheadAtAStart(t *testing.T) {
 	n.save(stNoteTime(8020, 0), false)
 	if k.Noted.Load() != 8000+1+replayNoteAhead {
 		t.Fatalf("the clock 20 s ahead at the start, a relay's first datagram signed at 8000: the note is %d; want %d, a second and %d past the datagram's time, not %d past the clock", k.Noted.Load(), 8000+1+replayNoteAhead, replayNoteAhead, replayNoteAhead)
+	}
+	go n.run()
+	n.close()
+
+	// The clock an hour ahead, and one datagram signed by it with one
+	// key: by whoever holds that key, or by a relay that goes by the same
+	// wrong clock. That key's notes begin there. Another key's do not:
+	// none of its relays signed by that time, and killed after the clock
+	// was set right, nvelox would leave a note that refuses them for an
+	// hour.
+	dir = stStateDir(t)
+	n, err = openReplayNotes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, other := n.of(id), n.of(proxy.KeyIDOf(sigKeyB))
+	stKicked(n)
+	n.save(stNoteTime(9000+3600, 0), false)
+	stFirstDatagram(t, n, one, 9000+3600+20)
+	for s := int64(0); s < 5; s++ {
+		n.save(stNoteTime(9000+3600+s, s), false)
+	}
+	if one.Noted.Load() != 9000+3600+20+replayNoteAhead {
+		t.Fatalf("the clock an hour ahead, a datagram signed 20 s past it with the first key: that key's note is %d, want %d", one.Noted.Load(), 9000+3600+20+replayNoteAhead)
+	}
+	if noted, notes := stNoted(t, dir, sigKeyB); notes != 1 || noted != 0 || other.Noted.Load() != 0 {
+		t.Fatalf("the clock an hour ahead, and a datagram signed by it with the first key alone: the file holds %d notes, the second key's at %d; want the first key's note alone (no relay of the second key signed by that time)", notes, noted)
 	}
 	go n.run()
 	n.close()
@@ -1726,6 +1771,7 @@ func TestReplayNotes_AKeyTakenOut(t *testing.T) {
 		t.Fatalf("asked again, keep tells of %d keys that came into use; want none", len(fresh))
 	}
 	at := func(s int64) relayTime { return stNoteTime(s, s-2000) }
+	stFirstDatagram(t, n, a, 2000)
 	stFirstDatagram(t, n, c, 2000)
 	n.save(at(2000), false)
 	a.Newest.Store(2002)

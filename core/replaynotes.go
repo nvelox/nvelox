@@ -9,10 +9,11 @@ package core
 // ahead of what is taken: every replayNoteEvery a key's note is written
 // replayNoteAhead past the clock, whether datagrams come or not, and a
 // datagram signed past what the file holds is not taken: the note is
-// extended at once, to replayNoteAhead past it (past). The clock counts
-// only once a relay's datagram was signed by it (lead): a nvelox that has
-// just started writes no note before its relays' first datagram, which
-// waits for its note like any other signed past it. Only while
+// extended at once, to replayNoteAhead past it (past). The clock counts,
+// for a key, only once a datagram signed with that key was signed by it
+// (lead): a nvelox that has just started writes no note for a key before
+// its relays' first datagram, which waits for its note like any other
+// signed past it. Only while
 // the notes cannot be written are such datagrams taken all the same; that
 // is logged and counted, and a nvelox that ends then, stopped or killed,
 // leaves the notes of the last write that went through.
@@ -68,14 +69,24 @@ type replayNote struct {
 	// notes can be written, no datagram signed past it is taken.
 	noted atomic.Uint64
 	// wanted is the newest signed time a datagram was refused for
-	// (past): the next write reaches it.
+	// (past): the next write reaches it. asked is the newest one since
+	// the last write (0: none was).
 	wanted atomic.Uint64
+	asked  atomic.Uint64
 	// wrote is the time the file holds for the key (0: none). It is
 	// noted, except at the stop: there noted goes down to the last
 	// times first, and the file after it.
 	wrote uint64
-	floor uint64 // the time the process before noted (0: none)
-	used  bool   // a listener of this process that takes relays' datagrams has the key
+	// floor is the time the process before noted, or, for a key that a
+	// reload took out and brought back, the newest time taken with it
+	// before (0: none): what was signed up to then is refused.
+	floor uint64
+	used  bool // a listener of this process that takes relays' datagrams has the key
+	// led: the key's note goes by the clock, which it does only once a
+	// datagram signed with this key was signed by it (lead). clock is
+	// the reading of the two clocks it goes on from.
+	led   bool
+	clock relayTime
 }
 
 // replayNoteStore is where the notes are written (replaystate.Store).
@@ -88,13 +99,9 @@ type replayNoteStore interface {
 type replayNotes struct {
 	store replayNoteStore
 
-	mu     sync.Mutex
-	m      map[proxy.KeyID]*replayNote
-	inFile int // how many notes the file holds
-	// clock is the reading of the two clocks the notes go on from, once
-	// they are led by it (lead).
-	clock   relayTime
-	led     bool
+	mu      sync.Mutex
+	m       map[proxy.KeyID]*replayNote
+	inFile  int       // how many notes the file holds
 	lastErr time.Time // when a write that failed was last logged
 	said    bool      // it was logged since the notes were last written
 	// fresh are the keys that came into use since keep was last asked.
@@ -107,9 +114,6 @@ type replayNotes struct {
 	// closed: the last notes are being written. Nothing signed past its
 	// note is taken any more.
 	closed atomic.Bool
-	// asked is the newest signed time a datagram was refused for since
-	// the last write (0: none was).
-	asked atomic.Uint64
 	// wake has the notes written now, not at the next turn.
 	wake chan struct{}
 	// stuck is replayNoteStuck.
@@ -212,7 +216,7 @@ func (n *replayNotes) past(e *replayNote) func(signed uint64) bool {
 			return true
 		}
 		raiseNote(&e.wanted, signed)
-		raiseNote(&n.asked, signed)
+		raiseNote(&e.asked, signed)
 		n.kick()
 		return false
 	}
@@ -229,8 +233,9 @@ func raiseNote(a *atomic.Uint64, to uint64) {
 }
 
 // refusedFor returns how long the relays' datagrams signed with one of
-// keys are refused for a note the process before left: until the clock,
-// which reads now, has passed the noted time.
+// keys are refused for the floor of its note (what the process before
+// noted; for a key a reload brought back, the newest time taken with it):
+// until the clock, which reads now, has passed that time.
 func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -244,37 +249,39 @@ func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration)
 	return d
 }
 
-// lead returns the time (unix seconds) the notes are kept ahead of at
-// now, 0 while there is none: the system's clock, as far as it can be
-// gone by. asked is the newest time a relay's datagram was refused for
-// its note since the last write (0: none was): relays do sign by that
-// time.
+// lead returns the time (unix seconds) the note e of one key is kept
+// ahead of at now, 0 while there is none: the system's clock, as far as
+// it can be gone by. asked is the newest time a datagram signed with the
+// key was refused for its note since the last write (0: none was): the
+// key's relays do sign by that time.
 //
-// The clock counts for nothing until a relay's datagram was signed by it.
-// A nvelox that starts with its clock ahead so leaves no note for a time
-// no relay signed at: after a kill, such a note would refuse the relays
-// until the clock had passed it, and only a new key would end that. With
-// the first datagram that asks, the notes begin at the time it was signed
-// at, and go on from there at the pace of the time since the process
-// began. After that the clock is followed: set back, at once; set
+// The clock counts for nothing, for a key, until a datagram signed with
+// that key was signed by it. A nvelox that starts with its clock ahead so
+// leaves no note for a time no relay signed at: after a kill, such a note
+// would refuse the relays until the clock had passed it, and only a new
+// key would end that. And whoever holds one key, or the relays of one
+// that go by a wrong clock, moves the notes of no other key. With the
+// first datagram that asks, the key's notes begin at the time it was
+// signed at, and go on from there at the pace of the time since the
+// process began. After that the clock is followed: set back, at once; set
 // forward, only as far as a datagram that asks was signed. The caller
 // holds mu.
-func (n *replayNotes) lead(now relayTime, asked uint64) uint64 {
+func (n *replayNotes) lead(e *replayNote, now relayTime, asked uint64) uint64 {
 	// A relay signed in the second asked: its clock read less than a
 	// second past it.
 	signed := min(now.wall, int64(asked+1)*int64(time.Second))
-	if !n.led {
+	if !e.led {
 		if asked == 0 {
 			return 0
 		}
-		n.led, n.clock = true, relayTime{wall: signed, since: now.since}
+		e.led, e.clock = true, relayTime{wall: signed, since: now.since}
 	}
-	run := n.clock.wall + (now.since - n.clock.since)
+	run := e.clock.wall + (now.since - e.clock.since)
 	switch {
 	case now.wall < run:
-		n.clock, run = now, now.wall
+		e.clock, run = now, now.wall
 	case asked != 0 && signed > run:
-		n.clock, run = relayTime{wall: signed, since: now.since}, signed
+		e.clock, run = relayTime{wall: signed, since: now.since}, signed
 	}
 	return uint64(max(run, 0) / int64(time.Second))
 }
@@ -282,10 +289,10 @@ func (n *replayNotes) lead(now relayTime, asked uint64) uint64 {
 // notes returns what the file is to hold at now, and whether that differs
 // from what it holds. While nvelox runs: for each key that is in use the
 // newest time it took, the newest one asked for, or the clock once the
-// notes are led by it (lead), whichever is latest, and replayNoteAhead
-// more. A key nothing was signed with, before the clock counts, has no
-// note to write; a key no listener has keeps the note it has. At the stop
-// (last): the newest time taken.
+// key's note is led by it (lead), whichever is latest, and
+// replayNoteAhead more. A key nothing was signed with has no note to
+// write; a key no listener has keeps the note it has. At the stop (last):
+// the newest time taken.
 func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, changed bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -301,10 +308,6 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 		for _, id := range unused[:len(unused)-replayNotesUnused] {
 			delete(n.m, id)
 		}
-	}
-	var clock uint64
-	if !last {
-		clock = n.lead(now, n.asked.Swap(0))
 	}
 	out = make([]replaystate.Note, 0, len(n.m))
 	for id, e := range n.m {
@@ -322,6 +325,7 @@ func (n *replayNotes) notes(now relayTime, last bool) (out []replaystate.Note, c
 		case last:
 			t = max(e.floor, e.newest.Load())
 		case e.used:
+			clock := n.lead(e, now, e.asked.Swap(0))
 			if ahead := max(e.newest.Load(), e.wanted.Load(), clock); ahead != 0 {
 				t = max(t, ahead+replayNoteAhead)
 			}
@@ -560,7 +564,7 @@ func (e *Engine) noteTrusts(listeners []*ListenerConfig) {
 		switch {
 		case d <= 0:
 		case d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second:
-			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted (by a nvelox that was killed, whose notes reach a few seconds ahead; or for a relay whose clock runs ahead)", rt.name, d.Round(time.Second))
+			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted (by a nvelox that was killed, whose notes reach a few seconds ahead; for a relay whose clock runs ahead; or with this key before a reload took it out)", rt.name, d.Round(time.Second))
 		default:
 			logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: datagrams signed with its key up to then were noted, which is ahead of the clock as it reads now (the clock was set back, or was ahead while they were noted). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", rt.name, d.Round(time.Second))
 		}
