@@ -112,8 +112,10 @@ func Open(dir string) (*Store, []Note, error) {
 // Look is what a check of the configuration, and a start before it binds a
 // port, can say about the directory dir without taking it: that it is a
 // directory, and, where this user may read them, that its notes can be
-// read. (Whose it is and who may write it is looked at by Open, as the
-// user nvelox serves as.)
+// read. A directory or notes this user may not read are passed over: the
+// check may be run by another user than nvelox serves as. (Whose the
+// directory is and who may write it is looked at by Open, as the user
+// nvelox serves as.)
 func Look(dir string) error {
 	fi, err := os.Stat(dir)
 	if err != nil {
@@ -141,6 +143,11 @@ func read(d directory) ([]Note, error) {
 	f, err := d.open(fileName)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	}
+	if errors.Is(err, os.ErrPermission) {
+		// Notes this user may not read are not damaged notes: nothing
+		// is known of them, and nothing is to be moved away.
+		return nil, fmt.Errorf("the user nvelox runs as must be able to read its notes: %w", err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: %v", fileName, ErrDamaged, err)

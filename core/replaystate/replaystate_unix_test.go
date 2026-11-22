@@ -433,6 +433,25 @@ func TestLook(t *testing.T) {
 	if err := Look(dir); !errors.Is(err, ErrDamaged) {
 		t.Errorf("notes that cannot be read: %v, want ErrDamaged", err)
 	}
+	// Notes this user may not read are not damaged notes: the look says
+	// nothing of them (it may be another user's than nvelox serves as),
+	// and a start says who cannot read them, not to move them away.
+	if os.Geteuid() != 0 {
+		locked := stateDir(t)
+		if err := os.WriteFile(filepath.Join(locked, fileName), []byte(`{"version":1,"notes":[]}`), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := Look(locked); err != nil {
+			t.Errorf("notes this user may not read: %v, want nothing said", err)
+		}
+		_, _, err := Open(locked)
+		if !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrDamaged) || strings.Contains(err.Error(), "move the file away") {
+			t.Errorf("a start with notes its user may not read: %v; want it refused for the permission, not as damaged notes to move away", err)
+		}
+		if _, _, err := Open(locked); errors.Is(err, ErrInUse) {
+			t.Error("the refused start kept the directory")
+		}
+	}
 	// It takes nothing: a nvelox that runs keeps its directory.
 	good := stateDir(t)
 	s, _, err := Open(good)
