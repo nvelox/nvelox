@@ -142,10 +142,6 @@ type ListenerConfig struct {
 	// port) and rangeIndex this listener's place among them: a udp range
 	// with at least as many ports as event loops gets one socket per port.
 	rangeSize, rangeIndex int
-	// noteName is the listener's name as the configuration gives it (the
-	// ports of a range share it, as they share their PROXY trust): what
-	// server.state_dir notes for the listener is kept under it.
-	noteName string
 
 	access     *l4Access
 	clientAuth *tlsutil.ClientAuth
@@ -227,7 +223,7 @@ func (e *Engine) beginTrust(listeners []*ListenerConfig) {
 		if t := l.proxyTrust.shared(); t != nil {
 			t.SetStart(e.started)
 			if e.notes != nil {
-				t.SetNotes(e.notes.of(l.noteName))
+				t.SetNotes(e.notes.of)
 			}
 		}
 	}
@@ -1004,7 +1000,6 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 
 		base := ListenerConfig{
 			Name:            l.Name,
-			noteName:        l.Name,
 			Protocol:        l.Protocol,
 			ZeroCopy:        l.ZeroCopy,
 			Backend:         l.Backend,

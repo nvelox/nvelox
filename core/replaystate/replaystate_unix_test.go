@@ -61,15 +61,24 @@ func TestStore_SaveAndOpen(t *testing.T) {
 		t.Fatalf("a first start: %d notes, %v", len(notes), err)
 	}
 	want := []Note{
-		{Listener: "relay", Key: key(1), Time: 1_800_000_000},
-		{Listener: "a name with \"quotes\" and\nlines", Key: key(2), Time: 1_800_000_007},
+		{Key: key(1), Time: 1_800_000_000},
+		{Key: key(2), Time: 1_800_000_007},
 	}
 	// A note without a time is not written.
-	if err := s.Save(append(want[:2:2], Note{Listener: "nothing taken", Key: key(3)})); err != nil {
+	if err := s.Save(append(want[:2:2], Note{Key: key(3)})); err != nil {
 		t.Fatal(err)
 	}
 	if notes, err := readIn(t, dir); err != nil || len(notes) != 2 {
 		t.Fatalf("after the first save the file holds %d notes, %v; want the two that have a time", len(notes), err)
+	}
+	// A note is a key's ID and a time: no name of the configuration is
+	// in the file.
+	raw, err := os.ReadFile(filepath.Join(dir, fileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(raw), `{"version":1,"notes":[{"key":"01010101010101010101010101010101","time":1800000000},{"key":"02020202020202020202020202020202","time":1800000007}]}`+"\n"; got != want {
+		t.Fatalf("the file holds\n%swant\n%s", got, want)
 	}
 	fi, err := os.Stat(filepath.Join(dir, fileName))
 	if err != nil || fi.Mode().Perm() != 0o600 {
@@ -128,7 +137,7 @@ func TestStore_OneProcessADirectory(t *testing.T) {
 // Notes that cannot be read refuse the start: without them the copies
 // they are for would pass. What is wrong is said without quoting the file.
 func TestStore_DamagedNotes(t *testing.T) {
-	good := `{"version":1,"notes":[{"listener":"relay","key":"01010101010101010101010101010101","time":1800000000}]}`
+	good := `{"version":1,"notes":[{"key":"01010101010101010101010101010101","time":1800000000}]}`
 	for name, body := range map[string]string{
 		"empty":                      "",
 		"not JSON":                   "secret-looking text that must not be quoted",
@@ -139,7 +148,7 @@ func TestStore_DamagedNotes(t *testing.T) {
 		"a key nothing reads":        strings.Replace(good, `"version":1`, `"version":1,"extra":true`, 1),
 		"a key's ID of another size": strings.Replace(good, "01010101010101010101010101010101", "0101", 1),
 		"a key's ID that is not hex": strings.Replace(good, "01010101010101010101010101010101", "zz010101010101010101010101010101", 1),
-		"no listener":                strings.Replace(good, `"listener":"relay"`, `"listener":""`, 1),
+		"a note with more than that": strings.Replace(good, `{"key"`, `{"listener":"relay","key"`, 1),
 		"no time":                    strings.Replace(good, "1800000000", "0", 1),
 		"a time past any clock":      strings.Replace(good, "1800000000", "18000000000000000000", 1),
 		"a time that is no number":   strings.Replace(good, "1800000000", `"soon"`, 1),
@@ -169,7 +178,7 @@ func TestStore_DamagedNotes(t *testing.T) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, `{"listener":"l%d","key":"01010101010101010101010101010101","time":1800000000}`, i)
+		fmt.Fprintf(&b, `{"key":"%032x","time":1800000000}`, i)
 	}
 	b.WriteString("]}")
 	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(b.String()), 0o600); err != nil {
@@ -184,7 +193,7 @@ func TestStore_DamagedNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, notes, err := Open(dir)
-	if err != nil || len(notes) != 1 || notes[0] != (Note{Listener: "relay", Key: key(1), Time: 1_800_000_000}) {
+	if err != nil || len(notes) != 1 || notes[0] != (Note{Key: key(1), Time: 1_800_000_000}) {
 		t.Fatalf("the notes as they are written: %v, %v", notes, err)
 	}
 	s.Close()
@@ -319,7 +328,7 @@ func TestStore_TheDirectoriesAbove(t *testing.T) {
 	if err := os.Chmod(other, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	want := []Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}
+	want := []Note{{Key: key(1), Time: 1_800_000_000}}
 	if err := s.Save(want); err != nil {
 		t.Fatalf("a save after the name was given to another directory: %v", err)
 	}
@@ -359,41 +368,36 @@ func TestStore_LeftoversOfAKilledProcess(t *testing.T) {
 	}
 }
 
-// nvelox writes no notes that its next start would refuse: a listener's
-// name of any length is read again, and more notes than a file holds are
-// not written, the file staying as it was.
+// nvelox writes no notes that its next start would refuse: more notes
+// than a file holds are not written, the file staying as it was; and as
+// many as it holds, each as long as a note gets, are read again.
 func TestStore_WritesWhatItReads(t *testing.T) {
 	dir := stateDir(t)
 	s, _, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	long := []Note{{Listener: strings.Repeat("n", 5000), Key: key(1), Time: 1_800_000_000}}
-	if err := s.Save(long); err != nil {
+	first := []Note{{Key: key(1), Time: 1_800_000_000}}
+	if err := s.Save(first); err != nil {
 		t.Fatal(err)
 	}
-	if notes, err := readIn(t, dir); err != nil || fmt.Sprint(notes) != fmt.Sprint(long) {
-		t.Fatalf("a listener's name of 5,000 bytes: read again as %d notes, %v", len(notes), err)
-	}
+	// The longest notes there are: the latest time a note holds.
 	many := make([]Note, MaxNotes+1)
 	for i := range many {
-		many[i] = Note{Listener: fmt.Sprintf("l%d", i), Key: key(1), Time: 1_800_000_000}
+		many[i] = Note{Time: MaxTime}
+		many[i].Key[0], many[i].Key[1], many[i].Key[2] = byte(i), byte(i>>8), byte(i>>16)
 	}
 	if err := s.Save(many); !errors.Is(err, ErrTooMany) {
 		t.Errorf("%d notes: %v, want ErrTooMany", len(many), err)
 	}
-	huge := make([]Note, 4000)
-	for i := range huge {
-		huge[i] = Note{Listener: fmt.Sprintf("%d-%s", i, strings.Repeat("n", 5000)), Key: key(1), Time: 1_800_000_000}
-	}
-	if err := s.Save(huge); !errors.Is(err, ErrTooMany) {
-		t.Errorf("notes of %d bytes and more: %v, want ErrTooMany", maxSize, err)
-	}
-	if notes, err := readIn(t, dir); err != nil || fmt.Sprint(notes) != fmt.Sprint(long) {
-		t.Errorf("after the saves that were refused: %d notes, %v; want the file as it was", len(notes), err)
+	if notes, err := readIn(t, dir); err != nil || fmt.Sprint(notes) != fmt.Sprint(first) {
+		t.Errorf("after the save that was refused: %d notes, %v; want the file as it was", len(notes), err)
 	}
 	if err := s.Save(many[:MaxNotes]); err != nil {
 		t.Errorf("%d notes: %v", MaxNotes, err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, fileName)); err != nil || fi.Size() > maxSize {
+		t.Errorf("the file of %d notes: %v, %d bytes; a start reads at most %d", MaxNotes, err, fi.Size(), maxSize)
 	}
 	s.Close()
 	if s, notes, err := Open(dir); err != nil || len(notes) != MaxNotes {
@@ -434,7 +438,7 @@ func TestLook(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.Save([]Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}); err != nil {
+	if err := s.Save([]Note{{Key: key(1), Time: 1_800_000_000}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Look(good); err != nil {
@@ -462,7 +466,7 @@ func TestStore_SaveThatCannotReplace(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(path, "in the way"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Save([]Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}); err == nil {
+	if err := s.Save([]Note{{Key: key(1), Time: 1_800_000_000}}); err == nil {
 		t.Fatal("a save over a directory: no error")
 	}
 	entries, err := os.ReadDir(dir)
@@ -531,7 +535,7 @@ func TestStore_SaveThatFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	first := []Note{{Listener: "relay", Key: key(1), Time: 1_800_000_000}}
+	first := []Note{{Key: key(1), Time: 1_800_000_000}}
 	if err := s.Save(first); err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +543,7 @@ func TestStore_SaveThatFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(dir, 0o700)
-	if err := s.Save([]Note{{Listener: "relay", Key: key(1), Time: 1_800_000_500}}); err == nil {
+	if err := s.Save([]Note{{Key: key(1), Time: 1_800_000_500}}); err == nil {
 		t.Fatal("a save into a directory that cannot be written: no error")
 	}
 	os.Chmod(dir, 0o700)

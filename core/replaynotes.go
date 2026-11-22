@@ -7,6 +7,8 @@ package core
 
 import (
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,17 +29,15 @@ const (
 	// datagrams signed up to this long after the newest the killed one
 	// took. A clean stop writes the times as they are.
 	replayNoteAhead = 5
-	// replayNotesUnused bounds the notes kept for listeners and keys this
-	// process has not (a key that was taken out stays noted: put back,
-	// its old datagrams must not pass); past it the oldest go.
+	// replayNotesUnused bounds the notes kept for keys this process has
+	// not (a key that was taken out stays noted: put back, its old
+	// datagrams must not pass); past it the oldest go.
 	replayNotesUnused = 4096
 )
 
-type replayNoteKey struct {
-	listener string
-	key      proxy.KeyID
-}
-
+// replayNote is the note of one key. One key has one note, whichever
+// listeners have the key: a datagram is worth something to whoever
+// recorded it for as long as its key is, on any of them.
 type replayNote struct {
 	newest atomic.Uint64 // the newest signed time this process took (0: none)
 	floor  uint64        // the time the process before noted (0: none)
@@ -49,8 +49,8 @@ type replayNotes struct {
 	store *replaystate.Store
 
 	mu    sync.Mutex
-	m     map[replayNoteKey]*replayNote
-	wrote map[replayNoteKey]uint64 // what the file holds
+	m     map[proxy.KeyID]*replayNote
+	wrote map[proxy.KeyID]uint64 // what the file holds
 
 	stop, done chan struct{}
 	lastErr    time.Time // when a failed write was last logged
@@ -66,61 +66,54 @@ func openReplayNotes(dir string) (*replayNotes, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &replayNotes{store: store, m: make(map[replayNoteKey]*replayNote, len(loaded)), wrote: make(map[replayNoteKey]uint64, len(loaded)),
+	n := &replayNotes{store: store, m: make(map[proxy.KeyID]*replayNote, len(loaded)), wrote: make(map[proxy.KeyID]uint64, len(loaded)),
 		stop: make(chan struct{}), done: make(chan struct{})}
 	for _, l := range loaded {
-		k := replayNoteKey{l.Listener, l.Key}
-		if e := n.m[k]; e == nil || l.Time > e.floor {
-			n.m[k] = &replayNote{floor: l.Time}
-			n.wrote[k] = l.Time
+		if e := n.m[l.Key]; e == nil || l.Time > e.floor {
+			n.m[l.Key] = &replayNote{floor: l.Time}
+			n.wrote[l.Key] = l.Time
 		}
 	}
 	return n, nil
 }
 
-// of returns where the trust of the listener named listener notes for
-// each of its keys (proxy.Trust.SetNotes).
-func (n *replayNotes) of(listener string) func(proxy.KeyID) proxy.KeyNote {
-	return func(id proxy.KeyID) proxy.KeyNote {
-		k := replayNoteKey{listener, id}
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		e := n.m[k]
-		if e == nil {
-			e = &replayNote{}
-			n.m[k] = e
-		}
-		e.used = true
-		return proxy.KeyNote{Newest: &e.newest, Floor: e.floor}
-	}
-}
-
-// ahead returns, for this process's listeners that have a note which is
-// not behind the clock at now, how long their relays' datagrams are
-// refused for it: until the clock has passed the noted time.
-func (n *replayNotes) ahead(now time.Time) map[string]time.Duration {
-	out := map[string]time.Duration{}
+// of returns where a trust notes for the key id (proxy.Trust.SetNotes).
+func (n *replayNotes) of(id proxy.KeyID) proxy.KeyNote {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for k, e := range n.m {
-		if !e.used || e.floor == 0 {
-			continue
-		}
-		if d := time.Unix(int64(e.floor)+1, 0).Sub(now); d > 0 && d > out[k.listener] {
-			out[k.listener] = d
-		}
+	e := n.m[id]
+	if e == nil {
+		e = &replayNote{}
+		n.m[id] = e
 	}
-	return out
+	e.used = true
+	return proxy.KeyNote{Newest: &e.newest, Floor: e.floor}
 }
 
-// notes returns what the file is to hold: for each listener and key the
-// time the process before noted, or the newest this one took and ahead
-// seconds more, whichever is later; and whether that differs from what
-// the file holds.
+// refusedFor returns how long the relays' datagrams signed with one of
+// keys are refused for a note the process before left: until the clock,
+// which reads now, has passed the noted time.
+func (n *replayNotes) refusedFor(now time.Time, keys [][]byte) (d time.Duration) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, k := range keys {
+		e := n.m[proxy.KeyIDOf(k)]
+		if e == nil || e.floor == 0 {
+			continue
+		}
+		d = max(d, time.Unix(int64(e.floor)+1, 0).Sub(now))
+	}
+	return d
+}
+
+// notes returns what the file is to hold: for each key the time the
+// process before noted, or the newest this one took and ahead seconds
+// more, whichever is later; and whether that differs from what the file
+// holds.
 func (n *replayNotes) notes(ahead uint64) (out []replaystate.Note, changed bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	var unused []replayNoteKey
+	var unused []proxy.KeyID
 	for k, e := range n.m {
 		if !e.used {
 			unused = append(unused, k)
@@ -141,7 +134,7 @@ func (n *replayNotes) notes(ahead uint64) (out []replaystate.Note, changed bool)
 		if t == 0 {
 			continue
 		}
-		out = append(out, replaystate.Note{Listener: k.listener, Key: k.key, Time: t})
+		out = append(out, replaystate.Note{Key: k, Time: t})
 		if n.wrote[k] != t {
 			changed = true
 		}
@@ -167,9 +160,9 @@ func (n *replayNotes) save(ahead uint64) {
 		}
 		return
 	}
-	wrote := make(map[replayNoteKey]uint64, len(notes))
+	wrote := make(map[proxy.KeyID]uint64, len(notes))
 	for _, note := range notes {
-		wrote[replayNoteKey{note.Listener, note.Key}] = note.Time
+		wrote[note.Key] = note.Time
 	}
 	n.mu.Lock()
 	n.wrote = wrote
@@ -220,12 +213,25 @@ func (e *Engine) openState() error {
 	// seconds after a nvelox that was killed (its notes reach
 	// replayNoteAhead past what it took) or one of whose relays runs
 	// ahead; for longer when the clock was set back.
-	for listener, d := range n.ahead(time.Now()) {
-		if d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second {
-			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", listener, d.Round(time.Second))
+	now, said := time.Now(), make(map[*proxy.Trust]bool)
+	for _, l := range e.Listeners {
+		t := l.proxyTrust.shared()
+		if t == nil || said[t] {
 			continue
 		}
-		logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then, which is ahead of the clock as it reads now (the clock was set back). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", listener, d.Round(time.Second))
+		said[t] = true // the ports of a range share their trust: said once
+		name := l.Name
+		if l.rangeSize > 1 {
+			name = strings.TrimSuffix(name, "-"+strconv.Itoa(l.Port))
+		}
+		d := n.refusedFor(now, t.Keys())
+		switch {
+		case d <= 0:
+		case d <= proxy.SignatureWindow+(replayNoteAhead+1)*time.Second:
+			logging.Info("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then (it was killed, or a relay's clock runs ahead)", name, d.Round(time.Second))
+		default:
+			logging.Warn("[PROXY] server.state_dir: listener %s: its relays' datagrams are refused for the next %v: the nvelox before this one noted datagrams signed up to then, which is ahead of the clock as it reads now (the clock was set back). To take them sooner, change the listener's key: datagrams signed with the old one are refused then, the copies among them too", name, d.Round(time.Second))
+		}
 	}
 	go n.run()
 	return nil

@@ -4,9 +4,11 @@
 // A receiver holds the counters of its relays' signed PROXY headers in
 // memory. One that starts holds none, and takes its start from a clock
 // that may have been set back: a copy of a datagram the process before it
-// took would be new to it. So a nvelox notes, for each listener and key,
-// the newest signed time it took a datagram header of, and the next one
-// takes none signed at or before that time (proxy.KeyNote).
+// took would be new to it. So a nvelox notes, for each key its relays sign
+// with, the newest signed time it took a datagram header of, and the next
+// one takes none signed at or before that time (proxy.KeyNote). A note
+// belongs to its key, whichever listeners have it: no name of the
+// configuration is in the file.
 //
 // The notes are one small file in a directory of nvelox's own. Whoever
 // can write that directory, or put another in its place, can take the
@@ -37,30 +39,29 @@ const (
 	lockName = "proxy-replay.lock"
 	// version is the file's format.
 	version = 1
-	// maxSize and MaxNotes bound what Open reads, and what Save writes:
-	// nvelox writes no notes that its next start would refuse. MaxTime
-	// bounds a note's time (the year 2255: past it a time no longer fits
-	// in nanoseconds).
+	// MaxNotes bounds the notes Open reads, and the notes Save writes:
+	// nvelox writes no notes that its next start would refuse. maxSize
+	// bounds the bytes Open reads: a note is a key's ID and a time, and
+	// MaxNotes of them are well below it. MaxTime bounds a note's time
+	// (the year 2255: past it a time no longer fits in nanoseconds).
 	maxSize  = 16 << 20
 	MaxNotes = 1 << 16
 	MaxTime  = 9_000_000_000
 )
 
-// ErrTooMany: more notes, or longer ones, than a file of notes holds.
+// ErrTooMany: more notes than a file of notes holds.
 var ErrTooMany = errors.New("more notes than the file holds")
 
-// Note is the newest signed time (unix seconds) a listener took a
-// datagram header of with one key, named by its ID (proxy.KeyID).
+// Note is the newest signed time (unix seconds) a datagram header was
+// taken of with one key, named by its ID (proxy.KeyID).
 type Note struct {
-	Listener string
-	Key      [16]byte
-	Time     uint64
+	Key  [16]byte
+	Time uint64
 }
 
 type fileNote struct {
-	Listener string `json:"listener"`
-	Key      string `json:"key"`
-	Time     uint64 `json:"time"`
+	Key  string `json:"key"`
+	Time uint64 `json:"time"`
 }
 
 type file struct {
@@ -174,10 +175,10 @@ func read(d directory) ([]Note, error) {
 	for i, n := range in.Notes {
 		var note Note
 		id, err := hex.DecodeString(n.Key)
-		if err != nil || len(id) != len(note.Key) || n.Listener == "" || n.Time == 0 || n.Time > MaxTime {
-			return nil, fmt.Errorf("%s: %w: note %d is not a listener, a key's ID and a time", fileName, ErrDamaged, i+1)
+		if err != nil || len(id) != len(note.Key) || n.Time == 0 || n.Time > MaxTime {
+			return nil, fmt.Errorf("%s: %w: note %d is not a key's ID and a time", fileName, ErrDamaged, i+1)
 		}
-		note.Listener, note.Time = n.Listener, n.Time
+		note.Time = n.Time
 		copy(note.Key[:], id)
 		notes = append(notes, note)
 	}
@@ -185,16 +186,15 @@ func read(d directory) ([]Note, error) {
 }
 
 // Save writes notes as the file of the directory: to a new name, which is
-// then renamed over it. A note without a time is left out. More notes, or
-// longer ones, than Open reads are not written (ErrTooMany): the file
-// stays as it is.
+// then renamed over it. A note without a time is left out. More notes
+// than Open reads are not written (ErrTooMany): the file stays as it is.
 func (s *Store) Save(notes []Note) error {
 	out := file{Version: version, Notes: make([]fileNote, 0, len(notes))}
 	for _, n := range notes {
-		if n.Time == 0 || n.Listener == "" {
+		if n.Time == 0 {
 			continue
 		}
-		out.Notes = append(out.Notes, fileNote{Listener: n.Listener, Key: hex.EncodeToString(n.Key[:]), Time: min(n.Time, MaxTime)})
+		out.Notes = append(out.Notes, fileNote{Key: hex.EncodeToString(n.Key[:]), Time: min(n.Time, MaxTime)})
 	}
 	if len(out.Notes) > MaxNotes {
 		return fmt.Errorf("%w: %d notes, at most %d", ErrTooMany, len(out.Notes), MaxNotes)
@@ -204,9 +204,6 @@ func (s *Store) Save(notes []Note) error {
 		return err
 	}
 	data = append(data, '\n')
-	if len(data) > maxSize {
-		return fmt.Errorf("%w: %d bytes, at most %d", ErrTooMany, len(data), maxSize)
-	}
 	tmp := fmt.Sprintf("%s%d%s", tmpPrefix, os.Getpid(), tmpSuffix)
 	f, err := s.dir.create(tmp)
 	if errors.Is(err, os.ErrExist) {

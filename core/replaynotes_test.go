@@ -7,6 +7,7 @@ package core
 // relay's runs ahead: TestReplayWindow_AfterRestartSignedPastTheNewStart).
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -38,9 +39,35 @@ func stStateDir(t *testing.T) string {
 	return dir
 }
 
-// stNoted returns what the notes' file in dir holds for listener and key
-// (0: nothing), and how many notes it holds in all.
-func stNoted(t *testing.T, dir, listener string, key []byte) (noted uint64, notes int) {
+// stNotedIn returns what a notes' file with the content data holds for key
+// (0: nothing), and how many notes it holds in all. A note is a key's ID
+// and a time, and nothing else.
+func stNotedIn(t *testing.T, data, key []byte) (noted uint64, notes int) {
+	t.Helper()
+	var f struct {
+		Version int
+		Notes   []struct {
+			Key  string
+			Time uint64
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil || f.Version != 1 {
+		t.Fatalf("the notes' file: %v (version %d): %s", err, f.Version, data)
+	}
+	id := proxy.KeyIDOf(key)
+	for _, n := range f.Notes {
+		if n.Key == hex.EncodeToString(id[:]) {
+			noted = n.Time
+		}
+	}
+	return noted, len(f.Notes)
+}
+
+// stNoted is stNotedIn of the notes' file in dir (nothing when there is
+// none).
+func stNoted(t *testing.T, dir string, key []byte) (noted uint64, notes int) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "proxy-replay.json"))
 	if os.IsNotExist(err) {
@@ -49,23 +76,7 @@ func stNoted(t *testing.T, dir, listener string, key []byte) (noted uint64, note
 	if err != nil {
 		t.Fatal(err)
 	}
-	var f struct {
-		Version int
-		Notes   []struct {
-			Listener, Key string
-			Time          uint64
-		}
-	}
-	if err := json.Unmarshal(data, &f); err != nil || f.Version != 1 {
-		t.Fatalf("the notes' file: %v (version %d): %s", err, f.Version, data)
-	}
-	id := proxy.KeyIDOf(key)
-	for _, n := range f.Notes {
-		if n.Listener == listener && n.Key == hex.EncodeToString(id[:]) {
-			noted = n.Time
-		}
-	}
-	return noted, len(f.Notes)
+	return stNotedIn(t, data, key)
 }
 
 func stStateConfig(dir, addr, be string, keys ...[]byte) *config.Config {
@@ -121,8 +132,8 @@ func udpTestReplayState_AfterRestart(t *testing.T) {
 	refused("a copy, before the restart", replayed, n+1)
 	stop()
 	// A clean stop leaves the time as it is.
-	if noted, notes := stNoted(t, dir, "noted", sigKeyA); noted != uint64(signed.Unix()) || notes != 1 {
-		t.Fatalf("after a clean stop the file holds %d notes, and for the listener's key the time %d; want one note with %d, when the newest datagram taken was signed", notes, noted, signed.Unix())
+	if noted, notes := stNoted(t, dir, sigKeyA); noted != uint64(signed.Unix()) || notes != 1 {
+		t.Fatalf("after a clean stop the file holds %d notes, and for the key the time %d; want one note with %d, when the newest datagram taken was signed", notes, noted, signed.Unix())
 	}
 
 	second, stop := stStartStop(t, stStateConfig(dir, addr, be, sigKeyA), quick)
@@ -139,8 +150,8 @@ func udpTestReplayState_AfterRestart(t *testing.T) {
 	stSend(t, relay, signedUDPDatagramV2At(t, sigKeyA, client, addr, []byte("past the noted time"), ends, 3003, signed.Add(time.Second)))
 	forwarded("a datagram signed a second past the noted time", "past the noted time")
 	stop()
-	if noted, _ := stNoted(t, dir, "noted", sigKeyA); noted != uint64(signed.Unix())+1 {
-		t.Fatalf("after the second nvelox the file holds the time %d for the listener's key, want %d", noted, signed.Unix()+1)
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != uint64(signed.Unix())+1 {
+		t.Fatalf("after the second nvelox the file holds the time %d for the key, want %d", noted, signed.Unix()+1)
 	}
 
 	// A new key: the relays' datagrams are taken at once, and the old
@@ -153,7 +164,7 @@ func udpTestReplayState_AfterRestart(t *testing.T) {
 	stSend(t, relay, ahead)
 	refused("the old key's copy, once the key is out", badSignature, n+1)
 	stop()
-	if noted, notes := stNoted(t, dir, "noted", sigKeyA); noted != uint64(signed.Unix())+1 || notes != 2 {
+	if noted, notes := stNoted(t, dir, sigKeyA); noted != uint64(signed.Unix())+1 || notes != 2 {
 		t.Fatalf("with the key taken out, the file holds %d notes and the time %d for that key; want both keys' notes, the old one's time still %d", notes, noted, signed.Unix()+1)
 	}
 }
@@ -183,7 +194,7 @@ func udpTestReplayState_AKilledProcess(t *testing.T) {
 	// past what it took.
 	ahead := uint64(taken.Unix()) + replayNoteAhead
 	waitFor(t, "the running nvelox to note the datagram it took", func() bool {
-		noted, _ := stNoted(t, dir, "noted", sigKeyA)
+		noted, _ := stNoted(t, dir, sigKeyA)
 		return noted == ahead
 	})
 	asKilled, err := os.ReadFile(filepath.Join(dir, "proxy-replay.json"))
@@ -191,7 +202,7 @@ func udpTestReplayState_AKilledProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop()
-	if noted, _ := stNoted(t, dir, "noted", sigKeyA); noted != uint64(taken.Unix()) {
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != uint64(taken.Unix()) {
 		t.Fatalf("a clean stop left the time %d, want %d, when the newest datagram taken was signed", noted, taken.Unix())
 	}
 	// Killed instead: the file is as the last write of the running
@@ -334,7 +345,7 @@ func TestReplayState_OpenedBeforeServing(t *testing.T) {
 		t.Fatalf("after Serve: backend got %q (ok=%v)", b, ok)
 	}
 	stop()
-	if noted, _ := stNoted(t, dir, "noted", sigKeyA); noted != uint64(signed.Unix()) {
+	if noted, _ := stNoted(t, dir, sigKeyA); noted != uint64(signed.Unix()) {
 		t.Fatalf("the nvelox that Serve let serve noted %d, want %d", noted, signed.Unix())
 	}
 
@@ -415,9 +426,77 @@ func TestReplayState_LookedAtBeforeAPortIsBound(t *testing.T) {
 	}
 }
 
-// Every listener's trust notes under the listener's name as the
-// configuration gives it, also the ones a reload brings, and the ports of
-// a range under one name.
+// A note belongs to its key, whichever listeners have the key: a listener
+// that is renamed, or moved to another port, takes none of what the nvelox
+// before took under the old name, and the file holds no name of the
+// configuration. Listeners that share a key share its note: what one of
+// them took, signed ahead of the clock, the others refuse after the
+// restart as well.
+func TestReplayState_ANoteBelongsToItsKey(t *testing.T) {
+	stUDPEngines(t, udpTestReplayState_ANoteBelongsToItsKey)
+}
+
+func udpTestReplayState_ANoteBelongsToItsKey(t *testing.T) {
+	be, got := stUDPBackend(t, nil)
+	addr, moved := stFreeUDPAddr(t), stFreeUDPAddr(t)
+	dir := stStateDir(t)
+	quick := func(e *Engine) { e.udpNoReplyTimeout = 300 * time.Millisecond }
+	relayed := func(name, bind string) config.Listener {
+		return config.Listener{Name: name, Bind: bind, Protocol: "udp", Backend: "be",
+			AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}, AcceptProxyReplayWindow: "required"}
+	}
+	mk := func(listeners ...config.Listener) *config.Config {
+		return &config.Config{Server: config.ServerConfig{StateDir: dir}, Listeners: listeners,
+			Backends: []config.Backend{{Name: "be", Servers: []string{be}}}}
+	}
+	const client = "198.51.100.88:4000"
+
+	_, stop := stStartStop(t, mk(relayed("relayed-first", addr)), quick)
+	relay, ends := stRelaySocket(t, addr)
+	signed := time.Now().Add(20 * time.Second)
+	ahead := signedUDPDatagramV2At(t, sigKeyA, client, addr, []byte("taken under the first name"), ends, 7000, signed)
+	stSend(t, relay, ahead)
+	if b, ok := stWaitGot(got, 2*time.Second); !ok || string(b) != "taken under the first name" {
+		t.Fatalf("the datagram signed 20 s ahead: backend got %q (ok=%v)", b, ok)
+	}
+	stop()
+	data, err := os.ReadFile(filepath.Join(dir, "proxy-replay.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noted, notes := stNotedIn(t, data, sigKeyA); noted != uint64(signed.Unix()) || notes != 1 {
+		t.Fatalf("the file holds %d notes, for the key the time %d; want one, with %d", notes, noted, signed.Unix())
+	}
+	if bytes.Contains(data, []byte("relayed-first")) {
+		t.Fatalf("the file holds the listener's name: %s", data)
+	}
+
+	// The listener under another name, and a second one with the same key
+	// on another port.
+	second, stop := stStartStop(t, mk(relayed("renamed", addr), relayed("another-port", moved)), quick)
+	defer stop()
+	beforeStart := second.Metrics.GetCounter("nvelox_udp_dropped_total", map[string]string{"reason": udpDropBeforeStart}).Get
+	n := beforeStart()
+	refused := func(what string, to uint64) {
+		t.Helper()
+		if b, ok := stWaitGot(got, 300*time.Millisecond); ok {
+			t.Fatalf("%s was forwarded: %q", what, b)
+		}
+		waitFor(t, what+" counted as signed_before_start", func() bool { return beforeStart() == to })
+	}
+	stSend(t, relay, ahead)
+	refused("after the listener was renamed, the copy of what it took under its first name", n+1)
+	other, otherEnds := stRelaySocket(t, moved)
+	stSend(t, other, signedUDPDatagramV2At(t, sigKeyA, client, moved, []byte("at the noted time, on the other port"), otherEnds, 7001, signed))
+	refused("on another port, a datagram signed with the key at its noted time", n+2)
+	// What sharing a note costs: the other listener's relays are refused
+	// too, until the clock has passed what the first one's relay signed.
+	stSend(t, other, signedUDPDatagramV2(t, sigKeyA, client, moved, []byte("signed by the clock, on the other port"), otherEnds, 7002))
+	refused("on another port, a datagram signed by the clock, which is before the key's noted time", n+3)
+}
+
+// Every listener's trust notes for its keys, also the ones a reload
+// brings; listeners that have the same key note in one place.
 func TestReplayState_EveryListenerNotes(t *testing.T) {
 	be, _ := stUDPBackend(t, nil)
 	web, _ := stTCPEchoBackend(t)
@@ -434,7 +513,7 @@ func TestReplayState_EveryListenerNotes(t *testing.T) {
 		}
 	}
 	e := stStart(t, mk("site", sigKeyA), nil)
-	used := func() map[string]int {
+	inUse := func() map[proxy.KeyID]bool {
 		e.reloadMu.Lock()
 		n := e.notes
 		e.reloadMu.Unlock()
@@ -443,23 +522,23 @@ func TestReplayState_EveryListenerNotes(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		out := map[string]int{}
-		for k, note := range n.m {
+		out := map[proxy.KeyID]bool{}
+		for id, note := range n.m {
 			if note.used {
-				out[k.listener]++
+				out[id] = true
 			}
 		}
 		return out
 	}
-	if got := used(); len(got) != 2 || got["relayed-udp"] != 1 || got["site"] != 1 {
-		t.Fatalf("after the start, the listeners that note, and for how many keys: %v; want relayed-udp and site, one key each", got)
+	if got := inUse(); len(got) != 1 || !got[proxy.KeyIDOf(sigKeyA)] {
+		t.Fatalf("after the start %d keys are noted; want one, the key both listeners have", len(got))
 	}
 	// A reload that rotates the keys and replaces the site.
 	if err := e.Reload(mk("site-2", sigKeyB, sigKeyA)); err != nil {
 		t.Fatal(err)
 	}
-	if got := used(); got["relayed-udp"] != 2 || got["site-2"] != 2 {
-		t.Fatalf("after a reload with a second key and another site: %v; want two keys each for relayed-udp and site-2", got)
+	if got := inUse(); len(got) != 2 || !got[proxy.KeyIDOf(sigKeyB)] {
+		t.Fatalf("after a reload with a second key %d keys are noted; want two, the new one among them", len(got))
 	}
 	// What a trust notes reaches the table: the running udp listener's,
 	// for the key the reload brought.
@@ -472,8 +551,7 @@ func TestReplayState_EveryListenerNotes(t *testing.T) {
 	}
 	n := e.notes
 	e.reloadMu.Unlock()
-	relaySock, ends := stRelaySocket(t, udpAddr)
-	_ = relaySock
+	_, ends := stRelaySocket(t, udpAddr)
 	now := time.Now()
 	d := signedUDPDatagramV2At(t, sigKeyB, "198.51.100.87:4000", udpAddr, []byte("x"), ends, 6000, now)
 	h, consumed, err := proxy.ParseDatagramStrict(d)
@@ -484,37 +562,27 @@ func TestReplayState_EveryListenerNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	note := n.m[replayNoteKey{"relayed-udp", proxy.KeyIDOf(sigKeyB)}]
+	note := n.m[proxy.KeyIDOf(sigKeyB)]
 	n.mu.Unlock()
 	if note == nil || note.newest.Load() != uint64(now.Unix()) {
 		t.Fatalf("the running udp listener took a datagram signed with the key the reload brought: its note is %v, want the time %d", note, now.Unix())
 	}
-
-	// The ports of a range note under the listener's one name.
-	exp, err := ExpandListeners([]config.Listener{{Name: "range", Bind: "127.0.0.1:7300-7302", Protocol: "udp", Backend: "be", AcceptProxyFrom: []string{"127.0.0.0/8"}, AcceptProxyKeys: [][]byte{sigKeyA}}})
-	if err != nil || len(exp) != 3 {
-		t.Fatalf("%d listeners, %v", len(exp), err)
-	}
-	for _, l := range exp {
-		if l.noteName != "range" {
-			t.Errorf("port %d of the range notes as %q, want the listener's name", l.Port, l.noteName)
-		}
-	}
 }
 
-// The table behind the file: a time the process before noted stays until
-// this one takes a newer; a running process writes replayNoteAhead past
-// what it took, a stop the times as they are; what the file holds already
-// is not written again; and the notes of listeners and keys that are gone
-// are kept, up to replayNotesUnused of them.
+// The table behind the file. A key has one note: a time the process before
+// noted stays until this one takes a newer; a running process writes
+// replayNoteAhead past what it took, a stop the times as they are; what
+// the file holds already is not written again; and the notes of keys no
+// listener has are kept, up to replayNotesUnused of them.
 func TestReplayNotes(t *testing.T) {
 	dir := stStateDir(t)
-	idA, idB := proxy.KeyIDOf(sigKeyA), proxy.KeyIDOf(sigKeyB)
+	keyC := []byte("signing-key-C-0123456789abcdef0123456789")
+	idA, idB, idC := proxy.KeyIDOf(sigKeyA), proxy.KeyIDOf(sigKeyB), proxy.KeyIDOf(keyC)
 	seed, _, err := replaystate.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := seed.Save([]replaystate.Note{{Listener: "relay", Key: idA, Time: 1000}, {Listener: "gone", Key: idB, Time: 900}}); err != nil {
+	if err := seed.Save([]replaystate.Note{{Key: idA, Time: 1000}, {Key: idB, Time: 900}}); err != nil {
 		t.Fatal(err)
 	}
 	seed.Close()
@@ -523,43 +591,42 @@ func TestReplayNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := n.of("relay")(idA), n.of("relay")(idB)
-	if a.Floor != 1000 || b.Floor != 0 || a.Newest == nil || b.Newest == a.Newest {
-		t.Fatalf("the notes of the listener's two keys: %+v and %+v; want the floor 1000 for the first, none for the second, and a place of its own for each", a, b)
+	a, c := n.of(idA), n.of(idC)
+	if a.Floor != 1000 || c.Floor != 0 || a.Newest == nil || c.Newest == a.Newest {
+		t.Fatalf("the notes of two keys: %+v and %+v; want the floor 1000 for the first, none for the second, and a place of its own for each", a, c)
 	}
-	// How long a listener's relays are refused for a note: until the
-	// clock has passed it. Only the listeners this process has are told
-	// of.
+	// How long the relays that sign with a key are refused for its note:
+	// until the clock has passed it.
 	for at, want := range map[int64]time.Duration{990: 11 * time.Second, 1000: time.Second, 1001: 0, 5000: 0} {
-		got := n.ahead(time.Unix(at, 0))
-		if got["relay"] != want || len(got) > 1 {
-			t.Errorf("the clock at %d, a note of 1000: the listeners whose relays are refused, and for how long: %v; want relay for %v and no other", at, got, want)
+		if got := n.refusedFor(time.Unix(at, 0), [][]byte{keyC, sigKeyA}); got != want {
+			t.Errorf("the clock at %d, a note of 1000: the relays are refused for %v, want %v", at, got, want)
 		}
 	}
-	if again := n.of("relay")(idA); again.Newest != a.Newest || again.Floor != 1000 {
-		t.Fatal("asked again (a reload), a key's note is another")
+	if got := n.refusedFor(time.Unix(0, 0), [][]byte{keyC}); got != 0 {
+		t.Errorf("a key without a note: its relays are refused for %v", got)
 	}
-	if other := n.of("another listener")(idA); other.Floor != 0 || other.Newest == a.Newest {
-		t.Fatalf("the same key on another listener has the first one's note: %+v", other)
+	// Asked again (a second listener with the key, a reload), a key's
+	// note is the same one.
+	if again := n.of(idA); again.Newest != a.Newest || again.Floor != 1000 {
+		t.Fatal("asked again, a key's note is another")
 	}
-	times := func(ahead uint64) (map[string]uint64, bool) {
+	times := func(ahead uint64) (map[proxy.KeyID]uint64, bool) {
 		notes, changed := n.notes(ahead)
-		out := map[string]uint64{}
+		out := make(map[proxy.KeyID]uint64, len(notes))
 		for _, note := range notes {
-			out[note.Listener+"/"+hex.EncodeToString(note.Key[:2])] = note.Time
+			out[note.Key] = note.Time
 		}
 		return out, changed
 	}
-	keyA, keyB := "/"+hex.EncodeToString(idA[:2]), "/"+hex.EncodeToString(idB[:2])
 	// Nothing taken yet: the file is as it should be.
-	if got, changed := times(replayNoteAhead); changed || len(got) != 2 || got["relay"+keyA] != 1000 || got["gone"+keyB] != 900 {
+	if got, changed := times(replayNoteAhead); changed || len(got) != 2 || got[idA] != 1000 || got[idB] != 900 {
 		t.Fatalf("before anything is taken: %v (changed: %v); want the two notes of the process before, unchanged", got, changed)
 	}
 	a.Newest.Store(1010)
-	b.Newest.Store(1007)
+	c.Newest.Store(1007)
 	got, changed := times(replayNoteAhead)
-	if !changed || got["relay"+keyA] != 1010+replayNoteAhead || got["relay"+keyB] != 1007+replayNoteAhead || got["gone"+keyB] != 900 {
-		t.Fatalf("while running, after headers of 1010 and 1007: %v (changed: %v); want %d and %d, and the note of the listener that is gone still 900", got, changed, 1010+replayNoteAhead, 1007+replayNoteAhead)
+	if !changed || got[idA] != 1010+replayNoteAhead || got[idC] != 1007+replayNoteAhead || got[idB] != 900 {
+		t.Fatalf("while running, after headers of 1010 and 1007: %v (changed: %v); want %d and %d, and the note of the key no listener has still 900", got, changed, 1010+replayNoteAhead, 1007+replayNoteAhead)
 	}
 	n.save(replayNoteAhead)
 	if _, changed := times(replayNoteAhead); changed {
@@ -575,13 +642,13 @@ func TestReplayNotes(t *testing.T) {
 	if again, err := os.Stat(filepath.Join(dir, "proxy-replay.json")); err != nil || !os.SameFile(written, again) {
 		t.Fatalf("nothing taken since the last write, and the file was written again (%v)", err)
 	}
-	if got, changed := times(0); !changed || got["relay"+keyA] != 1010 || got["relay"+keyB] != 1007 {
+	if got, changed := times(0); !changed || got[idA] != 1010 || got[idC] != 1007 {
 		t.Fatalf("at a stop: %v (changed: %v); want the times as they are, 1010 and 1007", got, changed)
 	}
 	go n.run()
 	n.close()
-	if noted, notes := stNoted(t, dir, "relay", sigKeyA); noted != 1010 || notes != 3 {
-		t.Fatalf("after the stop the file holds %d notes, the listener's first key at %d; want 3 and 1010", notes, noted)
+	if noted, notes := stNoted(t, dir, sigKeyA); noted != 1010 || notes != 3 {
+		t.Fatalf("after the stop the file holds %d notes, the first key at %d; want 3 and 1010", notes, noted)
 	}
 
 	// A write that fails is counted, and leaves the notes as they were.
@@ -592,7 +659,7 @@ func TestReplayNotes(t *testing.T) {
 		}
 		failures := 0
 		n.failed = func() { failures++ }
-		n.of("relay")(idA).Newest.Store(3000)
+		n.of(idA).Newest.Store(3000)
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
@@ -602,21 +669,22 @@ func TestReplayNotes(t *testing.T) {
 		if failures != 2 {
 			t.Errorf("two writes into a directory that cannot be written: %d counted", failures)
 		}
-		if noted, _ := stNoted(t, dir, "relay", sigKeyA); noted != 1010 {
+		if noted, _ := stNoted(t, dir, sigKeyA); noted != 1010 {
 			t.Errorf("after the writes that failed the file holds %d for the key, want 1010 still", noted)
 		}
 		go n.run()
 		n.close()
 	}
 
-	// More notes of listeners that are gone than are kept: the oldest go.
+	// More notes of keys no listener has than are kept: the oldest go.
 	seed, _, err = replaystate.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	many := make([]replaystate.Note, 0, replayNotesUnused+10)
-	for i := range replayNotesUnused + 10 {
-		many = append(many, replaystate.Note{Listener: "gone-" + string(rune('a'+i%26)) + string(rune('a'+i/26%26)) + string(rune('a'+i/676)), Key: idA, Time: uint64(2000 + i)})
+	many := make([]replaystate.Note, replayNotesUnused+10)
+	for i := range many {
+		many[i] = replaystate.Note{Time: uint64(2000 + i)}
+		many[i].Key[0], many[i].Key[1], many[i].Key[15] = byte(i), byte(i>>8), 0xff
 	}
 	if err := seed.Save(many); err != nil {
 		t.Fatal(err)
@@ -626,16 +694,16 @@ func TestReplayNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.of("relay")(idA).Newest.Store(5000)
+	n.of(idA).Newest.Store(5000)
 	notes, _ := n.notes(0)
 	oldest := uint64(1 << 62)
 	for _, note := range notes {
-		if note.Listener != "relay" {
+		if note.Key != idA {
 			oldest = min(oldest, note.Time)
 		}
 	}
 	if len(notes) != replayNotesUnused+1 || oldest != 2010 {
-		t.Fatalf("%d notes kept, the oldest of the listeners that are gone at %d; want %d and 2010 (the ten oldest gone)", len(notes), oldest, replayNotesUnused+1)
+		t.Fatalf("%d notes kept, the oldest of the keys no listener has at %d; want %d and 2010 (the ten oldest gone)", len(notes), oldest, replayNotesUnused+1)
 	}
 	go n.run()
 	n.close()
