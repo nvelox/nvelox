@@ -1393,6 +1393,12 @@ func TestReplayNotes_TheClockTheNotesGoBy(t *testing.T) {
 	if second.Noted.Load() != 5010+replayNoteAhead {
 		t.Fatalf("the clock 35 s ahead and no datagram signed by it: the second key's note is %d, want %d", second.Noted.Load(), 5010+replayNoteAhead)
 	}
+	// What a datagram once asked for, it asked for once: the first key's
+	// note is where that datagram took it, and the clock ahead adds
+	// nothing to it now.
+	if first.Noted.Load() != 5030+replayNoteAhead {
+		t.Fatalf("the clock 35 s ahead and no datagram signed by it: the first key's note went to %d, want %d still", first.Noted.Load(), 5030+replayNoteAhead)
+	}
 	if take := second.Past(5016); take {
 		t.Fatal("a datagram signed 6 s ahead of the right time, past its note: taken")
 	}
