@@ -271,6 +271,13 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			if u.routeHeaders != nil {
 				applyResponseHeaders(resp.Header, u.routeHeaders)
 			}
+			// X-Content-Type-Options goes out once: the response already
+			// carries nvelox's own (set above), and ReverseProxy adds the
+			// backend's fields to it, so the backend's copy (another
+			// nvelox in front of it, an app that sends its own) would
+			// make it two. A cached copy of this response keeps none
+			// either: a hit gets nvelox's own one.
+			resp.Header.Del("X-Content-Type-Options")
 			if st != nil {
 				st.bind(resp.Header, target, r.TLS != nil)
 			}
