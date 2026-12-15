@@ -119,21 +119,21 @@ func (s *udpListenSock) forget(c *udpConn) {
 	s.mu.Unlock()
 }
 
-// takeCounter takes counter, from a counted header of the relay socket at
-// remote, in that socket's replay window, which the session ctx uses from
-// its first such header on: false when the socket sent it before or it is
-// older than the window.
-func (s *udpListenSock) takeCounter(ctx *ConnContext, remote netip.AddrPort, counter uint64) bool {
+// takeCounter takes the counter c, from a counted header of the relay
+// socket at remote, in that socket's replay window, which the session ctx
+// uses from its first such header on: false when the socket sent it before
+// or it is older than the window.
+func (s *udpListenSock) takeCounter(ctx *ConnContext, remote netip.AddrPort, c proxy.Count) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.win == nil {
-		now := time.Now().UnixNano()
+		now := relayNow()
 		ctx.win = s.windows.attach(remote, now)
 		if ctx.winReleased { // a datagram that came as the session ended
 			s.windows.detach(ctx.win, now)
 		}
 	}
-	return ctx.win.Take(counter)
+	return ctx.win.take(c)
 }
 
 // releaseWindow: the session ctx is over. The window it used stays for the
@@ -141,7 +141,7 @@ func (s *udpListenSock) takeCounter(ctx *ConnContext, remote netip.AddrPort, cou
 func (s *udpListenSock) releaseWindow(ctx *ConnContext) {
 	s.mu.Lock()
 	if ctx.win != nil && !ctx.winReleased {
-		s.windows.detach(ctx.win, time.Now().UnixNano())
+		s.windows.detach(ctx.win, relayNow())
 	}
 	ctx.winReleased = true
 	s.mu.Unlock()

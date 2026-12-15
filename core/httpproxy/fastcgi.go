@@ -342,11 +342,21 @@ func (f *fcgiResponseWriter) WriteHeader(code int) {
 		return
 	}
 	if code >= 200 && code <= 599 {
+		oneNosniff(f.ResponseWriter.Header())
 		f.ResponseWriter.WriteHeader(code)
 		return
 	}
 	logging.Warn("[FCGI] upstream sent Status %d — answering 502", code)
 	f.replace(http.StatusBadGateway)
+}
+
+// oneNosniff keeps a single X-Content-Type-Options in h. nvelox sets its own
+// on every response before gofast adds the upstream's header fields to it,
+// so a script that sends one too would make it two.
+func oneNosniff(h http.Header) {
+	if len(h.Values("X-Content-Type-Options")) > 1 {
+		h.Set("X-Content-Type-Options", "nosniff")
+	}
 }
 
 // replace answers code from nvelox in place of the upstream's response: the

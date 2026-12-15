@@ -24,6 +24,7 @@ import (
 	"nvelox/core/httpproxy"
 	"nvelox/core/logging"
 	"nvelox/core/metrics"
+	"nvelox/core/replaystate"
 	"nvelox/core/servegate"
 	"nvelox/core/sticky"
 	"nvelox/core/tlsutil"
@@ -75,6 +76,20 @@ type Engine struct {
 	// it only swaps their PROXY signing keys (rotation).
 	l4Running  map[string]*ListenerConfig
 	configPath string // path for reload
+	// started is when Start began, by the system's clock: what a relay
+	// signed before that may be a copy of a datagram the process before
+	// this one took, whose counters this one does not hold, and is refused
+	// for as long as this one runs (proxy.Trust.SetStart). A reload keeps
+	// it.
+	started time.Time
+	// notes is the open server.state_dir (replaynotes.go); nil when it is
+	// not set, and before openState.
+	notes *replayNotes
+	// h3Addrs are the addresses that have had http3 set since the engine
+	// started. A reload neither starts nor stops HTTP/3 on an address:
+	// one that had it may serve it, whatever the configuration in force
+	// says (relayTrusts).
+	h3Addrs map[string]bool
 
 	// UDP session limits (see udpsession.go). Set from code constants in
 	// NewEngine — deliberately not configurable; tests lower them.
@@ -155,8 +170,19 @@ func (e *Engine) Ready() <-chan struct{} { return e.ready }
 // queue meanwhile; a UDP datagram's session waits in OnOpen.
 func (e *Engine) HoldServing() { e.serveGate = servegate.New() }
 
-// Serve lets the sockets Start bound serve (after HoldServing).
-func (e *Engine) Serve() { e.serveGate.Open() }
+// Serve lets the sockets Start bound serve (after HoldServing). Before it
+// does, it opens server.state_dir: as the user nvelox serves as, and before
+// a datagram is taken. An error means nothing is served.
+func (e *Engine) Serve() error {
+	e.reloadMu.Lock()
+	err := e.openState()
+	e.reloadMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("server.state_dir: %w", err)
+	}
+	e.serveGate.Open()
+	return nil
+}
 
 // runDone is closed when Start's context ends (nil before Start).
 func (e *Engine) runDone() <-chan struct{} {
@@ -192,6 +218,24 @@ func NewEngine(cfg *config.Config) *Engine {
 		e.shutdownTimeout.Store(int64(cfg.Server.ResolveShutdownTimeout()))
 	}
 	return e
+}
+
+// beginTrust sets the start of the engine as the start of every listener's
+// PROXY trust (proxy.Trust.SetStart), and remembers the addresses that
+// have http3 set (h3Addrs). Where the trusts note what is to outlive the
+// process is given by noteTrusts.
+func (e *Engine) beginTrust(listeners []*ListenerConfig) {
+	if e.h3Addrs == nil {
+		e.h3Addrs = make(map[string]bool)
+	}
+	for _, l := range listeners {
+		if l.Protocol == "https" && l.HTTP3 {
+			e.h3Addrs[l.Addr] = true
+		}
+		if t := l.proxyTrust.shared(); t != nil {
+			t.SetStart(e.started)
+		}
+	}
 }
 
 // preflight checks what Start and Reload must refuse before touching any
@@ -235,7 +279,24 @@ func Check(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("listener expansion: %w", err)
 	}
-	return preflight(listeners, cfg.Backends)
+	if err := preflight(listeners, cfg.Backends); err != nil {
+		return err
+	}
+	return lookAtStateDir(cfg)
+}
+
+// lookAtStateDir says what can be said of server.state_dir before it is
+// taken: it is there, a directory, and its notes can be read. (Whose it
+// is, and that no other nvelox holds it, shows when it is opened, by the
+// user nvelox serves as.)
+func lookAtStateDir(cfg *config.Config) error {
+	if cfg == nil || cfg.Server.StateDir == "" {
+		return nil
+	}
+	if err := replaystate.Look(cfg.Server.StateDir); err != nil {
+		return fmt.Errorf("server.state_dir: %w", err)
+	}
+	return nil
 }
 
 // warnInsecureBackendTLS logs, once per start / reload, every backend that
@@ -271,6 +332,31 @@ func (e *Engine) Start(ctx context.Context) error {
 	defer func() {
 		if startupLocked {
 			e.reloadMu.Unlock()
+		}
+	}()
+
+	// Before any socket is bound: every datagram this process reads was
+	// sent after this moment.
+	e.started = time.Now().Round(0)
+	e.beginTrust(e.Listeners)
+	// server.state_dir: opened here when nothing holds the serving back;
+	// otherwise by Serve, as the user nvelox serves as. A start that
+	// fails gives the directory up again.
+	if e.serveGate == nil {
+		if err := e.openState(); err != nil {
+			return fmt.Errorf("server.state_dir: %w", err)
+		}
+	} else if err := lookAtStateDir(e.Config); err != nil {
+		// Before a port is bound: a directory that is not there, or notes
+		// that cannot be read.
+		return err
+	}
+	bound := false
+	defer func() {
+		// (This start still holds reloadMu here.)
+		if n := e.notes; n != nil && !bound {
+			e.notes = nil
+			n.close()
 		}
 	}()
 
@@ -454,6 +540,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	// Reloads may run from here on. A dynamic denylist add also ends what
 	// the blocked client has open (denyclose.go).
 	startupLocked = false
+	bound = true
 	e.reloadMu.Unlock()
 	stopDenyClose := denylist.Default.OnAdd(e.closeDenylisted)
 	defer stopDenyClose()
@@ -507,6 +594,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	if e.udpFast != nil {
 		e.udpFast.stop()
 	}
+	// No datagram is taken any more: server.state_dir gets the times as
+	// they are.
+	e.closeState()
 
 	// Drain active L4 connections
 	drainTimeout := e.DrainTimeout
@@ -658,6 +748,8 @@ func (e *Engine) Reload(cfg *config.Config) error {
 	}
 
 	// Pre-flight passed — apply mutations.
+	// The listeners of a reload began when the engine did.
+	e.beginTrust(expanded)
 	// L4 listeners keep running as configured at start, except for their
 	// access-log switch and their PROXY signing keys, which take the re-read key files (rotation) — but
 	// only while accept_proxy_from and accept_proxy_interfaces are
@@ -677,7 +769,7 @@ func (e *Engine) Reload(cfg *config.Config) error {
 			continue
 		}
 		if !slices.Equal(running.AcceptProxyFrom, l.AcceptProxyFrom) || !slices.Equal(running.proxyInterfaces, l.proxyInterfaces) {
-			logging.Warn("[RELOAD] listener %s: accept_proxy_from or accept_proxy_interfaces changed; restart nvelox to apply that (until then it keeps its current PROXY trust and keys)", l.Name)
+			logging.Warn("[RELOAD] listener %s: accept_proxy_from or accept_proxy_interfaces changed; restart nvelox to apply that (until then it keeps its current PROXY trust, keys, replay window and clock skew)", l.Name)
 			continue
 		}
 		keys := l.proxyTrust.shared().Keys()
@@ -691,7 +783,12 @@ func (e *Engine) Reload(cfg *config.Config) error {
 		}
 		running.proxyTrust.setKeys(keys)
 		running.proxyTrust.shared().SetReplayWindow(l.proxyTrust.shared().ReplayWindowRequired())
+		running.proxyTrust.shared().SetClockSkew(l.proxyTrust.shared().ClockSkew())
 	}
+	// server.state_dir: the running listeners have their keys now. The
+	// trusts of this configuration note, and the keys it took out are
+	// noted no further.
+	e.noteTrusts(expanded)
 	warnInsecureBackendTLS(cfg.Backends)
 	e.Config = cfg
 	e.shutdownTimeout.Store(int64(cfg.Server.ResolveShutdownTimeout()))
@@ -932,7 +1029,7 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 			ACL:             l.ACL,
 			TrustedProxies:  l.TrustedProxies,
 			AcceptProxyFrom: l.AcceptProxyFrom,
-			proxyTrust:      newProxyTrust(l.AcceptProxyFrom, l.AcceptProxyKeys, l.ReplayWindowRequired()),
+			proxyTrust:      newProxyTrust(l.AcceptProxyFrom, l.AcceptProxyKeys, l.ReplayWindowRequired(), l.ClockSkew()),
 			proxyInterfaces: l.AcceptProxyInterfaces,
 			accessLogOff:    new(atomic.Bool),
 			ServerNames:     l.ServerNames,

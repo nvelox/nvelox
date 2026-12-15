@@ -415,6 +415,16 @@ func replayWindowTCP(t *testing.T, required bool) {
 	}
 }
 
+// at is a reading of both clocks in step, ns nanoseconds on.
+func at(ns int64) relayTime { return relayTime{wall: ns, since: ns} }
+
+// longAgo is the counter c of a header signed long ago: its time holds no
+// window.
+func longAgo(c uint64) proxy.Count { return signedAt(c, 1) }
+
+// signedAt is the counter c of a header signed at the unix time at.
+func signedAt(c, at uint64) proxy.Count { return proxy.Count{Counter: c, Time: at, Counted: true} }
+
 // The windows of the relay sockets: kept while a session uses them and for
 // relayWindowKeep after the last one ended, then removed, or begun anew by
 // the next session; removed oldest first, a bounded number per call.
@@ -428,62 +438,70 @@ func TestRelayWindows(t *testing.T) {
 	keep := int64(relayWindowKeep)
 	now := 1_000 * int64(time.Second)
 
-	w := ws.attach(a, now)
-	if !w.Take(10) || w.Take(10) {
+	w := ws.attach(a, at(now))
+	if !w.take(longAgo(10)) || w.take(longAgo(10)) {
 		t.Fatal("a counter is taken once")
 	}
-	ws.detach(w, now)
+	ws.detach(w, at(now))
 	// The next session of the socket, within relayWindowKeep: the same
 	// window, which a session uses again.
-	w2 := ws.attach(a, now+keep)
-	if w2 != w || w2.Take(10) {
+	w2 := ws.attach(a, at(now+keep))
+	if w2 != w || w2.take(longAgo(10)) {
 		t.Fatal("a session that begins within relayWindowKeep of the last one's end has a new window")
 	}
 	// Two sessions at once (one ending as the next begins): the window is
 	// kept while either uses it, also when the entry of its end at now
 	// comes up.
-	w3 := ws.attach(a, now+keep)
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:1"), now+keep+1)
+	w3 := ws.attach(a, at(now+keep))
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:1"), at(now+keep+1))
 	if ws.m[a] != w || w.sessions != 2 {
 		t.Fatalf("a window in use: in the table %v, sessions %d, want 2", ws.m[a] == w, w.sessions)
 	}
-	ws.detach(w2, now+keep+1)
+	ws.detach(w2, at(now+keep+1))
 	end := now + keep + 2
-	ws.detach(w3, end)
+	ws.detach(w3, at(end))
 
 	// Exactly relayWindowKeep after its last session ended a header it
 	// took may still pass: kept. Past that: removed, and the socket's next
 	// session begins with an empty window.
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:2"), end+keep)
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:2"), at(end+keep))
 	if ws.m[a] != w {
 		t.Fatal("a window removed exactly relayWindowKeep after its last session ended: a header it took may still pass")
 	}
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:3"), end+keep+1)
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:3"), at(end+keep+1))
 	if _, ok := ws.m[a]; ok {
 		t.Fatal("a window unused for more than relayWindowKeep was not removed")
 	}
-	if w4 := ws.attach(a, end+keep+1); w4 == w || !w4.Take(10) {
+	w4 := ws.attach(a, at(end+keep+1))
+	if w4 == w || w4.take(longAgo(10)) {
+		t.Fatal("the window made after the removal took a header of the time the removed one had taken: a copy")
+	}
+	if !w4.take(signedAt(10, 2)) {
 		t.Fatal("the next session after the removal does not begin with an empty window")
 	}
 
 	// A window that is not in use while it is waiting: begun anew when a
 	// session comes for it past relayWindowKeep.
-	wb := ws.attach(b, end)
-	wb.Take(77)
-	ws.detach(wb, end)
+	wb := ws.attach(b, at(end))
+	wb.take(signedAt(77, 2))
+	ws.detach(wb, at(end))
 	wb.ended -= 2 * keep // as if it had waited, without the removal running
-	if again := ws.attach(b, end); again != wb || !again.Take(77) {
+	again := ws.attach(b, at(end))
+	if again != wb || again.take(signedAt(77, 2)) {
+		t.Fatal("a window begun anew took a header of the time it had taken before: a copy")
+	}
+	if !again.take(signedAt(77, 3)) {
 		t.Fatal("a window unused for more than relayWindowKeep still holds its counters")
 	}
 
 	// A window used again after its last session ended has a later end:
 	// the entry of the earlier one, when it comes up, leaves it.
 	c := netip.MustParseAddrPort("192.0.2.1:4002")
-	wc := ws.attach(c, end)
-	ws.detach(wc, end)
-	ws.attach(c, end+1)
-	ws.detach(wc, end+keep)
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:4"), end+keep+1)
+	wc := ws.attach(c, at(end))
+	ws.detach(wc, at(end))
+	ws.attach(c, at(end+1))
+	ws.detach(wc, at(end+keep))
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:4"), at(end+keep+1))
 	if ws.m[c] != wc {
 		t.Fatal("a window used again was removed when the entry of its earlier end came up")
 	}
@@ -498,11 +516,11 @@ func TestRelayWindows(t *testing.T) {
 	}
 	var many relayWindows
 	for i := range made {
-		many.detach(many.attach(peer(i), 0), int64(i))
+		many.detach(many.attach(peer(i), at(0)), at(int64(i)))
 	}
 	late := 10 * keep
 	z := netip.MustParseAddrPort("198.51.100.2:1")
-	many.attach(z, late)
+	many.attach(z, at(late))
 	if want := made + 1 - min(made, relayWindowExpireMax); len(many.m) != want {
 		t.Fatalf("%d windows left after one call, want %d", len(many.m), want)
 	}
@@ -510,7 +528,7 @@ func TestRelayWindows(t *testing.T) {
 		t.Error("the oldest window was not the first removed")
 	}
 	for range made {
-		many.attach(z, late)
+		many.attach(z, at(late))
 	}
 	if n := len(many.m); n != 1 {
 		t.Errorf("%d windows left, want 1", n)
@@ -529,17 +547,17 @@ func TestRelayWindows_OneEntryPerWindow(t *testing.T) {
 	now := 1_000 * int64(time.Second)
 	const sessions = 100_000
 	for i := range int64(sessions) {
-		ws.detach(ws.attach(a, now+i), now+i)
+		ws.detach(ws.attach(a, at(now+i)), at(now+i))
 	}
 	if n := len(ws.idle); n != 1 {
 		t.Fatalf("%d entries in the list after %d sessions of one relay socket, want 1", n, sessions)
 	}
 	last := now + sessions - 1
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:1"), last+keep)
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:1"), at(last+keep))
 	if _, ok := ws.m[a]; !ok {
 		t.Fatal("the window was removed less than relayWindowKeep after its last session ended")
 	}
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:2"), last+keep+1)
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:2"), at(last+keep+1))
 	if _, ok := ws.m[a]; ok {
 		t.Fatal("the window was not removed relayWindowKeep after its last session ended")
 	}
@@ -548,15 +566,15 @@ func TestRelayWindows_OneEntryPerWindow(t *testing.T) {
 	// when its last session ends.
 	b := netip.MustParseAddrPort("192.0.2.1:4001")
 	t0 := 10_000 * int64(time.Second)
-	wb := ws.attach(b, t0)
-	ws.detach(wb, t0)
-	wb = ws.attach(b, t0+1)
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:3"), t0+keep+1)
+	wb := ws.attach(b, at(t0))
+	ws.detach(wb, at(t0))
+	wb = ws.attach(b, at(t0+1))
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:3"), at(t0+keep+1))
 	if ws.m[b] != wb {
 		t.Fatal("a window in use was removed when its entry came up")
 	}
-	ws.detach(wb, t0+keep+2)
-	ws.attach(netip.MustParseAddrPort("192.0.2.9:4"), t0+2*keep+3)
+	ws.detach(wb, at(t0+keep+2))
+	ws.attach(netip.MustParseAddrPort("192.0.2.9:4"), at(t0+2*keep+3))
 	if _, ok := ws.m[b]; ok {
 		t.Fatal("a window whose entry came up while in use was never removed after its last session ended")
 	}

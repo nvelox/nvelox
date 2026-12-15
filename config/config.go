@@ -137,6 +137,72 @@ type ServerConfig struct {
 	//
 	// (core/pidfile.)
 	PidFile string `yaml:"pid_file"`
+	// A directory of nvelox's own, in which it notes what must outlive a
+	// restart: for each key its relays sign with, the newest signed time of
+	// the datagrams it took (udp listeners, and HTTP/3 through a relay; a
+	// connection's header, and a header signed without a counter, are
+	// neither noted nor refused for a note). The nvelox that starts next
+	// takes no datagram signed with that key at or before that time: a copy
+	// of one taken before the restart does not pass, whatever the clocks did
+	// meanwhile. A note belongs to its key, whichever listeners have it: a
+	// listener that is renamed, or moved to another port, keeps its notes,
+	// and listeners that share a key share its note. Empty (the default):
+	// nothing is noted, and a restart goes by the clock alone
+	// (accept_proxy_clock_skew). The notes hold however nvelox ends, killed
+	// too: they are written before what they are for is taken. From the
+	// first datagram that is signed with a key after a start, nvelox writes
+	// that key's note once a second, 5 s ahead of its clock as far as the
+	// key's relays have signed by it, whether datagrams come or not, and it
+	// takes no datagram signed later than the note reaches. Such a datagram
+	// has its note extended by a write that is made at once, to 5 s past the
+	// time it was signed at; until the write that holds it is through, which
+	// is the next one, or the one after a write that is under way
+	// (milliseconds; up to about 4 s on a disk where a write takes 2 s), the
+	// key's datagrams signed past its note wait (reason signed_past_note in
+	// nvelox_udp_dropped_total; for HTTP/3, signature in
+	// nvelox_proxy_header_rejected_total): the first datagram signed with
+	// each key after each start of nvelox, or after the reload that first
+	// brought the key, which its sender sends again (for a key, nvelox does
+	// not go by its own clock before a relay has signed by it with that key:
+	// a clock that is wrong at a start leaves no note, and the relays of one
+	// key do not move the notes of another); one from a relay whose clock
+	// runs more than about 4 s ahead of nvelox's, or of the key's other
+	// relays where those run behind it (less where a write of the notes
+	// takes more than a second); the first after nvelox's clock was set
+	// forward by as much; and one signed with a key in the moment after a
+	// reload brought it back. So keep the relays' clocks within 4 s of
+	// nvelox's (NTP): a relay that runs further ahead loses its first
+	// datagram after every pause of 5 s or more, and all of them if it sends
+	// less often than that. After a restart, a relay's datagrams are refused
+	// until its clock has passed the noted time: after a stop that is the
+	// newest time a datagram was signed at, after a kill 5 s past nvelox's
+	// clock or past that time, whichever is later. With the clocks in step
+	// that is under a second after a stop and up to 6 s after a kill; a
+	// relay whose clock runs behind nvelox's, or behind another relay's,
+	// waits that much longer. When the notes cannot be written (a full disk,
+	// one that hangs, or one so slow that a write takes more than 2 s),
+	// nvelox goes on taking its relays' datagrams, logs it and counts it
+	// (nvelox_state_dir_write_errors_total). What it takes meanwhile, signed
+	// past the last notes written, is in no note: if nvelox stops or is
+	// killed before a write goes through in time, copies of those datagrams
+	// pass after the restart as they do without state_dir. A path from the
+	// root. The directory must be there, belong to the user nvelox runs as
+	// (server.user) or to root, and be writable by nobody else; so must
+	// every directory on the way to it, the one a link on that way lies in
+	// as well (a directory that everyone may write but only an entry's owner
+	// may rename, as /tmp, may be on the way). One nvelox uses it at a time;
+	// in a container it is a volume that outlives the container. A directory
+	// that does not meet this, and notes that cannot be read, stop the
+	// start; so does the setting on a system that is not a Unix. Where a
+	// note is ahead of the clock, the relays that sign with its key are
+	// refused until the clock has passed it, restart or not, and the log
+	// says for how long, at the start and at a reload that brings such a
+	// key: after the clock was set back, and where relays signed by clocks
+	// that were ahead. A new key ends that. Read at start: a reload does not
+	// move it.
+	//
+	// (core/replaystate.)
+	StateDir string `yaml:"state_dir,omitempty"`
 	// How many event loops nvelox runs, and so how many CPU cores it uses
 	// for traffic: 1 to 1024. 0 (the default): one for each CPU core the
 	// process may use. Read at start: a reload does not change it.
@@ -378,15 +444,49 @@ type Listener struct {
 	// signed with a counter (signature version 2) is bound to both ends of
 	// its connection or datagram (the relay's address and port, and the
 	// address and port it was sent to) and refused when its counter was
-	// taken before, is older than that relay socket's last 64, or is ahead
-	// of the header's time: a copy of it, sent again, from another address
-	// or port, or to another, does not pass. Both sides must see the same
-	// addresses: no address translation between a relay and nvelox.
+	// taken before, is older than that relay socket's last 64, or is more
+	// than 30 s ahead of the header's time: a copy of it, sent again while
+	// nvelox runs, from another address or port, or to another, does not
+	// pass (across a restart: accept_proxy_clock_skew and
+	// server.state_dir). Both sides must see the same addresses: no
+	// address translation between a relay and nvelox.
 	// "when_present" (the default) also takes a header signed without one
 	// (version 1, from a relay not updated yet); "required" takes only
-	// headers with a counter, once every relay sends them. Needs
+	// headers with a counter, once every relay sends them. A signed header
+	// passes within 30 s of nvelox's clock: keep the clocks of the relays
+	// and of nvelox in step (NTP). If nvelox's clock is set back by more
+	// than 30 s, a relay whose clock went back with it can have its
+	// datagrams refused until both clocks have passed the time they were
+	// set back from. Without server.state_dir a restart of nvelox ends
+	// that, and lets each datagram it took in that time pass once more:
+	// change the key before such a restart. With server.state_dir a
+	// restart does not end it: the relays are refused until the clocks
+	// have passed that time, or the key is changed. Needs
 	// accept_proxy_key_file.
 	AcceptProxyReplayWindow string `yaml:"accept_proxy_replay_window,omitempty"`
+	// AcceptProxyClockSkew is how long before nvelox's start a relay's
+	// datagram may have been signed and still be taken: "1s" when not set,
+	// from "0s" to "30s". nvelox keeps the counters it took in memory, so
+	// after a start it holds none, and a copy of a datagram signed before
+	// the start would pass once. For as long as it runs, nvelox therefore
+	// refuses a datagram whose header was signed with a counter more than
+	// this long before nvelox started, by nvelox's clock at its start (udp
+	// listeners, and HTTP/3 through a relay; a connection's header is
+	// bound to its connection). A header's time is in whole seconds, which
+	// "1s" allows for: a relay whose clock agrees with nvelox's loses
+	// nothing. A relay whose clock runs further behind loses its datagrams
+	// for that much longer after each start of nvelox. Start nvelox once
+	// the host's clock is set: if its clock is ahead at the start and set
+	// right afterwards, the relays' datagrams are refused until the clock
+	// has passed the time it showed at the start, or until nvelox is
+	// restarted. What the start cannot refuse, server.state_dir does: a
+	// copy signed less than this before the start, one signed by a relay
+	// whose clock runs ahead, and what nvelox took after the time its
+	// clock showed at the start, when that clock was set back before the
+	// restart. Without server.state_dir each of these passes once. Needs
+	// accept_proxy_key_file. Refused on a tcp listener, and on an http or
+	// https listener whose address serves no http3.
+	AcceptProxyClockSkew string `yaml:"accept_proxy_clock_skew,omitempty"`
 	// AcceptProxyKeys is loaded from AcceptProxyKeyFile by Load.
 	AcceptProxyKeys [][]byte `yaml:"-"`
 	// On a udp listener (Linux): network interfaces, such as a second
@@ -919,6 +1019,26 @@ func validateBackendTimeouts(b Backend) error {
 // (accept_proxy_replay_window: required).
 func (l Listener) ReplayWindowRequired() bool { return l.AcceptProxyReplayWindow == "required" }
 
+// accept_proxy_clock_skew: its value when not set, and the largest (a
+// signed header older than that fails its time check, whatever the skew).
+const (
+	DefaultAcceptProxyClockSkew = time.Second
+	MaxAcceptProxyClockSkew     = 30 * time.Second
+)
+
+// ClockSkew returns how far a relay's clock may run behind nvelox's
+// (accept_proxy_clock_skew): DefaultAcceptProxyClockSkew when not set.
+func (l Listener) ClockSkew() time.Duration {
+	if l.AcceptProxyClockSkew == "" {
+		return DefaultAcceptProxyClockSkew
+	}
+	d, err := time.ParseDuration(l.AcceptProxyClockSkew)
+	if err != nil {
+		return DefaultAcceptProxyClockSkew
+	}
+	return d
+}
+
 // validateFastCGITimeouts checks a fastcgi route's timeouts: connect and
 // response_header, as on an HTTP backend, and send; the others would do
 // nothing on a fastcgi route and are refused.
@@ -1404,6 +1524,20 @@ func validate(cfg *Config) error {
 		if l.AcceptProxyReplayWindow != "" && l.AcceptProxyKeyFile == "" {
 			return fmt.Errorf("listener %s: accept_proxy_replay_window needs accept_proxy_key_file: only a signed header carries a counter", l.Name)
 		}
+		if l.AcceptProxyClockSkew != "" {
+			if d, err := time.ParseDuration(l.AcceptProxyClockSkew); err != nil || d < 0 || d > MaxAcceptProxyClockSkew {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew %q: want a duration from 0s to %s", l.Name, l.AcceptProxyClockSkew, MaxAcceptProxyClockSkew)
+			}
+			if l.AcceptProxyKeyFile == "" {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew needs accept_proxy_key_file: only a signed header carries a time", l.Name)
+			}
+			// It is looked at for datagrams only. (An https listener
+			// takes it where its address serves HTTP/3: validateBindGroups.
+			// A listener with no protocol is a tcp one.)
+			if l.Protocol == "" || l.Protocol == "tcp" || l.Protocol == "http" {
+				return fmt.Errorf("listener %s: accept_proxy_clock_skew applies to datagrams (udp listeners, and https listeners with http3): a connection's header is bound to its connection", l.Name)
+			}
+		}
 		if len(l.AcceptProxyInterfaces) > 0 {
 			if l.Protocol != "udp" {
 				return fmt.Errorf("listener %s: accept_proxy_interfaces applies to udp listeners (a TCP handshake already proves the peer address)", l.Name)
@@ -1580,6 +1714,11 @@ func rejectUnimplementedServerKeys(cfg *Config) error {
 	}
 	if w := cfg.Server.Workers; w < 0 || w > MaxWorkers {
 		return fmt.Errorf("server.workers: %d is not a number of event loops (1 to %d; leave it out for one per CPU core)", w, MaxWorkers)
+	}
+	// A path from the root: what nvelox notes there must be found again
+	// after a restart, whatever directory it is started from.
+	if d := cfg.Server.StateDir; d != "" && !filepath.IsAbs(d) {
+		return fmt.Errorf("server.state_dir %q: want a directory's path from the root", d)
 	}
 	return nil
 }
@@ -1959,8 +2098,8 @@ func validateBindGroups(listeners []Listener) error {
 		if proto == "http" || proto == "https" {
 			for _, s := range sites[1:] {
 				if !sameStrings(s.AcceptProxyFrom, sites[0].AcceptProxyFrom) || s.AcceptProxyKeyFile != sites[0].AcceptProxyKeyFile ||
-					s.ReplayWindowRequired() != sites[0].ReplayWindowRequired() {
-					return fmt.Errorf("bind %s: listeners %s and %s share a port but differ in accept_proxy_from, accept_proxy_key_file or accept_proxy_replay_window",
+					s.ReplayWindowRequired() != sites[0].ReplayWindowRequired() || s.ClockSkew() != sites[0].ClockSkew() {
+					return fmt.Errorf("bind %s: listeners %s and %s share a port but differ in accept_proxy_from, accept_proxy_key_file, accept_proxy_replay_window or accept_proxy_clock_skew",
 						bind, sites[0].Name, s.Name)
 				}
 			}
@@ -2006,6 +2145,27 @@ func validateBindGroups(listeners []Listener) error {
 		}
 		if hasSNI && hasHTTPS {
 			return fmt.Errorf("bind %s: cannot mix sni_routes (passthrough) and https (termination) on the same port", bind)
+		}
+	}
+
+	// Rule: accept_proxy_clock_skew is looked at for datagrams only, which
+	// reach an https address through HTTP/3. Where no listener of the
+	// address has http3 it would do nothing: refused, for an address with
+	// one listener as for one with several (whose sites must agree on it,
+	// so a site without http3 carries it beside one with http3).
+	for key, sites := range groups {
+		if sites[0].Protocol != "https" {
+			continue
+		}
+		http3 := false
+		for _, s := range sites {
+			http3 = http3 || s.HTTP3
+		}
+		for _, s := range sites {
+			if s.AcceptProxyClockSkew != "" && !http3 {
+				return fmt.Errorf("bind %s: listener %s sets accept_proxy_clock_skew, but no listener of this address has http3: it applies to datagrams (udp listeners, and https listeners with http3)",
+					key.bind, s.Name)
+			}
 		}
 	}
 

@@ -15,7 +15,7 @@ its own license, reproduced here from the version that is compiled in.
 | golang.org/x/text | v0.44.0 | BSD-3-Clause |
 | golang.org/x/tools/godoc | v0.1.0-deprecated | BSD-3-Clause |
 | gopkg.in/yaml.v3 | v3.0.1 | MIT and Apache-2.0 |
-| The Go programming language (runtime and standard library) | go1.27.4 | BSD-3-Clause |
+| The Go programming language (runtime and standard library) | go1.27.5 | BSD-3-Clause |
 
 ## github.com/pires/go-proxyproto v0.8.1
 
@@ -548,7 +548,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-## The Go programming language go1.27.4
+## The Go programming language go1.27.5
 
 `LICENSE`:
 

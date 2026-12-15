@@ -90,6 +90,22 @@ var (
 	// ErrEndsUnknown: the addresses of the connection or datagram a version
 	// 2 signature is bound to are not known.
 	ErrEndsUnknown = errors.New("PROXY header signature: the addresses of its connection are not known")
+	// ErrSignedBeforeStart: a version 2 datagram header signed before this
+	// receiver began, which holds none of the counters taken before then
+	// (Trust.SetStart, accept_proxy_clock_skew), or no later than the
+	// newest one the receiver before it noted for the header's key
+	// (Trust.SetNotes, server.state_dir). That time is the oldest a
+	// receiver takes for as long as it runs: one whose clock was ahead
+	// when it began, or was set back since the note was made, refuses its
+	// relays' headers with this until the clock has passed it.
+	ErrSignedBeforeStart = errors.New("PROXY header was signed before this receiver started, or no later than the newest one taken before it (a copy of an earlier datagram; a relay whose clock runs behind: accept_proxy_clock_skew; or the receiver's clock was set back: until it has passed that time, the way to take the relays' datagrams is a new key)")
+	// ErrSignedPastNote: a version 2 datagram header signed later than the
+	// note that is to outlive this receiver reaches for the header's key
+	// (KeyNote.Noted, server.state_dir). Taken now, it would be in no note
+	// if the receiver were killed before the next one is written. The
+	// note is extended at once, to past the header's time (KeyNote.Past):
+	// a datagram the relay signs within that passes.
+	ErrSignedPastNote = errors.New("PROXY header was signed past the time noted in server.state_dir so far: the note is extended at once, to 5 s past this header's time (a relay whose clock runs more than 4 s ahead of this receiver's: set its clock; the first datagram after the clock was set forward, or with a new key)")
 )
 
 // Ends are the two ends of the connection, or of the datagram, that carries
@@ -188,28 +204,48 @@ func Verify(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Time) 
 // the counter is returned, with counted true. A version 1 signature has no
 // counter and is bound to no connection: counted false.
 func VerifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Time, ends Ends) (counter uint64, counted bool, err error) {
+	c, _, err := verifyFrom(h, keys, payload, now, ends, nil)
+	return c.Counter, c.Counted, err
+}
+
+// Count is what a version 2 signature gives a receiver for the window of
+// its relay socket: the header's counter, and the time it was signed at
+// (unix seconds). The zero value is a version 1 signature's, which has
+// neither.
+type Count struct {
+	Counter uint64
+	Time    uint64
+	Counted bool
+}
+
+// verifyFrom is VerifyFrom for a receiver that takes no version 2 signature
+// made with keys[i] before notBefore[i] (unix nanoseconds; 0, or a nil
+// notBefore: any time passes): such a header is refused with
+// ErrSignedBeforeStart. key is the index of the key a version 2 signature
+// was made with.
+func verifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Time, ends Ends, notBefore []int64) (c Count, key int, err error) {
 	v, err := signatureValue(h)
 	if err != nil {
-		return 0, false, err
+		return Count{}, 0, err
 	}
 	switch {
 	case len(v) == signatureLen && v[0] == signatureVersion:
-		return 0, false, verifyV1(h, keys, payload, now, v)
+		return Count{}, 0, verifyV1(h, keys, payload, now, v)
 	case len(v) == signatureV2Len && v[0] == signatureV2:
 	default:
-		return 0, false, ErrSignatureMalformed
+		return Count{}, 0, ErrSignatureMalformed
 	}
 	ts, counter := binary.BigEndian.Uint64(v[1:9]), binary.BigEndian.Uint64(v[9:17])
 	if expired(ts, now) {
-		return 0, false, ErrSignatureExpired
+		return Count{}, 0, ErrSignatureExpired
 	}
 	if !ends.valid() {
-		return 0, false, ErrEndsUnknown
+		return Count{}, 0, ErrEndsUnknown
 	}
-	for _, k := range keys {
+	for i, k := range keys {
 		mac, err := signatureMACv2(k, h, ts, counter, ends, payload)
 		if err != nil {
-			return 0, false, fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
+			return Count{}, 0, fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
 		}
 		if hmac.Equal(mac, v[17:]) {
 			// A relay's counter starts at its clock in nanoseconds and goes
@@ -217,12 +253,25 @@ func VerifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Ti
 			// ts. One that does would hold its socket's window above every
 			// counter the relay sends next.
 			if counter > (ts+uint64(SignatureWindow/time.Second))*uint64(time.Second) {
-				return 0, false, ErrCounterAhead
+				return Count{}, 0, ErrCounterAhead
 			}
-			return counter, true, nil
+			// The relay's own header, signed before this receiver began,
+			// or no later than the newest one the receiver before it
+			// noted for this key: refused however long ago that was,
+			// since it passes its time check again whenever the
+			// receiver's clock is set back to it. (ts is within
+			// SignatureWindow of now, so it fits in nanoseconds; as in
+			// the time check, a header's time stands for the start of its
+			// second.) Looked at once the signature holds: what is
+			// refused for it is a relay's, not anyone's who can send from
+			// its address.
+			if notBefore != nil && int64(ts)*int64(time.Second) < notBefore[i] {
+				return Count{}, 0, ErrSignedBeforeStart
+			}
+			return Count{Counter: counter, Time: ts, Counted: true}, i, nil
 		}
 	}
-	return 0, false, ErrSignatureInvalid
+	return Count{}, 0, ErrSignatureInvalid
 }
 
 // signatureValue returns the value of h's (first) signature TLV.

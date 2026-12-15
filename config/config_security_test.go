@@ -149,6 +149,20 @@ func TestValidation_UnimplementedServerKeysRejected(t *testing.T) {
 		cfg.Server.Workers = n
 		wantErr(t, validate(cfg), "server.workers", "not a number of event loops")
 	}
+	// server.state_dir is a directory's path from the root: what is noted
+	// there must be found again whatever directory nvelox starts from.
+	for _, d := range []string{"", "/var/lib/nvelox", "/"} {
+		cfg := baseCfg(l)
+		cfg.Server.StateDir = d
+		if err := validate(cfg); err != nil {
+			t.Fatalf("server.state_dir %q must load: %v", d, err)
+		}
+	}
+	for _, d := range []string{"state", "./state", "../state", "var/lib/nvelox"} {
+		cfg := baseCfg(l)
+		cfg.Server.StateDir = d
+		wantErr(t, validate(cfg), "server.state_dir", "path from the root")
+	}
 	cfg := baseCfg(l)
 
 	// server.pid_file is implemented: it loads, and without a warning.
@@ -478,6 +492,23 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 			t.Errorf("accept_proxy_replay_window %s: required %v", value, got)
 		}
 	}
+	// accept_proxy_clock_skew: a second when not set, any duration from
+	// none to the signature's own window.
+	if DefaultAcceptProxyClockSkew != time.Second || MaxAcceptProxyClockSkew != 30*time.Second {
+		t.Errorf("accept_proxy_clock_skew: %v when not set and %v at most; the reference says 1s and 30s", DefaultAcceptProxyClockSkew, MaxAcceptProxyClockSkew)
+	}
+	if got := cfg.Listeners[0].ClockSkew(); got != DefaultAcceptProxyClockSkew {
+		t.Errorf("accept_proxy_clock_skew unset: %v, want %v", got, DefaultAcceptProxyClockSkew)
+	}
+	for value, want := range map[string]time.Duration{"1s": time.Second, "0": 0, "0s": 0, "250ms": 250 * time.Millisecond, "\"30s\"": 30 * time.Second} {
+		cfg, err := load(udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: " + value + "\n"))
+		if err != nil {
+			t.Fatalf("accept_proxy_clock_skew %s: %v", value, err)
+		}
+		if got := cfg.Listeners[0].ClockSkew(); got != want {
+			t.Errorf("accept_proxy_clock_skew %s: %v, want %v", value, got, want)
+		}
+	}
 	cfg, err = load("listeners:\n  - name: l\n    bind: \":7001\"\n    protocol: tcp\n    backend: b\n" +
 		"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n    send_proxy_v2: true\n    send_proxy_key_file: \"" + good + "\"\n")
 	if err != nil || string(cfg.Backends[0].SendProxyKey) != strings.Repeat("n", 40) {
@@ -491,6 +522,24 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 		"replay window, another value": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_replay_window: always\n"),
 			`accept_proxy_replay_window "always": want when_present or required`},
 		"replay window without a key file": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_replay_window: required\n"), "accept_proxy_replay_window needs accept_proxy_key_file"},
+		"clock skew, not a duration": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: soon\n"),
+			`accept_proxy_clock_skew "soon": want a duration from 0s to 30s`},
+		"clock skew, no unit": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5\n"),
+			`accept_proxy_clock_skew "5": want a duration from 0s to 30s`},
+		"clock skew, negative": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: -1s\n"),
+			`accept_proxy_clock_skew "-1s": want a duration from 0s to 30s`},
+		"clock skew, past the signature's window": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 30001ms\n"),
+			`accept_proxy_clock_skew "30001ms": want a duration from 0s to 30s`},
+		"clock skew without a key file": {udp("    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_clock_skew: 2s\n"), "accept_proxy_clock_skew needs accept_proxy_key_file"},
+		// It is looked at for datagrams: where none reaches the check, it
+		// would be a setting that looks set and does nothing.
+		"clock skew on a tcp listener": {"listeners:\n  - name: l\n    bind: \":7005\"\n    protocol: tcp\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l: accept_proxy_clock_skew applies to datagrams"},
+		"clock skew on an http listener": {"listeners:\n  - name: l\n    bind: \":7006\"\n    protocol: http\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l: accept_proxy_clock_skew applies to datagrams"},
+		"clock skew on an https listener without http3": {"listeners:\n  - name: l\n    bind: \":7007\"\n    protocol: https\n    backend: b\n" +
+			"    tls:\n      cert: \"" + good + "\"\n      key: \"" + good + "\"\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "listener l sets accept_proxy_clock_skew, but no listener of this address has http3"},
 		"interfaces on tcp": {"listeners:\n  - name: l\n    bind: \":7002\"\n    protocol: tcp\n    backend: b\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_interfaces: [\"eth1\"]\n" +
 			"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n", "applies to udp listeners"},
 		"interfaces without trust": {udp("    accept_proxy_interfaces: [\"eth1\"]\n"), "needs accept_proxy_from"},
@@ -505,6 +554,33 @@ func TestProxyKeysAndInterfaces(t *testing.T) {
 		if _, err := load(c.extra); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err %v, want %q", name, err, c.want)
 		}
+	}
+	// An https listener with http3 takes the skew: its relays' datagrams
+	// are checked.
+	cfg, err = load("listeners:\n  - name: l\n    bind: \":7008\"\n    protocol: https\n    http3: true\n    backend: b\n" +
+		"    tls:\n      cert: \"" + good + "\"\n      key: \"" + good + "\"\n    accept_proxy_from: [\"10.0.0.0/8\"]\n    accept_proxy_key_file: \"" + good + "\"\n    accept_proxy_clock_skew: 5s\n" +
+		"backends:\n  - name: b\n    servers: [\"127.0.0.1:1\"]\n")
+	if err != nil {
+		t.Errorf("clock skew on an https listener with http3: err %v; want it taken", err)
+	} else if got := cfg.Listeners[0].ClockSkew(); got != 5*time.Second {
+		t.Errorf("clock skew on an https listener with http3: %v, want 5s", got)
+	}
+}
+
+// A listener with no protocol is a tcp listener to every check: also to
+// the one that refuses accept_proxy_clock_skew where no datagram is
+// checked, in a configuration that was not read from a file (Load writes
+// the protocol in; validate must not need it).
+func TestValidation_ClockSkewOnAListenerWithNoProtocol(t *testing.T) {
+	relayed := func(protocol string) Listener {
+		return Listener{Name: "l", Bind: ":9000", Protocol: protocol, Backend: "be",
+			AcceptProxyFrom: []string{"10.0.0.0/8"}, AcceptProxyKeyFile: "/k", AcceptProxyClockSkew: "5s"}
+	}
+	for _, protocol := range []string{"", "tcp"} {
+		wantErr(t, validate(baseCfg(relayed(protocol))), "accept_proxy_clock_skew applies to datagrams")
+	}
+	if err := validate(baseCfg(relayed("udp"))); err != nil {
+		t.Errorf("a udp listener with a clock skew: %v", err)
 	}
 }
 

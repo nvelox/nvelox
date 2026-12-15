@@ -19,34 +19,17 @@ var afterNamedOpen = func(path string) {}
 // ReadNamedFile reads a file the configuration names (an included file, a
 // key, a certificate, a CA, an error page). It must be a regular file: a
 // FIFO would hold the start, or a reload, until something wrote to it, and
-// a device such as /dev/zero would never end. Its type is looked at before
-// it is opened, because opening some devices does something (a watchdog
-// arms, a tape rewinds); then again on the open file, which must be the
-// file looked at, so that the file read is the file checked. It is opened
-// without waiting (a FIFO opens at once) and read up to maxNamedFile.
+// a device such as /dev/zero would never end. Its type is known before it
+// is opened for reading, because opening some devices does something (a
+// watchdog arms, a tape rewinds), and the file read is the file checked
+// (openNamedFile). It is opened without waiting (a FIFO opens at once) and
+// read up to maxNamedFile.
 func ReadNamedFile(path string) ([]byte, error) {
-	before, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := namedFileOK(path, before); err != nil {
-		return nil, err
-	}
-	f, err := openNoWait(path)
+	f, err := openNamedFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if err := namedFileOK(path, fi); err != nil {
-		return nil, err
-	}
-	if !os.SameFile(before, fi) {
-		return nil, fmt.Errorf("%s changed while it was opened", path)
-	}
 	afterNamedOpen(path)
 	b, err := io.ReadAll(io.LimitReader(f, maxNamedFile+1))
 	if err != nil {
@@ -58,6 +41,38 @@ func ReadNamedFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s grew past the %d MiB a file the configuration names may be while it was read", path, maxNamedFile>>20)
 	}
 	return b, nil
+}
+
+// openChecked opens path for reading the portable way: what the name
+// gives is looked at, opened by its name again, and looked at once more,
+// open; it must be the file looked at. Someone who can write a directory
+// of the path can change what the name gives between the two, and have the
+// open reach a device, which acts on its open before the second look
+// refuses it. Linux takes no such chance (readfile_linux.go).
+func openChecked(path string) (*os.File, error) {
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := namedFileOK(path, before); err != nil {
+		return nil, err
+	}
+	f, err := openNoWait(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		err = namedFileOK(path, fi)
+	}
+	if err == nil && !os.SameFile(before, fi) {
+		err = fmt.Errorf("%s changed while it was opened", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // namedFileOK: a regular file of maxNamedFile bytes at most.

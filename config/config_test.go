@@ -744,6 +744,37 @@ func TestValidateBindGroups_OK(t *testing.T) {
 				return []Listener{a, b}
 			}(),
 		},
+		{
+			// A second is the default: written (in any form) or not, the same.
+			name: "clock skew of a second and unset",
+			in: func() []Listener {
+				a := mkListener("a", ":443", "https")
+				a.DefaultServer, a.HTTP3 = true, true
+				a.AcceptProxyFrom, a.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+				a.AcceptProxyClockSkew = "1000ms"
+				b := mkListener("b", ":443", "https")
+				b.ServerNames = []string{"b.com"}
+				b.AcceptProxyFrom, b.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+				return []Listener{a, b}
+			}(),
+		},
+		{
+			// The skew is for the address's datagrams: a site without
+			// http3 carries it beside one with http3, as the sites of an
+			// address must agree.
+			name: "clock skew on a site without http3, beside one with it",
+			in: func() []Listener {
+				a := mkListener("a", ":443", "https")
+				a.DefaultServer, a.HTTP3 = true, true
+				a.AcceptProxyFrom, a.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+				a.AcceptProxyClockSkew = "5s"
+				b := mkListener("b", ":443", "https")
+				b.ServerNames = []string{"b.com"}
+				b.AcceptProxyFrom, b.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+				b.AcceptProxyClockSkew = "5s"
+				return []Listener{a, b}
+			}(),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -805,6 +836,45 @@ func TestValidateBindGroups_Rejections(t *testing.T) {
 				}(),
 			},
 			want: "accept_proxy_replay_window",
+		},
+		{
+			name: "different clock skews on one bind",
+			in: []Listener{
+				func() Listener {
+					l := mkListener("a", ":443", "https")
+					l.DefaultServer, l.HTTP3 = true, true
+					l.AcceptProxyFrom, l.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+					l.AcceptProxyClockSkew = "5s"
+					return l
+				}(),
+				func() Listener {
+					l := mkListener("b", ":443", "https")
+					l.ServerNames = []string{"b.com"}
+					l.AcceptProxyFrom, l.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+					return l
+				}(),
+			},
+			want: "share a port but differ in accept_proxy_from, accept_proxy_key_file, accept_proxy_replay_window or accept_proxy_clock_skew",
+		},
+		{
+			name: "clock skew where no listener of the address has http3",
+			in: []Listener{
+				func() Listener {
+					l := mkListener("a", ":443", "https")
+					l.DefaultServer = true
+					l.AcceptProxyFrom, l.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+					l.AcceptProxyClockSkew = "5s"
+					return l
+				}(),
+				func() Listener {
+					l := mkListener("b", ":443", "https")
+					l.ServerNames = []string{"b.com"}
+					l.AcceptProxyFrom, l.AcceptProxyKeyFile = []string{"10.0.0.0/8"}, "/k"
+					l.AcceptProxyClockSkew = "5s"
+					return l
+				}(),
+			},
+			want: "listener a sets accept_proxy_clock_skew, but no listener of this address has http3",
 		},
 		{
 			name: "two default_server",

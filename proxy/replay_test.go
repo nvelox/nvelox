@@ -248,33 +248,34 @@ func FuzzReplayWindow(f *testing.F) {
 func TestTrust_ReplayWindowRequired(t *testing.T) {
 	key := bytes.Repeat([]byte("k"), 32)
 	payload := []byte("a datagram")
+	// The receiver begins before its relay signs (SetStart).
+	tr := NewTrust([]string{"0.0.0.0/0"}, [][]byte{key})
 	now := time.Now()
 	v2 := relayed(t, key, payload, now, testEnds, 7)
 	hdr := formatV2(proxyproto.PROXY, proxyproto.UDPv4, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5000}, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53})
 	signed, _ := SignedHeaderBytes(hdr, key, payload, now)
 	v1, _, _ := ParseDatagramStrict(append(signed, payload...))
 
-	tr := NewTrust([]string{"0.0.0.0/0"}, [][]byte{key})
-	if c, counted, err := tr.VerifyFrom(v2, payload, true, testEnds); err != nil || !counted || c != 7 {
-		t.Errorf("when_present, version 2: %d %v %v", c, counted, err)
+	if c, err := tr.VerifyFrom(v2, payload, true, testEnds); err != nil || !c.Counted || c.Counter != 7 || c.Time != uint64(now.Unix()) {
+		t.Errorf("when_present, version 2: %+v %v; want counter 7 and the time it was signed at", c, err)
 	}
-	if _, counted, err := tr.VerifyFrom(v1, payload, true, testEnds); err != nil || counted {
-		t.Errorf("when_present, version 1: counted %v, %v; want it taken uncounted", counted, err)
+	if c, err := tr.VerifyFrom(v1, payload, true, testEnds); err != nil || c != (Count{}) {
+		t.Errorf("when_present, version 1: %+v, %v; want it taken uncounted", c, err)
 	}
 	tr.SetReplayWindow(true)
 	if !tr.ReplayWindowRequired() {
 		t.Error("required is not reported")
 	}
-	if _, _, err := tr.VerifyFrom(v1, payload, true, testEnds); !errors.Is(err, ErrSignatureUncounted) {
+	if _, err := tr.VerifyFrom(v1, payload, true, testEnds); !errors.Is(err, ErrSignatureUncounted) {
 		t.Errorf("required, version 1: %v, want ErrSignatureUncounted", err)
 	}
-	if c, counted, err := tr.VerifyFrom(v2, payload, true, testEnds); err != nil || !counted || c != 7 {
-		t.Errorf("required, version 2: %d %v %v", c, counted, err)
+	if c, err := tr.VerifyFrom(v2, payload, true, testEnds); err != nil || !c.Counted || c.Counter != 7 {
+		t.Errorf("required, version 2: %+v %v", c, err)
 	}
-	if _, _, err := tr.VerifyFrom(v2, payload, false, testEnds); !errors.Is(err, ErrSignatureMalformed) {
+	if _, err := tr.VerifyFrom(v2, payload, false, testEnds); !errors.Is(err, ErrSignatureMalformed) {
 		t.Errorf("a datagram header on a stream: %v, want ErrSignatureMalformed", err)
 	}
-	if _, counted, err := NewTrust([]string{"0.0.0.0/0"}, nil).VerifyFrom(v1, payload, true, Ends{}); err != nil || counted {
-		t.Errorf("without keys: counted %v, %v; want every header taken", counted, err)
+	if c, err := NewTrust([]string{"0.0.0.0/0"}, nil).VerifyFrom(v1, payload, true, Ends{}); err != nil || c.Counted {
+		t.Errorf("without keys: %+v, %v; want every header taken", c, err)
 	}
 }
