@@ -52,7 +52,6 @@ listeners:
     headers:
       response_add:
         Strict-Transport-Security: "max-age=31536000"
-        X-Content-Type-Options: "nosniff"
     routes:
       - match:
           host: "api.localhost"

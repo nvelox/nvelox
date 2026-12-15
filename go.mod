@@ -2,10 +2,10 @@ module nvelox
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
-	github.com/nvelox/ngx v0.5.0
+	github.com/nvelox/ngx v0.5.1
 	github.com/pires/go-proxyproto v0.8.1
 	github.com/quic-go/quic-go v0.59.1
 	github.com/yookoala/gofast v0.8.0

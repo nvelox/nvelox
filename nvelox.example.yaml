@@ -505,7 +505,6 @@ listeners:
         X-Environment: "production"
       response_add:
         Strict-Transport-Security: "max-age=31536000"
-        X-Content-Type-Options: "nosniff"
       response_remove:
         - "Server"
 
