@@ -138,15 +138,28 @@ func (r *l4Relay) copy(dst, src net.Conn) (written int64, writeFailed bool, err 
 	bp := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bp)
 	buf := *bp
+
+	// Refresh read/write deadlines lazily (at most once per min(idle/2, 1s))
+	// rather than on every 16 KiB read/write syscall.
+	refreshStep := r.idle / 2
+	if refreshStep > time.Second {
+		refreshStep = time.Second
+	}
+	var readDeadline, writeDeadline time.Time
+
 	for {
 		if r.idle > 0 {
-			src.SetReadDeadline(r.idleDeadline())
+			now := time.Now()
+			if readDeadline.IsZero() || readDeadline.Sub(now) < r.idle-refreshStep {
+				readDeadline = r.idleDeadline()
+				src.SetReadDeadline(readDeadline)
+			}
 		}
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
 			r.touch()
 			if dst != nil {
-				nw, werr := r.write(dst, buf[:nr])
+				nw, werr := r.write(dst, buf[:nr], &writeDeadline, refreshStep)
 				written += int64(nw)
 				if werr != nil {
 					return written, true, werr
@@ -159,7 +172,8 @@ func (r *l4Relay) copy(dst, src net.Conn) (written int64, writeFailed bool, err 
 			}
 			if isTimeout(rerr) && r.idleFor() < r.idle {
 				// This direction was quiet but the other one moved bytes
-				// recently: the session is not idle. Re-arm and keep reading.
+				// recently: the session is not idle. Force re-arm and keep reading.
+				readDeadline = time.Time{}
 				continue
 			}
 			return written, false, rerr
@@ -171,9 +185,13 @@ func (r *l4Relay) copy(dst, src net.Conn) (written int64, writeFailed bool, err 
 // data for a whole idle period is treated as dead — otherwise a zero-window
 // peer could pin a half-closed session forever once the other direction is
 // done. (A timed-out write is never retried: on a *tls.Conn it is fatal.)
-func (r *l4Relay) write(dst net.Conn, b []byte) (int, error) {
+func (r *l4Relay) write(dst net.Conn, b []byte, writeDeadline *time.Time, refreshStep time.Duration) (int, error) {
 	if r.idle > 0 {
-		dst.SetWriteDeadline(time.Now().Add(r.idle))
+		now := time.Now()
+		if writeDeadline.IsZero() || writeDeadline.Sub(now) < r.idle-refreshStep {
+			*writeDeadline = now.Add(r.idle)
+			dst.SetWriteDeadline(*writeDeadline)
+		}
 	}
 	n, err := dst.Write(b)
 	if n > 0 {

@@ -19,15 +19,17 @@ import (
 
 // upstreamRequest is what ServeHTTP hands to proxy for one request.
 type upstreamRequest struct {
-	backendName  string
-	backend      *config.Backend // nil when the backend has no config entry
-	balancer     lb.Balancer
-	route        *RouteResult // nil when no route matched (default backend)
-	routeHeaders *config.HeadersConfig
-	reqID        string
-	reqIDOn      bool
-	cacheKey     string // "" = this response is not cached
-	upgrade      bool   // WebSocket upgrade request
+	backendName       string
+	backend           *config.Backend // nil when the backend has no config entry
+	balancer          lb.Balancer
+	route             *RouteResult // nil when no route matched (default backend)
+	routeHeaders      *config.HeadersConfig
+	routeCompiledHdrs *compiledHeaders
+	reqID             string
+	reqIDOn           bool
+	cacheKey          string // "" = this response is not cached
+	upgrade           bool   // WebSocket upgrade request
+	clientIPStr       string // resolved real client IP string (for ip_hash stickiness)
 	// admission (upgrades) is what the tunnel is admitted with, completed
 	// with its server when the backend switches; clientIP is the client
 	// the access rules checked.
@@ -98,7 +100,7 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 		// stores the backend's own bytes and headers; compression applies to
 		// fresh responses and to cache hits alike (serveCached).
 		if shouldCompress(r, s.Compression) {
-			cw := newCompressWriter(out, s.Compression)
+			cw := s.newCompressWriter(out)
 			defer cw.Close()
 			out = cw
 		}
@@ -121,11 +123,11 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 			target, err = u.balancer.NextExcluding(excluded)
 		}
 		if err != nil {
-			s.serveError(w, http.StatusServiceUnavailable)
+			s.serveRouteError(w, http.StatusServiceUnavailable, u.routeCompiledHdrs)
 			return
 		}
 		if cb := s.CircuitBreakers[u.backendName]; cb != nil && !cb.Allow() {
-			s.serveError(w, http.StatusServiceUnavailable)
+			s.serveRouteError(w, http.StatusServiceUnavailable, u.routeCompiledHdrs)
 			return
 		}
 		*upstream = target
@@ -139,16 +141,16 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 			continue
 		case outcomeBadGateway:
 			logging.Error("[HTTP] Upstream %s failed for %s: %v", target, logging.SanitizeLogField(r.URL.Path), perr)
-			s.serveError(w, http.StatusBadGateway)
+			s.serveRouteError(w, http.StatusBadGateway, u.routeCompiledHdrs)
 		case outcomeTooLarge:
-			s.serveError(w, http.StatusRequestEntityTooLarge)
+			s.serveRouteError(w, http.StatusRequestEntityTooLarge, u.routeCompiledHdrs)
 		case outcomeBodyTimeout:
-			s.serveError(w, http.StatusRequestTimeout)
+			s.serveRouteError(w, http.StatusRequestTimeout, u.routeCompiledHdrs)
 		case outcomeGatewayTimeout:
 			logging.Error("[HTTP] Upstream %s did not answer %s in time: %v", target, logging.SanitizeLogField(r.URL.Path), perr)
-			s.serveError(w, http.StatusGatewayTimeout)
+			s.serveRouteError(w, http.StatusGatewayTimeout, u.routeCompiledHdrs)
 		case outcomeBadRequest:
-			s.serveError(w, http.StatusBadRequest)
+			s.serveRouteError(w, http.StatusBadRequest, u.routeCompiledHdrs)
 		case outcomeClientGone:
 			rec.logStatus = statusClientClosedRequest
 		}
@@ -238,10 +240,8 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			if u.reqIDOn {
 				pr.Out.Header.Set(requestIDHeader, u.reqID)
 			}
-			applyRequestHeaders(pr.Out, &s.Listener.Headers)
-			if u.routeHeaders != nil {
-				applyRequestHeaders(pr.Out, u.routeHeaders)
-			}
+			s.listenerHeaders().applyRequest(pr.Out.Header)
+			u.routeCompiledHdrs.applyRequest(pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			answered = true
@@ -267,10 +267,8 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			if u.reqIDOn {
 				h.Set(requestIDHeader, u.reqID)
 			}
-			applyResponseHeaders(resp.Header, &s.Listener.Headers)
-			if u.routeHeaders != nil {
-				applyResponseHeaders(resp.Header, u.routeHeaders)
-			}
+			s.listenerHeaders().applyResponse(resp.Header)
+			u.routeCompiledHdrs.applyResponse(resp.Header)
 			// X-Content-Type-Options goes out once: the response already
 			// carries nvelox's own (set above), and ReverseProxy adds the
 			// backend's fields to it, so the backend's copy (another
@@ -279,7 +277,7 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			// either: a hit gets nvelox's own one.
 			resp.Header.Del("X-Content-Type-Options")
 			if st != nil {
-				st.bind(resp.Header, target, r.TLS != nil)
+				st.bind(resp.Header, target, s.isHTTPSRequest(r))
 			}
 			// The backend's timeouts.read: the longest it may stay silent
 			// once it has started answering. Never on a protocol switch
@@ -288,7 +286,7 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			if d := backendSilenceLimit(u.backend); d > 0 && resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != http.NoBody {
 				resp.Body = newSilenceBody(resp.Body, d, target)
 			}
-			if cacheW != nil && cacheableResponse(resp, cacheW.limit) {
+			if cacheW != nil && cacheableResponse(resp, u.cacheKey, cacheW.limit) {
 				cacheHdr = cacheHeaders(resp.Header)
 				respBody = &eofReader{ReadCloser: resp.Body}
 				resp.Body = respBody
@@ -379,6 +377,7 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 type stickyState struct {
 	mode   string // "cookie", "header" or "ip_hash"
 	cookie string // cookie name (cookie mode)
+	ttl    time.Duration
 	token  string // well-formed server token the client presented (cookie mode)
 	key    string // store key (header / ip_hash mode)
 	store  *sticky.Store
@@ -390,11 +389,14 @@ type stickyState struct {
 // only compared with the tokens of the pool's own servers — it never becomes
 // a store key — and in header mode the key is a fixed-size hash.
 func (s *HTTPServer) stickyLookup(r *http.Request, u *upstreamRequest) *stickyState {
-	store, ok := s.StickyStores[u.backendName]
-	if !ok || store == nil || u.backend == nil {
+	if u.backend == nil {
 		return nil
 	}
 	cfg := u.backend.StickySession
+	if cfg.Type == "" {
+		return nil
+	}
+	store := s.StickyStores[u.backendName]
 	st := &stickyState{mode: cfg.Type, store: store}
 	switch cfg.Type {
 	case "cookie":
@@ -402,18 +404,35 @@ func (s *HTTPServer) stickyLookup(r *http.Request, u *upstreamRequest) *stickySt
 		if st.cookie == "" {
 			st.cookie = "NVELOX_SRV"
 		}
+		if cfg.TTL != "" {
+			if d, err := time.ParseDuration(cfg.TTL); err == nil && d > 0 {
+				st.ttl = d
+			}
+		}
 		st.token = sticky.KeyFromCookie(r, st.cookie)
 		if st.token != "" {
 			st.target = sticky.ServerForToken(st.token, u.balancer.Servers())
 		}
 	case "header":
+		if store == nil {
+			return nil
+		}
 		st.key = sticky.KeyFromHeader(r, cfg.HeaderName)
 		if st.key != "" {
 			st.target = store.Get(st.key)
 		}
 	case "ip_hash":
-		st.key = sticky.KeyFromIPHash(r)
-		st.target = store.Get(st.key)
+		if store == nil {
+			return nil
+		}
+		ip := u.clientIPStr
+		if ip == "" {
+			ip = s.realClientIP(r)
+		}
+		st.key = sticky.KeyFromIP(ip)
+		if st.key != "" {
+			st.target = store.Get(st.key)
+		}
 	default:
 		return nil
 	}
@@ -430,10 +449,10 @@ func (st *stickyState) bind(h http.Header, target string, secure bool) {
 	switch st.mode {
 	case "cookie":
 		if st.token != sticky.ServerToToken(target) {
-			h.Add("Set-Cookie", sticky.NewCookie(st.cookie, target, secure).String())
+			h.Add("Set-Cookie", sticky.NewCookieWithTTL(st.cookie, target, secure, st.ttl).String())
 		}
 	case "header", "ip_hash":
-		if st.key != "" {
+		if st.key != "" && st.store != nil {
 			st.store.Set(st.key, target)
 		}
 	}
@@ -443,7 +462,7 @@ func (st *stickyState) bind(h http.Header, target string, secure bool) {
 // response: the cache holds the backend's own bytes and headers.
 func (s *HTTPServer) serveCached(w http.ResponseWriter, r *http.Request, entry *CacheEntry) {
 	if shouldCompress(r, s.Compression) {
-		cw := newCompressWriter(w, s.Compression)
+		cw := s.newCompressWriter(w)
 		defer cw.Close()
 		w = cw
 	}

@@ -724,3 +724,83 @@ func TestAdminAPI_AuthFailureTableBounded(t *testing.T) {
 		t.Errorf("after pruning expired records the table holds %d entries, want 1", n)
 	}
 }
+
+func TestAdminAPI_BackendsPopulatesServersAndNonNullJSON(t *testing.T) {
+	srv := newTestServer(map[string]lb.Balancer{
+		"web":   lb.NewRoundRobin([]string{"s1:80", "s2:80"}),
+		"empty": lb.NewRoundRobin(nil),
+	})
+
+	w := httptest.NewRecorder()
+	srv.handleBackends(w, authedRequest("GET", "/api/v1/backends"))
+	raw := strings.TrimSpace(w.Body.String())
+	if strings.Contains(raw, "null") {
+		t.Fatalf("expected non-null JSON arrays, got: %s", raw)
+	}
+	var backends []BackendStatus
+	if err := json.Unmarshal([]byte(raw), &backends); err != nil {
+		t.Fatal(err)
+	}
+	if len(backends) != 2 || backends[0].Name != "empty" || len(backends[0].Servers) != 0 ||
+		backends[1].Name != "web" || len(backends[1].Servers) != 2 {
+		t.Fatalf("unexpected backends response: %+v", backends)
+	}
+
+	// Empty balancer map also emits [] rather than null.
+	emptySrv := newTestServer(map[string]lb.Balancer{})
+	w2 := httptest.NewRecorder()
+	emptySrv.handleBackends(w2, authedRequest("GET", "/api/v1/backends"))
+	if got := strings.TrimSpace(w2.Body.String()); got != "[]" {
+		t.Errorf("empty backends JSON = %q, want []", got)
+	}
+}
+
+func TestAdminAPI_BackendActionUnknownServerReturns404(t *testing.T) {
+	balancers := map[string]lb.Balancer{
+		"web": lb.NewRoundRobin([]string{"s1:80"}),
+	}
+	srv := newTestServer(balancers)
+
+	w := httptest.NewRecorder()
+	srv.handleBackendAction(w, authedRequest("POST", "/api/v1/backends/web/drain?server=nonexistent:80"))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown server: expected 404, got %d", w.Code)
+	}
+}
+
+func TestAdminAPI_DenylistTTLOverflowRejected(t *testing.T) {
+	srv := newTestServer(map[string]lb.Balancer{})
+
+	// 10_000_000_000 seconds (~317 years) would overflow int64 nanoseconds and wrap negative.
+	for _, ttl := range []int64{MaxDenylistTTLSeconds + 1, 10000000000, 9223372036854} {
+		body := fmt.Sprintf(`{"ip":"203.0.113.55","ttl_seconds":%d}`, ttl)
+		req := httptest.NewRequest("POST", "/api/v1/denylist", strings.NewReader(body))
+		req.Header.Set("X-API-Key", testAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "127.0.0.1:12345"
+		w := httptest.NewRecorder()
+		srv.authenticate(srv.handleDenylist)(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("ttl=%d: expected 400 Bad Request, got %d (%s)", ttl, w.Code, w.Body.String())
+		}
+	}
+	if srv.dynDeny.Blocked(net.ParseIP("203.0.113.55")) {
+		t.Fatal("overflow TTL request must not add an entry")
+	}
+
+	// Exact boundary MaxDenylistTTLSeconds is accepted and has a finite ExpiresAt.
+	body := fmt.Sprintf(`{"ip":"203.0.113.56","ttl_seconds":%d}`, MaxDenylistTTLSeconds)
+	req := httptest.NewRequest("POST", "/api/v1/denylist", strings.NewReader(body))
+	req.Header.Set("X-API-Key", testAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	w := httptest.NewRecorder()
+	srv.authenticate(srv.handleDenylist)(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("boundary TTL: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	entries := srv.dynDeny.List()
+	if len(entries) != 1 || entries[0].ExpiresAt == nil {
+		t.Fatalf("expected finite ExpiresAt at boundary TTL, got %+v", entries)
+	}
+}

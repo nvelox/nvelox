@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,5 +263,115 @@ func TestChecks_SendProxyV2(t *testing.T) {
 	}
 	if srv.other.Load() == 0 {
 		t.Errorf("the check without send_proxy_v2 sent a header")
+	}
+}
+
+func TestStart_NonPositiveIntervalAndDoubleStop(t *testing.T) {
+	for _, iv := range []string{"0s", "-5s", "not-a-duration"} {
+		c := NewChecker(config.HealthCheckConfig{
+			Active: config.ActiveHealthCheck{Type: "tcp", Interval: iv},
+		}, &config.Backend{Name: "be"})
+		c.Start() // must not panic
+		c.Stop()
+		c.Stop() // second Stop must not panic
+	}
+}
+
+func TestCheckHTTP_NoRedirectFollow(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector, closeFn := mockHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/secret", http.StatusFound)
+	}))
+	defer closeFn()
+
+	c := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "http", Path: "/health"},
+	}, &config.Backend{Name: "be"})
+	defer c.Stop()
+
+	if !c.checkHTTP(redirector, time.Second) {
+		t.Error("expected 302 health check response to return healthy without following")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("health checker followed redirect %d times (SSRF risk)", targetHits.Load())
+	}
+}
+
+func TestCheckHTTP_TLSBackend(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	addr := ts.Listener.Addr().String()
+
+	// Via SetTLSConfig
+	c1 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "http", Path: "/healthz"},
+	}, &config.Backend{Name: "tls-be"})
+	c1.SetTLSConfig(&tls.Config{InsecureSkipVerify: true})
+	defer c1.Stop()
+	if !c1.checkHTTP(addr, time.Second) {
+		t.Error("HTTPS health check with SetTLSConfig failed")
+	}
+
+	// Via Backend.BackendTLS.Enabled
+	c2 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "http", Path: "/healthz"},
+	}, &config.Backend{
+		Name:       "tls-be-cfg",
+		BackendTLS: config.BackendTLSConfig{Enabled: true, Insecure: true},
+	})
+	defer c2.Stop()
+	if !c2.checkHTTP(addr, time.Second) {
+		t.Error("HTTPS health check with BackendTLS.Enabled failed")
+	}
+
+	// Broken BackendTLS config must fail closed (never fall back to HTTP).
+	c3 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "http", Path: "/healthz"},
+	}, &config.Backend{
+		Name:       "tls-be-broken",
+		BackendTLS: config.BackendTLSConfig{Enabled: true, CACert: "/nonexistent/ca.pem"},
+	})
+	defer c3.Stop()
+	if c3.checkHTTP(addr, time.Second) {
+		t.Error("broken BackendTLS config must fail closed")
+	}
+}
+
+func TestChecker_DynamicServersFuncAndCallbackOutsideLock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := mockTCPServer(t, ctx)
+
+	c := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "tcp", Timeout: "100ms"},
+	}, &config.Backend{Name: "dyn-be", Servers: nil})
+	c.SetServersFunc(func() []string { return []string{addr} })
+
+	var called atomic.Bool
+	c.OnStatusChange = func(server string, healthy bool) {
+		// Re-acquiring c.mu here would deadlock if updateStatus held c.mu across callback.
+		c.mu.Lock()
+		got := c.status[server]
+		c.mu.Unlock()
+		if server == addr && healthy && got {
+			called.Store(true)
+		}
+	}
+	c.checkAll()
+	if !called.Load() {
+		t.Fatal("expected dynamic Servers func to probe addr and invoke OnStatusChange outside c.mu")
 	}
 }

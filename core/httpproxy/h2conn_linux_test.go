@@ -244,7 +244,9 @@ func (hc *h2Client) record(f http2.Frame) {
 	case *http2.RSTStreamFrame:
 		r := hc.stream(f.StreamID)
 		r.frames = append(r.frames, "RST_STREAM")
-		r.reset, r.code = true, f.ErrCode
+		if !r.reset {
+			r.reset, r.code = true, f.ErrCode
+		}
 	case *http2.WindowUpdateFrame:
 		hc.updates++
 		if f.StreamID == 0 {
@@ -1526,6 +1528,7 @@ func TestH2_HandlersMatchNetHTTP(t *testing.T) {
 				return id
 			}},
 			{"more than 96 fields", simple(req("GET", "/ok", many[:150]...))},
+			{":authority and matching host", simple(req("GET", "/ok", [2]string{"host", "example.test"}))},
 		}
 		cases[27].do = simple([][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/ok"}, {":protocol", "websocket"}})
 		var out [2]map[string]string
@@ -1552,7 +1555,24 @@ func TestH2_HandlersMatchNetHTTP(t *testing.T) {
 				}
 			}
 		}
+		// Cases where ngx's loops strictly enforce RFC 9113 (§8.3.1 mismatched
+		// :authority/Host; §8.1.1 non-numeric Content-Length) where Go's
+		// net/http server is lenient.
+		stricterLoop := map[string]string{
+			":authority and host":                "1:RST(PROTOCOL_ERROR) open",
+			"a Content-Length that is no number": "1:RST(PROTOCOL_ERROR) open",
+		}
 		for _, c := range cases {
+			if want, ok := stricterLoop[c.name]; ok {
+				if out[1][c.name] != want {
+					t.Errorf("%s: loops = %s, want stricter RFC outcome %s", c.name, out[1][c.name], want)
+				}
+				if reqs[1][c.name] != nil {
+					t.Errorf("%s: loops forwarded malformed request to backend", c.name)
+				}
+				t.Logf("%s: loops=%s (net/http=%s)", c.name, out[1][c.name], out[0][c.name])
+				continue
+			}
 			if out[0][c.name] != out[1][c.name] {
 				t.Errorf("%s:\n net/http %s\n loops    %s", c.name, out[0][c.name], out[1][c.name])
 				continue

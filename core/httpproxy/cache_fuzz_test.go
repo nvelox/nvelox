@@ -26,7 +26,7 @@ func cacheRequest(method, target, host, ae string) *http.Request {
 // tell apart: method, host, the escaped path, the query, and whether the
 // client takes gzip (the encoding the cached body may be in).
 func cacheTuple(r *http.Request) string {
-	gz := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	gz := acceptsGzip(r)
 	return strings.Join([]string{r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery}, "\x00") + map[bool]string{true: "\x00gzip", false: "\x00identity"}[gz]
 }
 

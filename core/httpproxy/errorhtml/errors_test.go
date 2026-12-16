@@ -64,3 +64,13 @@ func TestDefaultErrorPage_UnknownCode(t *testing.T) {
 		t.Error("should contain status code")
 	}
 }
+
+func TestDefaultErrorPage_PreRenderedStandardCodes(t *testing.T) {
+	for _, code := range []int{400, 403, 404, 413, 421, 429, 500, 502, 503, 504} {
+		p1 := DefaultErrorPage(code)
+		p2 := DefaultErrorPage(code)
+		if len(p1) == 0 || &p1[0] != &p2[0] {
+			t.Errorf("code %d: DefaultErrorPage was not pre-rendered/reused", code)
+		}
+	}
+}

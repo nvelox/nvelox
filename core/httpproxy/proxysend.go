@@ -274,9 +274,14 @@ func (cb *clientBackends) closeFromLoop() {
 }
 
 // connContext is net/http's ConnContext for the group's server: every
-// connection gets its (still empty) backends.
+// connection gets its (still empty) backends, and TLS connections get a
+// per-connection mTLS verification cache.
 func (g *BindGroup) connContext(ctx context.Context, c net.Conn) context.Context {
-	return withClientBackends(ctx, &clientBackends{conn: c, g: g})
+	ctx = withClientBackends(ctx, &clientBackends{conn: c, g: g})
+	if g.protocol == "https" || g.ServesTLS() {
+		ctx = withMTLSCache(ctx)
+	}
+	return ctx
 }
 
 // connState is net/http's ConnState for the group's server: a connection

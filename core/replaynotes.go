@@ -111,6 +111,10 @@ type replayNotes struct {
 	// took longer than replayNoteStuck, whether it has ended or not).
 	// Datagrams signed past their note are taken meanwhile.
 	failing atomic.Bool
+	// writeGen monotonically identifies each save() attempt so a late stuck
+	// timer callback from an earlier write cannot clobber a newer successful
+	// save's recovery.
+	writeGen atomic.Uint64
 	// closed: the last notes are being written. Nothing signed past its
 	// note is taken any more.
 	closed atomic.Bool
@@ -348,7 +352,8 @@ func (n *replayNotes) save(now relayTime, last bool) {
 	if !changed {
 		return
 	}
-	stuck := time.AfterFunc(n.stuck, func() { n.cannot(errReplayNoteStuck) })
+	gen := n.writeGen.Add(1)
+	stuck := time.AfterFunc(n.stuck, func() { n.cannotIfGen(gen, errReplayNoteStuck) })
 	err := n.store.Save(notes)
 	slow := !stuck.Stop()
 	if err != nil {
@@ -367,8 +372,8 @@ func (n *replayNotes) save(now relayTime, last bool) {
 		e.noted.Store(e.wrote)
 	}
 	n.inFile = len(notes)
-	n.mu.Unlock()
 	if slow {
+		n.mu.Unlock()
 		// It went through, and took so long that it was counted as one
 		// that cannot be made: the notes it holds were worked out when
 		// it began, and the clock may be past them by now. nvelox goes
@@ -376,19 +381,46 @@ func (n *replayNotes) save(now relayTime, last bool) {
 		// past their note, until a write goes through in time.
 		return
 	}
-	if n.failing.Swap(false) {
-		// Said once for each time the failure was: a disk that comes and
-		// goes fills no log.
-		n.mu.Lock()
-		said := n.said
+	// Advance writeGen under mu before clearing failing so any late timer
+	// goroutine from an earlier write observes a mismatched generation.
+	n.writeGen.Add(1)
+	recovered := n.failing.Swap(false)
+	said := false
+	if recovered {
+		said = n.said
 		n.said = false
-		n.mu.Unlock()
+	}
+	n.mu.Unlock()
+	if recovered {
 		if said {
 			logging.Info("[PROXY] server.state_dir: the notes are written again")
 		}
 		// What was taken while they could not be written is in this
 		// write; what was taken during it, signed past it, in the next.
 		n.kick()
+	}
+}
+
+// cannotIfGen records a stuck-write failure only if writeGen still matches gen,
+// preventing a delayed timer goroutine from clobbering a newer successful save.
+func (n *replayNotes) cannotIfGen(gen uint64, err error) {
+	n.mu.Lock()
+	if n.writeGen.Load() != gen {
+		n.mu.Unlock()
+		return
+	}
+	n.failing.Store(true)
+	now := time.Now()
+	say := now.Sub(n.lastErr) >= time.Minute
+	if say {
+		n.lastErr, n.said = now, true
+	}
+	n.mu.Unlock()
+	if n.failed != nil {
+		n.failed()
+	}
+	if say {
+		logging.Error("[PROXY] server.state_dir: the notes could not be written: %v (nvelox goes on taking its relays' datagrams; what it takes from now on, signed past the last notes written, is in no note: if nvelox stops or is killed before a write goes through, copies of those pass after the restart as they do without server.state_dir)", err)
 	}
 }
 

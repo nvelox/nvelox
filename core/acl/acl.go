@@ -22,6 +22,7 @@ type CompiledRule struct {
 	Headers     map[string]string // header name -> required value
 	PathPrefix  string            // request path must start with this (if set)
 	PathRegex   *regexp.Regexp    // request path must match this (if set)
+	Invalid     bool              // true if a condition failed to compile; rule never matches
 	Action      string            // "allow" or "deny"
 	Status      int               // HTTP status for a matched "deny" (0 = default 403)
 }
@@ -40,12 +41,17 @@ func NewEngine(rules []config.ACLRule) *Engine {
 			Status: r.Status,
 		}
 
-		// Compile path conditions. A path_regex that fails to compile is
-		// dropped to nil here; config validation (validate() in config)
-		// rejects bad regexes at startup, so this is only defense-in-depth.
+		// Compile path conditions. A path_regex that fails to compile marks
+		// the rule Invalid so it fails closed and never silently becomes
+		// match-all (especially dangerous for "allow" rules).
 		cr.PathPrefix = r.Match.PathPrefix
 		if r.Match.PathRegex != "" {
-			cr.PathRegex, _ = regexp.Compile(r.Match.PathRegex)
+			re, err := regexp.Compile(r.Match.PathRegex)
+			if err != nil {
+				cr.Invalid = true
+			} else {
+				cr.PathRegex = re
+			}
 		}
 
 		// Compile source IP CIDRs. Config validation rejects an entry that
@@ -105,13 +111,49 @@ func (e *Engine) CheckClientIP(r *http.Request, clientIP net.IP) string {
 // matched as "/". Matching is case-sensitive; use path_regex with (?i) in
 // front of a case-insensitive backend.
 func (e *Engine) DecideClientIP(r *http.Request, clientIP net.IP) (string, int) {
-	return e.Decide(r.Method, r.URL.Path, r.Header, clientIP)
+	return e.Decide(r.Method, r.URL.Path, requestHeaders{h: r.Header, host: r.Host}, clientIP)
 }
 
 // HeaderGetter returns the first value of a request header (http.Header's
-// Get).
+// Get). Implementations may optionally also implement Values(name string) []string
+// so multi-valued headers are inspected completely.
 type HeaderGetter interface {
 	Get(name string) string
+}
+
+type headerValuesGetter interface {
+	Values(name string) []string
+}
+
+// requestHeaders adapts an *http.Request's Header + Host field for ACL
+// matching. Go's net/http moves the Host header into r.Host, so when r.Header
+// does not contain "Host", requestHeaders falls back to r.Host.
+type requestHeaders struct {
+	h    http.Header
+	host string
+}
+
+func (rh requestHeaders) Get(name string) string {
+	if rh.h != nil {
+		if v := rh.h.Get(name); v != "" {
+			return v
+		}
+	}
+	if strings.EqualFold(name, "Host") {
+		return rh.host
+	}
+	return ""
+}
+
+func (rh requestHeaders) Values(name string) []string {
+	var vals []string
+	if rh.h != nil {
+		vals = rh.h.Values(name)
+	}
+	if len(vals) == 0 && strings.EqualFold(name, "Host") && rh.host != "" {
+		return []string{rh.host}
+	}
+	return vals
 }
 
 // Decide is DecideClientIP for a request given by its method, decoded path
@@ -144,6 +186,10 @@ func (e *Engine) Decide(method, urlPath string, h HeaderGetter, clientIP net.IP)
 }
 
 func (e *Engine) matches(method string, h HeaderGetter, path string, clientIP net.IP, rule *CompiledRule) bool {
+	if rule.Invalid {
+		return false
+	}
+
 	// Check path prefix
 	if rule.PathPrefix != "" && !strings.HasPrefix(path, rule.PathPrefix) {
 		return false
@@ -175,10 +221,45 @@ func (e *Engine) matches(method string, h HeaderGetter, path string, clientIP ne
 		}
 	}
 
-	// Check headers
-	for name, value := range rule.Headers {
-		if h.Get(name) != value {
+	// Check headers. When the HeaderGetter exposes Values(name), inspect every
+	// value: a deny rule matches if ANY value matches (preventing multi-header
+	// smuggling past Get's first-value check), while an allow rule requires all
+	// present values to match (preventing ambiguous multi-header allow bypass).
+	if len(rule.Headers) > 0 {
+		if h == nil {
 			return false
+		}
+		vg, hasValues := h.(headerValuesGetter)
+		for name, value := range rule.Headers {
+			if hasValues {
+				vals := vg.Values(name)
+				if len(vals) == 0 {
+					if value != "" {
+						return false
+					}
+					continue
+				}
+				if rule.Action == "deny" {
+					found := false
+					for _, v := range vals {
+						if v == value {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return false
+					}
+				} else {
+					for _, v := range vals {
+						if v != value {
+							return false
+						}
+					}
+				}
+			} else if h.Get(name) != value {
+				return false
+			}
 		}
 	}
 

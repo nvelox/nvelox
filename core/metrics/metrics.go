@@ -2,8 +2,10 @@ package metrics
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,46 +42,64 @@ type Counter struct {
 	value uint64
 }
 
-func (c *Counter) Inc()          { atomic.AddUint64(&c.value, 1) }
-func (c *Counter) Add(n uint64)  { atomic.AddUint64(&c.value, n) }
-func (c *Counter) Get() uint64   { return atomic.LoadUint64(&c.value) }
+func (c *Counter) Inc()         { atomic.AddUint64(&c.value, 1) }
+func (c *Counter) Add(n uint64) { atomic.AddUint64(&c.value, n) }
+func (c *Counter) Get() uint64  { return atomic.LoadUint64(&c.value) }
 
 // Gauge is a value that can go up and down.
 type Gauge struct {
 	value int64
 }
 
-func (g *Gauge) Inc()         { atomic.AddInt64(&g.value, 1) }
-func (g *Gauge) Dec()         { atomic.AddInt64(&g.value, -1) }
-func (g *Gauge) Set(v int64)  { atomic.StoreInt64(&g.value, v) }
-func (g *Gauge) Get() int64   { return atomic.LoadInt64(&g.value) }
+func (g *Gauge) Inc()        { atomic.AddInt64(&g.value, 1) }
+func (g *Gauge) Dec()        { atomic.AddInt64(&g.value, -1) }
+func (g *Gauge) Set(v int64) { atomic.StoreInt64(&g.value, v) }
+func (g *Gauge) Get() int64  { return atomic.LoadInt64(&g.value) }
 
-// Histogram tracks value distributions in fixed buckets.
+// Histogram tracks value distributions in fixed cumulative buckets without locks.
 type Histogram struct {
-	mu      sync.Mutex
 	buckets []float64
-	counts  []uint64
-	sum     float64
-	count   uint64
+	counts  []atomic.Uint64
+	sumBits atomic.Uint64
+	count   atomic.Uint64
 }
 
 func NewHistogram(buckets []float64) *Histogram {
-	sort.Float64s(buckets)
+	b := append([]float64(nil), buckets...)
+	sort.Float64s(b)
 	return &Histogram{
-		buckets: buckets,
-		counts:  make([]uint64, len(buckets)),
+		buckets: b,
+		counts:  make([]atomic.Uint64, len(b)),
 	}
 }
 
+// Count returns the total number of observations recorded.
+func (h *Histogram) Count() uint64 {
+	return h.count.Load()
+}
+
+// Sum returns the sum of all observed values.
+func (h *Histogram) Sum() float64 {
+	return math.Float64frombits(h.sumBits.Load())
+}
+
 func (h *Histogram) Observe(v float64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.sum += v
-	h.count++
-	for i, b := range h.buckets {
-		if v <= b {
-			h.counts[i]++
+	if math.IsNaN(v) {
+		return
+	}
+	for {
+		oldBits := h.sumBits.Load()
+		newBits := math.Float64bits(math.Float64frombits(oldBits) + v)
+		if h.sumBits.CompareAndSwap(oldBits, newBits) {
+			break
 		}
+	}
+	// Increment total count first and cumulative buckets from largest to smallest
+	// so a lock-free scrape reading buckets[0..n-1] then count always sees
+	// monotonically non-decreasing cumulative counts (counts[0] <= ... <= count).
+	h.count.Add(1)
+	for i := len(h.buckets) - 1; i >= 0 && v <= h.buckets[i]; i-- {
+		h.counts[i].Add(1)
 	}
 }
 
@@ -152,7 +172,11 @@ func (r *Registry) Handler() http.Handler {
 			k := key.(string)
 			c := value.(*Counter)
 			name, labels := parseKey(k)
-			fmt.Fprintf(&sb, "%s{%s} %d\n", name, labels, c.Get())
+			if labels != "" {
+				fmt.Fprintf(&sb, "%s{%s} %d\n", name, labels, c.Get())
+			} else {
+				fmt.Fprintf(&sb, "%s %d\n", name, c.Get())
+			}
 			return true
 		})
 
@@ -161,7 +185,11 @@ func (r *Registry) Handler() http.Handler {
 			k := key.(string)
 			g := value.(*Gauge)
 			name, labels := parseKey(k)
-			fmt.Fprintf(&sb, "%s{%s} %d\n", name, labels, g.Get())
+			if labels != "" {
+				fmt.Fprintf(&sb, "%s{%s} %d\n", name, labels, g.Get())
+			} else {
+				fmt.Fprintf(&sb, "%s %d\n", name, g.Get())
+			}
 			return true
 		})
 
@@ -169,21 +197,44 @@ func (r *Registry) Handler() http.Handler {
 		r.histograms.Range(func(key, value interface{}) bool {
 			name := key.(string)
 			h := value.(*Histogram)
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			cumulative := uint64(0)
 			for i, b := range h.buckets {
-				cumulative += h.counts[i]
-				fmt.Fprintf(&sb, "%s_bucket{le=\"%.0f\"} %d\n", name, b, cumulative)
+				fmt.Fprintf(&sb, "%s_bucket{le=\"%s\"} %d\n", name, strconv.FormatFloat(b, 'f', -1, 64), h.counts[i].Load())
 			}
-			fmt.Fprintf(&sb, "%s_bucket{le=\"+Inf\"} %d\n", name, h.count)
-			fmt.Fprintf(&sb, "%s_sum %f\n", name, h.sum)
-			fmt.Fprintf(&sb, "%s_count %d\n", name, h.count)
+			total := h.count.Load()
+			fmt.Fprintf(&sb, "%s_bucket{le=\"+Inf\"} %d\n", name, total)
+			fmt.Fprintf(&sb, "%s_sum %f\n", name, h.Sum())
+			fmt.Fprintf(&sb, "%s_count %d\n", name, total)
 			return true
 		})
 
+		if dropped := r.DroppedSeries(); dropped > 0 {
+			fmt.Fprintf(&sb, "nvelox_metrics_dropped_series_total %d\n", dropped)
+		}
+
 		w.Write([]byte(sb.String()))
 	})
+}
+
+// escapeLabelValue escapes \, ", and \n per the Prometheus text exposition format.
+func escapeLabelValue(v string) string {
+	if !strings.ContainsAny(v, "\\\"\n") {
+		return v
+	}
+	var sb strings.Builder
+	sb.Grow(len(v) + 4)
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			sb.WriteString(`\\`)
+		case '"':
+			sb.WriteString(`\"`)
+		case '\n':
+			sb.WriteString(`\n`)
+		default:
+			sb.WriteByte(v[i])
+		}
+	}
+	return sb.String()
 }
 
 func metricKey(name string, labels map[string]string) string {
@@ -202,7 +253,10 @@ func metricKey(name string, labels map[string]string) string {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		fmt.Fprintf(&sb, "%s=\"%s\"", k, labels[k])
+		sb.WriteString(k)
+		sb.WriteString(`="`)
+		sb.WriteString(escapeLabelValue(labels[k]))
+		sb.WriteByte('"')
 	}
 	return sb.String()
 }

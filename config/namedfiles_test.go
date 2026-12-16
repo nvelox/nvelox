@@ -19,9 +19,6 @@ import (
 // TestPlainReads fails when the set changes, so that a new one is reviewed
 // for that before this list is updated.
 var plainReads = map[string]int{
-	// The configuration file itself, which may be a pipe
-	// (nvelox --check --config <(generate)).
-	"config/config.go Load os.ReadFile": 1,
 	// The status of each of nvelox's threads (/proc/self/task), to see that
 	// every one has switched user.
 	"core/privdrop/privdrop_linux.go threadsIn os.ReadFile": 1,

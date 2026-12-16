@@ -3,93 +3,153 @@ package scripting
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
-	"runtime"
+	"os"
 	"sync"
 	"time"
 
 	"nvelox/core/logging"
 
 	lua "github.com/yuin/gopher-lua"
+	"github.com/yuin/gopher-lua/parse"
 )
 
-// Script resource limits. gopher-lua doesn't expose a memory-cap hook, so we
-// enforce bounds at two layers:
-//  1. Replace allocation-amplifying stdlib functions (string.rep) with
-//     capped variants — single call bounded.
-//  2. Sample the process heap while the script runs; if HeapAlloc grows by
-//     more than MaxScriptMemoryGrowth during execution, cancel the context.
+// Script resource limits.
 const (
 	MaxScriptDuration     = 5 * time.Second
-	MaxStringRepOutput    = 1 << 20 // 1 MiB cap on string.rep output
-	MaxScriptMemoryGrowth = 64 << 20 // 64 MiB heap growth budget per script
+	MaxStringRepOutput    = 1 << 20  // 1 MiB cap on string.rep output
+	MaxScriptMemoryGrowth = 64 << 20 // retained for backward compatibility
 	MemoryPollInterval    = 50 * time.Millisecond
 )
 
-// LuaPool manages a pool of pre-loaded Lua VMs for script execution.
+// safeGlobals is the explicit whitelist of global names exposed inside a
+// sandboxed Lua VM. Everything outside this set (including dofile, loadfile,
+// load, loadstring, collectgarbage, getmetatable, setmetatable, getfenv,
+// setfenv, newproxy, rawget, rawset, rawequal, print, _printregs, module,
+// require, os, io, debug, package, coroutine, channel) is stripped from _G.
+var safeGlobals = map[string]bool{
+	"_G":       true,
+	"_VERSION": true,
+	"assert":   true,
+	"error":    true,
+	"ipairs":   true,
+	"math":     true,
+	"next":     true,
+	"pairs":    true,
+	"pcall":    true,
+	"select":   true,
+	"string":   true,
+	"table":    true,
+	"tonumber": true,
+	"tostring": true,
+	"type":     true,
+	"unpack":   true,
+	"xpcall":   true,
+}
+
+// LuaPool compiles and caches Lua script bytecode (*lua.FunctionProto) and
+// creates fresh sandboxed Lua VMs so scripts can never leak globals, mutated
+// stdlib tables, or errored VM state across requests.
 type LuaPool struct {
-	pool sync.Pool
-	scripts map[string]string // path -> source code
+	scripts map[string]*lua.FunctionProto // path -> compiled bytecode
 	mu      sync.RWMutex
 }
 
-// NewLuaPool creates a sandboxed Lua VM pool.
-// Only safe libraries are loaded (string, table, math). The os, io, debug,
-// and package modules are NOT available — preventing arbitrary code execution.
+// newSandboxedState constructs a fresh, tightly sandboxed Lua VM containing
+// only explicitly whitelisted globals and resource-guarded stdlib functions.
+func newSandboxedState() *lua.LState {
+	L := lua.NewState(lua.Options{
+		SkipOpenLibs:    true,
+		CallStackSize:   128,
+		RegistrySize:    256,
+		RegistryMaxSize: 65536,
+	})
+	lua.OpenBase(L)
+	lua.OpenString(L)
+	lua.OpenTable(L)
+	lua.OpenMath(L)
+
+	// Explicitly strip every global not on the safe whitelist.
+	g := L.G.Global
+	var toRemove []lua.LValue
+	g.ForEach(func(k, _ lua.LValue) {
+		name, ok := k.(lua.LString)
+		if !ok || !safeGlobals[string(name)] {
+			toRemove = append(toRemove, k)
+		}
+	})
+	for _, k := range toRemove {
+		L.SetTable(g, k, lua.LNil)
+	}
+
+	installResourceGuards(L)
+	return L
+}
+
+// NewLuaPool creates a sandboxed Lua execution pool with bytecode caching.
 func NewLuaPool() *LuaPool {
 	return &LuaPool{
-		scripts: make(map[string]string),
-		pool: sync.Pool{
-			New: func() interface{} {
-				L := lua.NewState(lua.Options{SkipOpenLibs: true})
-				// Only load safe libraries
-				lua.OpenBase(L)
-				lua.OpenString(L)
-				lua.OpenTable(L)
-				lua.OpenMath(L)
-				// Disable dangerous base functions
-				L.SetGlobal("dofile", lua.LNil)
-				L.SetGlobal("loadfile", lua.LNil)
-				L.SetGlobal("load", lua.LNil)
-				L.SetGlobal("rawget", lua.LNil)
-				L.SetGlobal("rawset", lua.LNil)
-				installResourceGuards(L)
-				return L
-			},
-		},
+		scripts: make(map[string]*lua.FunctionProto),
 	}
 }
 
 // installResourceGuards replaces stdlib functions that can amplify small
-// inputs into large heap allocations. The 5s timeout alone doesn't help
-// against a single O(1)-to-gigabyte call like string.rep(" ", 2^30).
+// inputs into large heap allocations or expose bytecode internals.
 func installResourceGuards(L *lua.LState) {
 	strTable := L.GetGlobal("string")
 	if strTable == lua.LNil {
 		return
 	}
-	// string.rep(s, n [, sep]) — bound total output to MaxStringRepOutput.
+	// Remove string.dump (can dump bytecode of functions).
+	L.SetField(strTable, "dump", lua.LNil)
+
+	// string.rep(s, n [, sep]) — bound total output to MaxStringRepOutput
+	// without risking int64 overflow during size calculation.
 	L.SetField(strTable, "rep", L.NewFunction(func(L *lua.LState) int {
 		s := L.CheckString(1)
-		n := L.CheckInt(2)
+		num := L.CheckNumber(2)
 		sep := L.OptString(3, "")
+		if math.IsNaN(float64(num)) || num <= 0 {
+			L.Push(lua.LString(""))
+			return 1
+		}
+		if len(s) == 0 && len(sep) == 0 {
+			L.Push(lua.LString(""))
+			return 1
+		}
+		if math.IsInf(float64(num), 0) || num > lua.LNumber(MaxStringRepOutput+1) {
+			L.RaiseError("string.rep: output size exceeds %d-byte cap", MaxStringRepOutput)
+			return 0
+		}
+		n := int(num)
 		if n <= 0 {
 			L.Push(lua.LString(""))
 			return 1
 		}
-		// Output size = n*len(s) + (n-1)*len(sep). Guard before allocating.
-		total := int64(n) * int64(len(s))
-		if n > 1 {
-			total += int64(n-1) * int64(len(sep))
+		// Guard against int64 overflow BEFORE multiplying.
+		if len(s) > 0 && n > MaxStringRepOutput/len(s) {
+			L.RaiseError("string.rep: output size exceeds %d-byte cap", MaxStringRepOutput)
+			return 0
 		}
-		if total < 0 || total > int64(MaxStringRepOutput) {
+		if n > 1 && len(sep) > 0 && (n-1) > MaxStringRepOutput/len(sep) {
+			L.RaiseError("string.rep: output size exceeds %d-byte cap", MaxStringRepOutput)
+			return 0
+		}
+		total := n * len(s)
+		if n > 1 {
+			total += (n - 1) * len(sep)
+		}
+		if total < 0 || total > MaxStringRepOutput {
 			L.RaiseError("string.rep: output size %d exceeds %d-byte cap", total, MaxStringRepOutput)
 			return 0
 		}
-		// Build the output manually (avoid re-calling the original rep which
-		// we've already replaced; just do the repetition in Go).
-		buf := make([]byte, 0, int(total))
+		if total == 0 {
+			L.Push(lua.LString(""))
+			return 1
+		}
+		buf := make([]byte, 0, total)
 		for i := 0; i < n; i++ {
 			if i > 0 && sep != "" {
 				buf = append(buf, sep...)
@@ -101,109 +161,118 @@ func installResourceGuards(L *lua.LState) {
 	}))
 }
 
-// runWithMemoryGuard runs fn on the given state inside a goroutine while a
-// second goroutine samples heap growth. If the script runs past the time
-// budget OR grows the process heap by more than MaxScriptMemoryGrowth, the
-// context is cancelled (gopher-lua checks context on each VM step and
-// aborts with an error).
-func runWithMemoryGuard(L *lua.LState, fn func() error) error {
+func compileScript(path string) (*lua.FunctionProto, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	chunk, err := parse.Parse(f, path)
+	if err != nil {
+		return nil, err
+	}
+	return lua.Compile(chunk, path)
+}
+
+func runCompiled(L *lua.LState, proto *lua.FunctionProto) error {
 	ctx, cancel := context.WithTimeout(context.Background(), MaxScriptDuration)
 	defer cancel()
 	L.SetContext(ctx)
 	defer L.RemoveContext()
 
-	var startMem runtime.MemStats
-	runtime.ReadMemStats(&startMem)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- fn()
-	}()
-
-	ticker := time.NewTicker(MemoryPollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-ticker.C:
-			var now runtime.MemStats
-			runtime.ReadMemStats(&now)
-			// HeapAlloc is monotonic between GC cycles; compare to start.
-			// Process-wide measurement means a concurrent goroutine could
-			// trigger this — but the budget (64 MiB) is generous enough
-			// that false positives on an idle server are unlikely, and
-			// a legitimate script doesn't allocate anywhere near that.
-			if now.HeapAlloc > startMem.HeapAlloc &&
-				now.HeapAlloc-startMem.HeapAlloc > MaxScriptMemoryGrowth {
-				cancel()
-				<-done // wait for the goroutine to observe cancellation
-				return fmt.Errorf("script cancelled: heap growth exceeded %d bytes", MaxScriptMemoryGrowth)
-			}
-		}
-	}
+	fn := L.NewFunctionFromProto(proto)
+	L.Push(fn)
+	return L.PCall(0, lua.MultRet, nil)
 }
 
 // LoadScript pre-compiles and caches a Lua script from file.
 func (p *LuaPool) LoadScript(path string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// Verify it compiles
-	L := lua.NewState()
-	defer L.Close()
-	if _, err := L.LoadFile(path); err != nil {
+	proto, err := compileScript(path)
+	if err != nil {
 		return fmt.Errorf("lua compile error: %v", err)
 	}
 
-	p.scripts[path] = path
+	p.mu.Lock()
+	p.scripts[path] = proto
+	p.mu.Unlock()
 	return nil
 }
 
-// Get returns a Lua VM from the pool.
-func (p *LuaPool) Get() *lua.LState {
-	return p.pool.Get().(*lua.LState)
+func (p *LuaPool) getOrCompile(path string) (*lua.FunctionProto, error) {
+	if p != nil {
+		p.mu.RLock()
+		proto, ok := p.scripts[path]
+		p.mu.RUnlock()
+		if ok {
+			return proto, nil
+		}
+	}
+	proto, err := compileScript(path)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil {
+		p.mu.Lock()
+		p.scripts[path] = proto
+		p.mu.Unlock()
+	}
+	return proto, nil
 }
 
-// Put returns a Lua VM to the pool.
+// Get returns a fresh sandboxed Lua VM.
+func (p *LuaPool) Get() *lua.LState {
+	return newSandboxedState()
+}
+
+// Put closes the Lua VM rather than recycling potentially mutated/errored state.
 func (p *LuaPool) Put(L *lua.LState) {
-	p.pool.Put(L)
+	if L != nil {
+		L.Close()
+	}
 }
 
 // RequestContext holds the request state exposed to Lua scripts.
 type RequestContext struct {
-	Request     *http.Request
-	Writer      http.ResponseWriter
-	Denied      bool
-	DenyStatus  int
-	DenyMessage string
+	Request         *http.Request
+	Writer          http.ResponseWriter
+	Denied          bool
+	DenyStatus      int
+	DenyMessage     string
 	BackendOverride string
 }
 
-// RunRequestScript executes a Lua request script with the given context,
-// enforcing both a duration limit (via context) and a heap-growth budget.
+// RunRequestScript executes a cached Lua request script in a fresh sandboxed VM
+// with a bounded execution timeout.
 func RunRequestScript(pool *LuaPool, scriptPath string, ctx *RequestContext) error {
-	L := pool.Get()
-	defer pool.Put(L)
+	proto, err := pool.getOrCompile(scriptPath)
+	if err != nil {
+		logging.Error("[LUA] Script compile error in %s: %s", logging.SanitizeLogField(scriptPath), logging.SanitizeLogField(err.Error()))
+		return err
+	}
+
+	L := newSandboxedState()
+	defer L.Close()
 
 	// Register the nvelox API module
 	registerAPI(L, ctx)
 
-	err := runWithMemoryGuard(L, func() error {
-		return L.DoFile(scriptPath)
-	})
-	if err != nil {
-		logging.Error("[LUA] Script error in %s: %v", scriptPath, err)
+	if err := runCompiled(L, proto); err != nil {
+		logging.Error("[LUA] Script error in %s: %s", logging.SanitizeLogField(scriptPath), logging.SanitizeLogField(err.Error()))
 		return err
 	}
 	return nil
 }
 
-// RunResponseScript executes a Lua response script.
+// RunResponseScript executes a cached Lua response script in a fresh sandboxed VM.
 func RunResponseScript(pool *LuaPool, scriptPath string, resp *http.Response, r *http.Request) error {
-	L := pool.Get()
-	defer pool.Put(L)
+	proto, err := pool.getOrCompile(scriptPath)
+	if err != nil {
+		logging.Error("[LUA] Response script compile error in %s: %s", logging.SanitizeLogField(scriptPath), logging.SanitizeLogField(err.Error()))
+		return err
+	}
+
+	L := newSandboxedState()
+	defer L.Close()
 
 	// Register response API
 	mod := L.NewTable()
@@ -228,17 +297,14 @@ func RunResponseScript(pool *LuaPool, scriptPath string, resp *http.Response, r 
 
 	L.SetField(mod, "log", L.NewFunction(func(L *lua.LState) int {
 		msg := L.CheckString(1)
-		logging.Info("[LUA] %s", msg)
+		logging.Info("[LUA] %s", logging.SanitizeLogField(msg))
 		return 0
 	}))
 
 	L.SetGlobal("nvelox", mod)
 
-	err := runWithMemoryGuard(L, func() error {
-		return L.DoFile(scriptPath)
-	})
-	if err != nil {
-		logging.Error("[LUA] Response script error in %s: %v", scriptPath, err)
+	if err := runCompiled(L, proto); err != nil {
+		logging.Error("[LUA] Response script error in %s: %s", logging.SanitizeLogField(scriptPath), logging.SanitizeLogField(err.Error()))
 		return err
 	}
 	return nil
@@ -272,6 +338,7 @@ func registerAPI(L *lua.LState, ctx *RequestContext) {
 	L.SetField(mod, "set_path", L.NewFunction(func(L *lua.LState) int {
 		path := L.CheckString(1)
 		ctx.Request.URL.Path = path
+		ctx.Request.URL.RawPath = ""
 		return 0
 	}))
 
@@ -283,7 +350,10 @@ func registerAPI(L *lua.LState, ctx *RequestContext) {
 
 	// nvelox.get_client_ip() -> string
 	L.SetField(mod, "get_client_ip", L.NewFunction(func(L *lua.LState) int {
-		host, _, _ := net.SplitHostPort(ctx.Request.RemoteAddr)
+		host, _, err := net.SplitHostPort(ctx.Request.RemoteAddr)
+		if err != nil {
+			host = ctx.Request.RemoteAddr
+		}
 		L.Push(lua.LString(host))
 		return 1
 	}))
@@ -321,7 +391,7 @@ func registerAPI(L *lua.LState, ctx *RequestContext) {
 	// nvelox.log(message)
 	L.SetField(mod, "log", L.NewFunction(func(L *lua.LState) int {
 		msg := L.CheckString(1)
-		logging.Info("[LUA] %s", msg)
+		logging.Info("[LUA] %s", logging.SanitizeLogField(msg))
 		return 0
 	}))
 

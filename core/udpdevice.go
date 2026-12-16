@@ -77,13 +77,17 @@ func (e *Engine) planUDPInterfaces() (*udpInterfacePlan, error) {
 				switch {
 				case wildcard:
 					ua := (&net.UDPAddr{IP: ipn.IP, Port: port}).String()
-					p.deviceOf[ua] = name
-					p.deviceAddrs = append(p.deviceAddrs, ua)
+					if _, dup := p.deviceOf[ua]; !dup {
+						p.deviceOf[ua] = name
+						p.deviceAddrs = append(p.deviceAddrs, ua)
+					}
 					usable++
 				case ipn.IP.Equal(bindIP):
 					ua := (&net.UDPAddr{IP: bindIP, Port: port}).String()
-					p.deviceOf[ua] = name
-					p.deviceAddrs = append(p.deviceAddrs, ua)
+					if _, dup := p.deviceOf[ua]; !dup {
+						p.deviceOf[ua] = name
+						p.deviceAddrs = append(p.deviceAddrs, ua)
+					}
 					p.onDevice[l.Addr] = true
 					matched = true
 					usable++

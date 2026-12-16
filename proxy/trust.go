@@ -1,14 +1,15 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,7 +71,8 @@ type trustState struct {
 	// keys (accept_proxy_key_file): a trusted peer's header must carry a
 	// valid signature made with one of them. None: headers need no
 	// signature. Replaced by a reload (rotation).
-	keys [][]byte
+	keys     [][]byte
+	macPools []*sync.Pool
 	// start is when the receiver began to take headers, by the system's
 	// clock as read then (the clock a header's signed time is compared
 	// with); skew is accept_proxy_clock_skew. The zero start is long ago:
@@ -156,12 +158,13 @@ func (p *Trust) set(change func(s *trustState)) {
 	if !s.start.IsZero() {
 		started = s.start.UnixNano() - int64(s.skew)
 	}
-	s.notBefore, s.note = make([]int64, len(s.keys)), nil
+	s.notBefore, s.note, s.macPools = make([]int64, len(s.keys)), nil, make([]*sync.Pool, len(s.keys))
 	if s.notes != nil {
 		s.note = make([]KeyNote, len(s.keys))
 	}
 	for i, k := range s.keys {
 		s.notBefore[i] = started
+		s.macPools[i] = newHMACPool(k)
 		if s.notes == nil {
 			continue
 		}
@@ -297,7 +300,7 @@ func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, data
 	if datagram {
 		notBefore = s.notBefore
 	}
-	c, key, err := verifyFrom(h, s.keys, payload, now, ends, notBefore)
+	c, key, err := verifyFromPooled(h, s.keys, s.macPools, payload, now, ends, notBefore)
 	if err == nil && !c.Counted && p.counted.Load() {
 		return Count{}, ErrSignatureUncounted
 	}
@@ -444,6 +447,141 @@ var (
 	ErrNothingSent = errors.New("proxy protocol: the relay sent nothing")
 )
 
+// validV2Prefix validates bytes 12 (version + command) and 13 (address family
+// + transport protocol) of a PROXY protocol v2 header.
+func validV2Prefix(verCmd, famProto byte) bool {
+	cmd := proxyproto.ProtocolVersionAndCommand(verCmd)
+	if cmd != proxyproto.LOCAL && cmd != proxyproto.PROXY {
+		return false
+	}
+	switch proxyproto.AddressFamilyAndProtocol(famProto) {
+	case proxyproto.UNSPEC:
+		return cmd == proxyproto.LOCAL
+	case proxyproto.TCPv4, proxyproto.UDPv4,
+		proxyproto.TCPv6, proxyproto.UDPv6,
+		proxyproto.UnixStream, proxyproto.UnixDatagram:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseUnixName(b []byte) string {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		return string(b[:i])
+	}
+	return string(b)
+}
+
+func parseRawTLVs(raw []byte) ([]proxyproto.TLV, error) {
+	var stack [4]proxyproto.TLV
+	tlvs := stack[:0]
+	for i := 0; i < len(raw); {
+		if len(raw)-i < 3 {
+			return nil, proxyproto.ErrTruncatedTLV
+		}
+		typ := proxyproto.PP2Type(raw[i])
+		l := int(binary.BigEndian.Uint16(raw[i+1 : i+3]))
+		i += 3
+		if i+l > len(raw) {
+			return nil, proxyproto.ErrTruncatedTLV
+		}
+		tlvs = append(tlvs, proxyproto.TLV{Type: typ, Value: raw[i : i+l]})
+		i += l
+	}
+	return tlvs, nil
+}
+
+const maxV2HeaderLen = 4096
+
+// parseV2Direct parses a complete PROXY protocol v2 header directly from data
+// without allocating a bufio.Reader. data must begin with V2Signature and have
+// length >= 16 + payloadLen.
+func parseV2Direct(data []byte) (*proxyproto.Header, error) {
+	if len(data) < 16 || !validV2Prefix(data[12], data[13]) {
+		return nil, ErrBadHeader
+	}
+	cmd := proxyproto.ProtocolVersionAndCommand(data[12])
+	tp := proxyproto.AddressFamilyAndProtocol(data[13])
+	payloadLen := int(binary.BigEndian.Uint16(data[14:16]))
+	if 16+payloadLen > maxV2HeaderLen || len(data) < 16+payloadLen {
+		return nil, ErrBadHeader
+	}
+	body := data[16 : 16+payloadLen]
+
+	h := &proxyproto.Header{
+		Version:           2,
+		Command:           cmd,
+		TransportProtocol: tp,
+	}
+
+	var tlvOff int
+	switch tp {
+	case proxyproto.UNSPEC:
+		tlvOff = 0
+	case proxyproto.TCPv4:
+		if len(body) < 12 {
+			return nil, ErrBadHeader
+		}
+		var ips [8]byte
+		copy(ips[:], body[:8])
+		h.SourceAddr = &net.TCPAddr{IP: net.IP(ips[0:4]), Port: int(binary.BigEndian.Uint16(body[8:10]))}
+		h.DestinationAddr = &net.TCPAddr{IP: net.IP(ips[4:8]), Port: int(binary.BigEndian.Uint16(body[10:12]))}
+		tlvOff = 12
+	case proxyproto.UDPv4:
+		if len(body) < 12 {
+			return nil, ErrBadHeader
+		}
+		var ips [8]byte
+		copy(ips[:], body[:8])
+		h.SourceAddr = &net.UDPAddr{IP: net.IP(ips[0:4]), Port: int(binary.BigEndian.Uint16(body[8:10]))}
+		h.DestinationAddr = &net.UDPAddr{IP: net.IP(ips[4:8]), Port: int(binary.BigEndian.Uint16(body[10:12]))}
+		tlvOff = 12
+	case proxyproto.TCPv6:
+		if len(body) < 36 {
+			return nil, ErrBadHeader
+		}
+		var ips [32]byte
+		copy(ips[:], body[:32])
+		h.SourceAddr = &net.TCPAddr{IP: net.IP(ips[0:16]), Port: int(binary.BigEndian.Uint16(body[32:34]))}
+		h.DestinationAddr = &net.TCPAddr{IP: net.IP(ips[16:32]), Port: int(binary.BigEndian.Uint16(body[34:36]))}
+		tlvOff = 36
+	case proxyproto.UDPv6:
+		if len(body) < 36 {
+			return nil, ErrBadHeader
+		}
+		var ips [32]byte
+		copy(ips[:], body[:32])
+		h.SourceAddr = &net.UDPAddr{IP: net.IP(ips[0:16]), Port: int(binary.BigEndian.Uint16(body[32:34]))}
+		h.DestinationAddr = &net.UDPAddr{IP: net.IP(ips[16:32]), Port: int(binary.BigEndian.Uint16(body[34:36]))}
+		tlvOff = 36
+	case proxyproto.UnixStream, proxyproto.UnixDatagram:
+		if len(body) < 216 {
+			return nil, ErrBadHeader
+		}
+		network := "unix"
+		if tp == proxyproto.UnixDatagram {
+			network = "unixgram"
+		}
+		h.SourceAddr = &net.UnixAddr{Net: network, Name: parseUnixName(body[0:108])}
+		h.DestinationAddr = &net.UnixAddr{Net: network, Name: parseUnixName(body[108:216])}
+		tlvOff = 216
+	default:
+		return nil, ErrBadHeader
+	}
+
+	if tlvOff < len(body) {
+		tlvs, err := parseRawTLVs(body[tlvOff:])
+		if err != nil {
+			return nil, ErrBadHeader
+		}
+		if err := h.SetTLVs(tlvs); err != nil {
+			return nil, ErrBadHeader
+		}
+	}
+	return h, nil
+}
+
 // ParseStreamStrict parses a PROXY v2 header at the start of buf, the bytes
 // read so far from a trusted relay, for listeners that require one. It
 // returns done=false while more bytes are needed. Once done: consumed is
@@ -463,7 +601,7 @@ func ParseStreamStrict(buf []byte) (done bool, hdr *proxyproto.Header, consumed 
 	if len(buf) < total {
 		return false, nil, 0, nil
 	}
-	h, perr := proxyproto.Read(bufio.NewReader(bytes.NewReader(buf[:total])))
+	h, perr := parseV2Direct(buf[:total])
 	if perr != nil || h == nil {
 		return true, nil, total, ErrBadHeader
 	}
@@ -494,7 +632,7 @@ func ParseDatagramStrict(data []byte) (hdr *proxyproto.Header, consumed int, err
 	if len(data) < total {
 		return nil, 0, ErrBadHeader
 	}
-	h, perr := proxyproto.Read(bufio.NewReader(bytes.NewReader(data[:total])))
+	h, perr := parseV2Direct(data[:total])
 	if perr != nil || h == nil || h.Command != proxyproto.PROXY || !h.TransportProtocol.IsDatagram() {
 		return nil, total, ErrBadHeader
 	}
@@ -533,7 +671,24 @@ func ReadStreamHeader(r io.Reader) (hdr *proxyproto.Header, err error) {
 	if _, err := io.ReadFull(r, buf[len(V2Signature):]); err != nil {
 		return nil, err
 	}
+	// Validate version/command and address-family/protocol before allocating
+	// up to 64 KiB for the header body.
+	if !validV2Prefix(buf[12], buf[13]) {
+		return nil, ErrBadHeader
+	}
 	total := 16 + (int(buf[14])<<8 | int(buf[15]))
+	if total > maxV2HeaderLen {
+		// Drain without allocating up to 64 KiB: returns io.ErrUnexpectedEOF
+		// if the stream ends short (matching ParseStreamStrict's done=false),
+		// or ErrBadHeader once the full oversized header has arrived.
+		if _, err := io.CopyN(io.Discard, r, int64(total-len(buf))); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		return nil, ErrBadHeader
+	}
 	full := make([]byte, total)
 	copy(full, buf[:])
 	if _, err := io.ReadFull(r, full[16:]); err != nil {

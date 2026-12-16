@@ -211,6 +211,36 @@ func TestWrite_DirectoryMissing(t *testing.T) {
 	}
 }
 
+func TestWrite_UsesRandomizedTempName(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nvelox.pid")
+
+	var seen []string
+	defer func(f func(string)) { afterWritten = f }(afterWritten)
+	afterWritten = func(tmp string) {
+		seen = append(seen, filepath.Base(tmp))
+	}
+
+	r1, err := Write(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1()
+	r2, err := Write(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2()
+
+	if len(seen) != 2 || seen[0] == seen[1] {
+		t.Fatalf("expected distinct randomized temp names across writes, got %q", seen)
+	}
+	predictable := ".nvelox.pid." + strconv.Itoa(os.Getpid()) + ".tmp"
+	if seen[0] == predictable || seen[1] == predictable {
+		t.Fatalf("temp name must not be predictable (%q), got %q", predictable, seen)
+	}
+}
+
 func list(t *testing.T, dir string) []string {
 	t.Helper()
 	es, err := os.ReadDir(dir)

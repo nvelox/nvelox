@@ -872,21 +872,21 @@ func TestReplayState_AnAddressThatHadHTTP3KeepsItsNotes(t *testing.T) {
 	}
 	stNoteReaches(t, e, dir, sigKeyA, signed)
 
-	// A second reload makes the address's listener an http one. Its
-	// HTTP/3 socket goes on, and asks the address's first site for its
-	// trust as before.
+	// A second reload that tries to change the bind address's protocol from
+	// https to http is rejected before mutating state: the address keeps its
+	// existing trust and its HTTP/3 notes intact.
 	plain := mk(false)
 	plain.Listeners[0].Protocol, plain.Listeners[0].TLS = "http", config.TLSConfig{}
 	before = trust()
-	if err := e.Reload(plain); err != nil {
-		t.Fatal(err)
+	if err := e.Reload(plain); err == nil {
+		t.Fatal("reloading https -> http on an existing bind address must fail")
 	}
-	if trust() == before {
-		t.Fatal("the second reload left the address its trust: the test shows nothing")
+	if trust() != before {
+		t.Fatal("a rejected protocol-change reload must keep the existing trust unchanged")
 	}
 	signed, err = ahead(29)
 	if !errors.Is(err, proxy.ErrSignedPastNote) {
-		t.Fatalf("the address's listener made an http one by a reload, a datagram signed 29 s ahead, checked with the trust the address has now: %v; want it to wait for its note still", err)
+		t.Fatalf("after rejected protocol-change reload, a datagram signed 29 s ahead: %v; want it to wait for its note still", err)
 	}
 	stNoteReaches(t, e, dir, sigKeyA, signed)
 }

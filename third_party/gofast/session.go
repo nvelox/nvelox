@@ -107,7 +107,12 @@ func BasicParamsMap(inner SessionHandler) SessionHandler {
 			req.Params["HTTPS"] = "on"
 		}
 
-		remoteAddr, remotePort, _ := net.SplitHostPort(r.RemoteAddr)
+		remoteAddr, remotePort, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			// nvelox: keep bare IP RemoteAddr when it carries no port.
+			remoteAddr = r.RemoteAddr
+			remotePort = ""
+		}
 		host, serverPort, err := net.SplitHostPort(r.Host)
 		if err != nil {
 			host = r.Host
@@ -139,7 +144,16 @@ func BasicParamsMap(inner SessionHandler) SessionHandler {
 		req.Params["SERVER_PROTOCOL"] = r.Proto
 		req.Params["SERVER_SOFTWARE"] = "gofast"
 		req.Params["REDIRECT_STATUS"] = "200"
-		req.Params["REQUEST_SCHEME"] = r.URL.Scheme
+		// nvelox: net/http server requests leave r.URL.Scheme empty; derive from TLS.
+		scheme := r.URL.Scheme
+		if scheme == "" {
+			if isHTTPS {
+				scheme = "https"
+			} else {
+				scheme = "http"
+			}
+		}
+		req.Params["REQUEST_SCHEME"] = scheme
 		req.Params["REQUEST_METHOD"] = r.Method
 		req.Params["REQUEST_URI"] = r.RequestURI
 		req.Params["QUERY_STRING"] = r.URL.RawQuery

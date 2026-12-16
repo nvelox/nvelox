@@ -1,6 +1,7 @@
 package denylist
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -161,5 +162,52 @@ func TestDynamic_RefusesTooBroadRanges(t *testing.T) {
 	}
 	if d.Blocked(net.ParseIP("11.0.0.1")) {
 		t.Error("11.0.0.1 is outside every accepted range")
+	}
+}
+
+func TestDynamic_MaxEntriesCapAndZeroAllocLookup(t *testing.T) {
+	d := New()
+	d.SetMaxEntries(3)
+
+	if _, err := d.Add("1.1.1.1", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Add("2.2.2.2", 15*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Add("10.0.0.0/24", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Updating an existing entry at capacity must still succeed.
+	if _, err := d.Add("1.1.1.1", time.Hour); err != nil {
+		t.Fatalf("refreshing existing entry at cap failed: %v", err)
+	}
+
+	// Adding a 4th distinct entry while all 3 are active must fail with ErrDenylistFull.
+	if _, err := d.Add("3.3.3.3", 0); !errors.Is(err, ErrDenylistFull) {
+		t.Fatalf("expected ErrDenylistFull, got %v", err)
+	}
+
+	// Once 2.2.2.2 expires, Add opportunistically sweeps and admits 3.3.3.3.
+	time.Sleep(30 * time.Millisecond)
+	if _, err := d.Add("3.3.3.3", 0); err != nil {
+		t.Fatalf("expected Add to succeed after expired entry swept: %v", err)
+	}
+
+	// IPv4-mapped IPv6 matches exact IPv4 entry.
+	if !d.Blocked(net.ParseIP("::ffff:1.1.1.1")) {
+		t.Error("expected ::ffff:1.1.1.1 to match exact IPv4 block 1.1.1.1")
+	}
+
+	// Exact lookup must be zero-allocation (netip.Addr key, no ip.String()).
+	ip := net.ParseIP("1.1.1.1")
+	allocs := testing.AllocsPerRun(100, func() {
+		if !d.Blocked(ip) {
+			t.Fatal("expected blocked")
+		}
+	})
+	if allocs > 0 {
+		t.Errorf("Blocked() allocated %v times per call, want 0", allocs)
 	}
 }

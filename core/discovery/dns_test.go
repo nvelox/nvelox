@@ -1,6 +1,8 @@
 package discovery
 
 import (
+	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -106,7 +108,7 @@ func TestIsPrivateOrLoopback(t *testing.T) {
 		{"::", true},
 		// Public
 		{"8.8.8.8", false},
-		{"172.32.0.1", false}, // outside 172.16/12
+		{"172.32.0.1", false},     // outside 172.16/12
 		{"100.63.255.255", false}, // outside CGNAT
 		{"2001:4860:4860::8888", false},
 	}
@@ -170,5 +172,126 @@ func TestDNSResolver_AllowPrivateIPs(t *testing.T) {
 	defer mu.Unlock()
 	if len(result) != 2 {
 		t.Errorf("allow_private_ips=true: expected 2 resolved, got %d: %v", len(result), result)
+	}
+}
+
+func TestIsPrivateOrLoopback_ExtendedRanges(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"0.0.0.1", true},            // 0.0.0.0/8
+		{"0.255.255.254", true},      // 0.0.0.0/8
+		{"64:ff9b::1", true},         // NAT64 well-known
+		{"64:ff9b::127.0.0.1", true}, // NAT64 wrapping loopback
+		{"64:ff9b:1::1", true},       // NAT64 local-use
+		{"224.0.0.1", true},          // IPv4 multicast
+		{"239.255.255.250", true},    // IPv4 multicast
+		{"ff02::1", true},            // IPv6 multicast
+		{"ff0e::1", true},            // IPv6 global multicast
+		{"198.18.0.1", true},         // benchmarking
+		{"198.19.255.254", true},     // benchmarking
+		{"240.0.0.1", true},          // reserved
+		{"255.255.255.255", true},    // broadcast
+		{"::ffff:100.64.0.1", true},  // IPv4-mapped CGNAT
+		{"::ffff:0.0.0.1", true},     // IPv4-mapped 0/8
+		{"198.17.255.255", false},    // public just below 198.18/15
+		{"198.20.0.1", false},        // public just above 198.18/15
+		{"1.1.1.1", false},           // public
+	}
+	for _, c := range cases {
+		ip := net.ParseIP(c.ip)
+		if got := isPrivateOrLoopback(ip); got != c.want {
+			t.Errorf("isPrivateOrLoopback(%q) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+}
+
+func TestDNSResolver_IPv6JoinHostPort(t *testing.T) {
+	done := make(chan []string, 1)
+	r := NewDNSResolver("ipv6-backend", []string{"dual.example:443"}, time.Hour, false, func(servers []string) {
+		select {
+		case done <- servers:
+		default:
+		}
+	})
+	r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("2001:4860:4860::8888")},
+			{IP: net.ParseIP("8.8.8.8")},
+			{IP: net.ParseIP("64:ff9b::1")}, // NAT64 must be dropped
+		}, nil
+	}
+	r.Start()
+	defer r.Stop()
+
+	select {
+	case got := <-done:
+		if len(got) != 2 {
+			t.Fatalf("expected 2 addresses, got %v", got)
+		}
+		if got[0] != "8.8.8.8:443" || got[1] != "[2001:4860:4860::8888]:443" {
+			t.Errorf("unexpected resolved IPv6/IPv4 list: %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for IPv6 resolve")
+	}
+}
+
+func TestDNSResolver_FailureNoRawHostnameFallbackWhenPrivateDisallowed(t *testing.T) {
+	done := make(chan []string, 1)
+	r := NewDNSResolver("strict-backend", []string{"unresolvable.example:80"}, time.Hour, false, func(servers []string) {
+		select {
+		case done <- servers:
+		default:
+		}
+	})
+	r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return nil, errors.New("temporary dns failure")
+	}
+	r.Start()
+	defer r.Stop()
+
+	select {
+	case got := <-done:
+		if len(got) != 0 {
+			t.Fatalf("expected empty server list on DNS failure with allowPrivateIPs=false, got %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for initial update")
+	}
+}
+
+func TestDNSResolver_StartNonBlockingAndStopCancelsLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	lookupCancelled := make(chan struct{})
+
+	r := NewDNSResolver("slow-dns", []string{"slow.example:80"}, time.Hour, false, nil)
+	r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		close(lookupStarted)
+		<-ctx.Done()
+		close(lookupCancelled)
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+	r.Start()
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("Start() blocked for %v; must not block on DNS", elapsed)
+	}
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("lookup did not start")
+	}
+
+	r.Stop()
+	r.Stop() // double Stop must not panic
+
+	select {
+	case <-lookupCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("Stop() did not cancel in-flight DNS lookup")
 	}
 }

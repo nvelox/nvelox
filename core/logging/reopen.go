@@ -29,10 +29,13 @@ type logFile struct {
 }
 
 // Write holds mu for the whole write: releasing it before f.Write would let
-// Reopen close f under an in-flight write and drop that line.
+// Reopen or Init close f under an in-flight write and drop that line.
 func (l *logFile) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.f == nil {
+		return 0, os.ErrClosed
+	}
 	return l.f.Write(p)
 }
 
@@ -43,6 +46,21 @@ func (l *logFile) swap(f *os.File) *os.File {
 	old := l.f
 	l.f = f
 	return old
+}
+
+// close safely closes the underlying file (unless it is stdout/stderr) under
+// l.mu so any in-flight Write finishes before the fd is closed.
+func (l *logFile) close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	f := l.f
+	l.f = nil
+	l.mu.Unlock()
+	if f != nil && f != os.Stdout && f != os.Stderr {
+		_ = f.Close()
+	}
 }
 
 // openLogFile opens path for appending, creating it with mode 0640 (and any
@@ -117,9 +135,13 @@ func HandOver(uid, gid int) error {
 			continue
 		}
 		lf.mu.Lock()
-		fi, err := lf.f.Stat()
-		if err == nil && fi.Mode().IsRegular() {
-			err = lf.f.Chown(uid, gid)
+		var err error
+		if lf.f != nil {
+			var fi os.FileInfo
+			fi, err = lf.f.Stat()
+			if err == nil && fi.Mode().IsRegular() {
+				err = lf.f.Chown(uid, gid)
+			}
 		}
 		lf.mu.Unlock()
 		if err != nil {
@@ -163,7 +185,9 @@ func Reopen() error {
 	}
 	for i, lf := range targets {
 		if lf != nil {
-			lf.swap(opened[i]).Close()
+			if old := lf.swap(opened[i]); old != nil {
+				old.Close()
+			}
 		}
 	}
 	for _, w := range warnings {

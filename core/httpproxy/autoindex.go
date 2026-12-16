@@ -82,8 +82,9 @@ func (h *StaticHandler) serveListing(w http.ResponseWriter, r *http.Request, f s
 			continue
 		}
 		full := filepath.Join(f.path, name)
-		if real, err := filepath.EvalSymlinks(full); err != nil || !withinRoot(realRoot, real) {
-			continue // dangling, or a symlink out of the root
+		real, err := filepath.EvalSymlinks(full)
+		if err != nil || !withinRoot(realRoot, real) || hasResolvedDotfile(realRoot, real) || isScriptFile(real) {
+			continue // dangling, out of the root, or symlink to a dotfile/script
 		}
 		fi, err := os.Stat(full)
 		if err != nil || !(fi.IsDir() || fi.Mode().IsRegular()) {

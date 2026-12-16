@@ -135,9 +135,18 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 	// the switch below.
 	engine.HoldServing()
 
+	engineCtx, cancelEngine := context.WithCancel(ctx)
+	defer cancelEngine()
 	errCh := make(chan error, 1)
+	stopEngine := func() {
+		cancelEngine()
+		select {
+		case <-errCh:
+		case <-time.After(5 * time.Second):
+		}
+	}
 	go func() {
-		if err := engine.Start(ctx); err != nil {
+		if err := engine.Start(engineCtx); err != nil {
 			errCh <- err
 		}
 		close(errCh)
@@ -154,12 +163,14 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 		if cfg.Server.PidFile != "" {
 			removePidFile, err := pidfile.Write(cfg.Server.PidFile)
 			if err != nil {
+				stopEngine()
 				return fmt.Errorf("server.pid_file: %w", err)
 			}
 			defer removePidFile()
 		}
 		info, warning, err := privdrop.Switch(cfg.Server.User, cfg.Server.Group, logging.HandOver)
 		if err != nil {
+			stopEngine()
 			return fmt.Errorf("server.user / server.group: %w", err)
 		}
 		if warning != "" {
@@ -175,6 +186,7 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 		// a directory that cannot be used, or notes that cannot be read,
 		// stop the start before anything is served.
 		if err := engine.Serve(); err != nil {
+			stopEngine()
 			return err
 		}
 	case err, ok := <-errCh:
@@ -183,6 +195,7 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 		}
 		return nil
 	case <-ctx.Done():
+		stopEngine()
 		return nil
 	}
 
@@ -225,9 +238,30 @@ func run(args []string, ctx context.Context, reloadCh <-chan os.Signal) error {
 					if newCfg.Server.StateDir != cfg.Server.StateDir {
 						logging.Warn("server.state_dir changed (%q -> %q): it is read at start, restart nvelox to apply it", cfg.Server.StateDir, newCfg.Server.StateDir)
 					}
+					if newCfg.Server.User != cfg.Server.User || newCfg.Server.Group != cfg.Server.Group {
+						logging.Warn("server.user / server.group changed: it is read at start, restart nvelox to apply it")
+					}
+					if newCfg.Server.GatewayID != cfg.Server.GatewayID {
+						logging.Warn("server.gateway_id changed (%q -> %q): it is read at start, restart nvelox to apply it", cfg.Server.GatewayID, newCfg.Server.GatewayID)
+					}
+					if newCfg.Logging.Level != cfg.Logging.Level {
+						logging.Warn("logging.level changed (%q -> %q): it is read at start, restart nvelox to apply it", cfg.Logging.Level, newCfg.Logging.Level)
+					}
+					if newCfg.Logging.AccessLog != cfg.Logging.AccessLog || newCfg.Logging.ErrorLog != cfg.Logging.ErrorLog {
+						logging.Warn("logging.access_log / logging.error_log path changed: it is read at start, restart nvelox to apply it")
+					}
+					if newCfg.Admin != cfg.Admin {
+						logging.Warn("admin config changed: it is read at start, restart nvelox to apply it")
+					}
+					if newCfg.Metrics != cfg.Metrics {
+						logging.Warn("metrics config changed: it is read at start, restart nvelox to apply it")
+					}
 					if err := engine.Reload(newCfg); err != nil {
 						logging.Error("Config reload failed (apply): %v — keeping current config", err)
 						continue
+					}
+					for _, w := range config.StartupWarnings(newCfg) {
+						fmt.Fprintf(os.Stderr, "[CONFIG] WARNING: %s\n", w)
 					}
 				}
 			}

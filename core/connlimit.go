@@ -6,35 +6,35 @@ import (
 	"nvelox/core/logging"
 )
 
-// ConnLimiter limits concurrent connections to a backend using a buffered
-// channel semaphore.
+// ConnLimiter limits concurrent connections to a backend using a lock-free
+// atomic counter.
 //
-// The channel alone can't detect a Release without a prior Acquire — the
-// receive hits the default branch and the bug goes silent until capacity
-// drifts. We track acquireCount/releaseCount separately so over-release
-// is observable (logged at WARN and reflected in OverReleaseCount()) and
-// callers / tests can assert on it.
+// Over-release (Release without a matching Acquire, or a double Release) is
+// logged at WARN and reflected in OverReleaseCount() so callers / tests can
+// observe error-path bugs instead of letting capacity drift.
 type ConnLimiter struct {
-	sem               chan struct{}
-	max               int
-	overReleaseCount  atomic.Int64
+	active           atomic.Int64
+	max              int64
+	overReleaseCount atomic.Int64
 }
 
 // NewConnLimiter creates a limiter allowing up to max concurrent connections.
 func NewConnLimiter(max int) *ConnLimiter {
 	return &ConnLimiter{
-		sem: make(chan struct{}, max),
-		max: max,
+		max: int64(max),
 	}
 }
 
 // Acquire tries to acquire a slot. Returns false if at capacity.
 func (cl *ConnLimiter) Acquire() bool {
-	select {
-	case cl.sem <- struct{}{}:
-		return true
-	default:
-		return false
+	for {
+		cur := cl.active.Load()
+		if cur >= cl.max {
+			return false
+		}
+		if cl.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
 }
 
@@ -43,23 +43,27 @@ func (cl *ConnLimiter) Acquire() bool {
 // rather than silently ignored — which used to mask bugs that inflated
 // effective capacity beyond max.
 func (cl *ConnLimiter) Release() {
-	select {
-	case <-cl.sem:
-	default:
-		cl.overReleaseCount.Add(1)
-		logging.Warn("[CONNLIMIT] Release() called with no outstanding Acquire (bug: total=%d)",
-			cl.overReleaseCount.Load())
+	for {
+		cur := cl.active.Load()
+		if cur <= 0 {
+			total := cl.overReleaseCount.Add(1)
+			logging.Warn("[CONNLIMIT] Release() called with no outstanding Acquire (bug: total=%d)", total)
+			return
+		}
+		if cl.active.CompareAndSwap(cur, cur-1) {
+			return
+		}
 	}
 }
 
 // Active returns the number of active connections.
 func (cl *ConnLimiter) Active() int {
-	return len(cl.sem)
+	return int(cl.active.Load())
 }
 
 // Max returns the maximum allowed connections.
 func (cl *ConnLimiter) Max() int {
-	return cl.max
+	return int(cl.max)
 }
 
 // OverReleaseCount reports the total number of Release calls that had no

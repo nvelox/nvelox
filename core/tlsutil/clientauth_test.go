@@ -6,12 +6,19 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ocsp"
 
 	"nvelox/config"
 )
@@ -255,5 +262,211 @@ func TestApplyTLSVersionAndCiphers_Pinned13(t *testing.T) {
 	}
 	if cfg.MinVersion != tls.VersionTLS13 || cfg.MaxVersion != tls.VersionTLS13 {
 		t.Errorf("want pinned 1.3, got min=%x max=%x", cfg.MinVersion, cfg.MaxVersion)
+	}
+}
+
+func TestConfigureClientAuth_RequestWithCAUsesVerifyIfGiven(t *testing.T) {
+	tmpDir := t.TempDir()
+	caFile := filepath.Join(tmpDir, "ca.pem")
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IsCA:         true,
+		KeyUsage:     x509.KeyUsageCertSign,
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
+
+	tlsCfg := &tls.Config{}
+	err := ConfigureClientAuth(tlsCfg, config.TLSConfig{
+		ClientAuth: "request",
+		ClientCA:   caFile,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tlsCfg.ClientAuth != tls.VerifyClientCertIfGiven {
+		t.Errorf("request with client_ca: got %v, want VerifyClientCertIfGiven", tlsCfg.ClientAuth)
+	}
+	if tlsCfg.ClientCAs == nil {
+		t.Error("expected ClientCAs pool to be set")
+	}
+}
+
+func TestApplyTLSVersionAndCiphers_RejectsDeprecatedAndUnknown(t *testing.T) {
+	for _, bad := range []string{"1.0", "1.1", "1.4", "TLS1.3", "bogus"} {
+		if err := ApplyTLSVersionAndCiphers(&tls.Config{}, config.TLSConfig{MinVersion: bad}); err == nil {
+			t.Errorf("MinVersion %q must be rejected", bad)
+		}
+		if err := ApplyTLSVersionAndCiphers(&tls.Config{}, config.TLSConfig{MaxVersion: bad}); err == nil {
+			t.Errorf("MaxVersion %q must be rejected", bad)
+		}
+		if got := ParseTLSVersion(bad); got != 0 {
+			t.Errorf("ParseTLSVersion(%q) = %x, want 0", bad, got)
+		}
+	}
+}
+
+func TestOCSPStapler_Hardening(t *testing.T) {
+	// Empty / nil cert must not panic.
+	sNil := NewOCSPStapler(nil)
+	sNil.refresh()
+	sNil.Stop()
+	sNil.Stop()
+
+	sEmpty := NewOCSPStapler(&tls.Certificate{})
+	sEmpty.refresh()
+	sEmpty.Stop()
+
+	// Create issuer CA + leaf certificate pointing at a test OCSP responder.
+	var responderMode atomic.Int32 // 0=good, 1=revoked, 2=non-200, 3=redirect, 4=oversized
+	var redirectHits atomic.Int32
+
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var leafCert *x509.Certificate
+	responder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := responderMode.Load()
+		switch mode {
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case 3:
+			http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+			return
+		case 4:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(make([]byte, maxOCSPResponseBytes+1024))
+			return
+		}
+		status := ocsp.Good
+		if mode == 1 {
+			status = ocsp.Revoked
+		}
+		respBytes, err := ocsp.CreateResponse(caCert, caCert, ocsp.Response{
+			Status:       status,
+			SerialNumber: leafCert.SerialNumber,
+			ThisUpdate:   time.Now().Add(-time.Minute),
+			NextUpdate:   time.Now().Add(2 * time.Hour),
+			RevokedAt:    time.Now().Add(-time.Minute),
+		}, caKey)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/ocsp-response")
+		_, _ = w.Write(respBytes)
+	}))
+	defer responder.Close()
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "leaf.example"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		OCSPServer:   []string{responder.URL},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafCert, err = x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origCert := &tls.Certificate{
+		Certificate: [][]byte{leafDER, caDER},
+		PrivateKey:  leafKey,
+	}
+	stapler := NewOCSPStapler(origCert)
+	defer stapler.Stop()
+
+	// 1. Good OCSP response populates snapshot without mutating origCert in place.
+	stapler.refresh()
+	if len(stapler.Staple()) == 0 {
+		t.Fatal("expected valid staple after Good OCSP response")
+	}
+	if len(origCert.OCSPStaple) != 0 {
+		t.Error("OCSPStapler must not mutate caller's tls.Certificate.OCSPStaple in place")
+	}
+
+	// Concurrent refresh + Certificate reads must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				c := stapler.Certificate()
+				_ = len(c.OCSPStaple)
+			}
+		}()
+	}
+	stapler.refresh()
+	wg.Wait()
+
+	// 2. Non-200, redirect (must not follow), and oversized responses are rejected.
+	responderMode.Store(3)
+	stapler.refresh()
+	if redirectHits.Load() != 0 {
+		t.Fatalf("OCSP stapler followed redirect %d times", redirectHits.Load())
+	}
+	responderMode.Store(2)
+	stapler.refresh()
+	responderMode.Store(4)
+	stapler.refresh()
+
+	// 3. Revoked response immediately clears the cached staple.
+	responderMode.Store(1)
+	stapler.refresh()
+	if got := stapler.Staple(); len(got) != 0 {
+		t.Fatalf("expected revoked OCSP response to clear staple, still had %d bytes", len(got))
+	}
+
+	// 4. Re-fetch Good, then backdate nextUpdate past expiry -> Certificate() clears it.
+	responderMode.Store(0)
+	stapler.refresh()
+	if len(stapler.Staple()) == 0 {
+		t.Fatal("expected staple after re-fetching Good")
+	}
+	stapler.mu.Lock()
+	stapler.nextUpdate = time.Now().Add(-1 * time.Hour)
+	stapler.mu.Unlock()
+	if got := stapler.Staple(); len(got) != 0 {
+		t.Fatalf("expected expired staple to be cleared, still had %d bytes", len(got))
 	}
 }
