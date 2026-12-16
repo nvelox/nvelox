@@ -36,16 +36,18 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 ## Features
 
 ### Core Proxy
-- **L4 TCP/UDP Proxy** — TCP relay (on the event loops on Linux) with standard half-close semantics (back-pressured; when either side closes first, everything already read is delivered before the FIN is passed on), UDP on the event loops on Linux (one socket per loop on a port, datagrams read and replies sent in batches) with bounded sessions (at most 16,384, and 512 per client IP; a session its backend never answers ends after 10 s)
-- **L7 HTTP Reverse Proxy** — HTTP/1.1 and HTTP/2 run on the event loops on Linux (strict zero-allocation parser, per-loop keep-alive pools to the backends, one write per loop pass for all of a connection's HTTP/2 streams); WebSocket, static files, FastCGI, caching and compression run on Go's `net/http` (proxying through `httputil.ReverseProxy`). Both apply the same routing, access rules, headers and access-log format
-- **HTTP/1.1 + HTTP/2** — automatic HTTP/2 via ALPN on HTTPS listeners
-- **HTTP/3 (QUIC)** — on Linux served by the event loops on nvelox's own QUIC transport (CUBIC with pacing, path MTU discovery, clients that change address or network, Retry under load); via quic-go on other platforms. Alt-Svc header advertisement. 0-RTT is off: the first request of a resumed connection waits for the handshake, so a captured request cannot be replayed as early data. A request header section above 64 KiB is answered 431 (HTTP/1.1 and HTTP/2 keep their 1 MiB limit), and one that is not complete within the header timeout is answered 408
+- **L4 TCP/UDP Proxy** — TCP relay (on the event loops on Linux) with standard half-close semantics (back-pressured; when either side closes first, everything already read is delivered before the FIN is passed on), **L4 SNI passthrough** (`sni_routes` routes encrypted TLS connections by ClientHello SNI without terminating TLS, exact names before leftmost wildcards, optional fallback `backend`), **upstream L4 TLS** (`backend_tls` on `tcp` listeners, with `server_name: "$sni"` on TLS-terminating TCP listeners), and UDP on the event loops on Linux (one socket per loop on a port, datagrams read and replies sent in batches) with bounded sessions (at most 16,384, and 512 per client IP; a session its backend never answers ends after 10 s)
+- **L7 HTTP Reverse Proxy** — HTTP/1.1, HTTP/2 and HTTP/3 run on the event loops on Linux (strict zero-allocation parser, per-loop keep-alive pools to HTTP/1.1 backends, event-loop fast-path response cache HITs across H1/H2/H3, one write per loop pass for all of a connection's HTTP/2 streams); cache misses, compression, WebSocket, static files, FastCGI and non-HTTP/1.1 upstream protocols (`h2`, `h2c`, `grpc`, `h3`) run through Go's `net/http`. Both paths apply the same routing, access rules, headers and access-log format
+- **HTTP/1.1 + HTTP/2 + h2c + gRPC + Upstream H2/H3** — automatic HTTP/2 via ALPN on HTTPS listeners, opt-in prior-knowledge cleartext HTTP/2 (`h2c: true`) on HTTP listeners, and configurable upstream `backends[].protocol`: `http1` (default), `h2` (HTTP/2 over TLS), `h2c` (cleartext HTTP/2), `grpc` (gRPC over HTTP/2 with or without TLS) and `h3` (HTTP/3 over QUIC and TLS)
+- **HTTP/3 (QUIC)** — on Linux served by the event loops on nvelox's own QUIC transport (CUBIC with pacing, optional ECN, dynamic QPACK header table, path MTU discovery, clients that change address or network, Retry under load); via quic-go on other platforms. Alt-Svc header advertisement. 0-RTT is off by default; `server.http3.zero_rtt: true` opts in to early data for idempotent methods (`GET`, `HEAD`, `OPTIONS`) and answers non-idempotent early requests with `425 Too Early`. A request header section above `server.http3.max_header_size` (64 KiB default) is answered 431 (HTTP/1.1 and HTTP/2 keep their 1 MiB limit), and one that is not complete within the header timeout is answered 408
 - **WebSocket Proxying** — transparent upgrade detection and bidirectional relay
 - **Port Ranges** — bind `:10000-20000` with 1:1 port mapping for gaming/VoIP
 
 ### Load Balancing
-- **Round Robin** — cycle through backends
-- **Least Connections** — accurate per-connection tracking via OnConnect/OnDisconnect
+- **Round Robin & Weighted Round Robin** — `roundrobin` and Nginx-style Smooth Weighted Round-Robin (`weighted`, per-server `weight: 1..1000`)
+- **Least Connections & P2C** — accurate per-connection tracking (`leastconn`, weighted-aware) and Power of Two Random Choices (`p2c`)
+- **Consistent Hashing (Maglev)** — `consistent_hash` using Maglev lookup tables (`M=65537`), keyed by `client_ip`, `uri`, `path`, `header:<name>`, `cookie:<name>` or `query:<param>`
+- **Backup Servers & Slow Start** — mark failover-only servers with `backup: true` (used only when all primaries are down) and ramp recovered servers gradually with `slow_start`
 - **Random** — random server selection
 - **Sticky Sessions** — cookie, header, or IP-hash based session persistence
 - **Connection Draining** — mark servers as draining (no new connections, existing continue)
@@ -60,10 +62,10 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 - **Redirect Rules** — 301/302 with variable substitution (`${host}`, `${path}`, `${uri}`, `${scheme}`, `${query}`, `${port}`)
 
 ### Static Files & PHP
-- **Static File Serving** — serve from document root with directory index support and optional directory listings (`autoindex`)
+- **Static File Serving** — serve from document root with directory index support, optional directory listings (`autoindex`), and pre-compressed `.zst` / `.br` / `.gz` sidecar files (`compression.static_precompressed`)
 - **try_files** — nginx-style `$uri`, `$uri/`, `/fallback$is_args$args`
 - **expires** — `1y`, `30d`, `1h`, `-1` (no-cache), sets Cache-Control/Expires headers
-- **FastCGI (PHP-FPM)** — forward to PHP-FPM via TCP or Unix socket with `split_path_info`, custom params
+- **FastCGI (PHP-FPM)** — forward to PHP-FPM via TCP or Unix socket with `split_path_info`, custom params, and persistent connection pooling (`keepalive`, `keepalive_timeout`)
 
 ### Security
 - **TLS Termination** — on any TCP or HTTPS listener
@@ -75,10 +77,10 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 - **Per-IP Rate Limiting** — token bucket per client IP with LRU cleanup
 - **Per-Listener Rate Limiting** — global connection rate limit
 - **Request Body Size Limit** — reject oversized request bodies
-- **SSL to Backend** — TLS when connecting to upstream servers from HTTP/HTTPS listeners (mTLS supported; `server_name` sets the name sent and checked on the certificate); a broken `backend_tls` config fails startup / the reload, never falls back to plaintext
+- **SSL to Backend** — TLS when connecting to upstream servers from HTTP, HTTPS and TCP listeners (mTLS supported; `server_name` sets the name sent and checked on the certificate, with `$sni` forwarding the client's SNI on TLS-terminating TCP listeners); a broken `backend_tls` config fails startup / the reload, never falls back to plaintext
 
 ### Resilience
-- **Active Health Checks** — TCP connect or HTTP GET with configurable interval/timeout
+- **Active Health Checks** — TCP connect, HTTP GET, HTTPS GET, or standard gRPC health check (`grpc`, with optional `service`) at a configurable interval/timeout
 - **Passive Health Checks** — mark down after N consecutive failures
 - **Retries / Failover** — retry on connect failure, 502, 503; skip failed servers
 - **Circuit Breaker** — closed/open/half-open state machine per backend
@@ -88,22 +90,22 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 ### Response Processing
 - **Header Manipulation** — add/set/remove on request and response (per-listener and per-route)
 - **X-Forwarded-For/X-Real-IP** — automatic proxy header injection
-- **Gzip Compression** — configurable content types and minimum size
-- **Response Caching** — in-memory cache with TTL, LRU eviction, Cache-Control support
+- **Zstd, Brotli & Gzip Compression** — configurable `algorithms` preference order (`zstd`, `br`, `gzip`), compression `level` (0–11), `static_precompressed` sidecars (`.zst`/`.br`/`.gz`), content types, and minimum size
+- **Response Caching (RFC 9111)** — 64-shard memory cache with event-loop fast-path HITs (HTTP/1.1, HTTP/2 and HTTP/3), origin `Cache-Control`/`Expires` support (`respect_origin_headers`, `max_entry_size`, `max_ttl`), singleflight stampede `lock`, `stale_while_revalidate`, `stale_if_error`, `X-Cache-Status` (`status_header`), optional disk tier (`dir`, `max_disk_size`), and hot SIGHUP survival
 - **Request/Response Buffering** — sync.Pool-based buffer pool for reverse proxy
 - **Custom Error Pages** — styled HTML error pages (403, 404, 429, 502, 503, etc.)
 
 ### Observability & Management
 - **Per-Request Access Logging** — method, path, status, bytes, latency, backend in CLF format
 - **Prometheus Metrics** — `/metrics` endpoint with counters, gauges, histograms
-- **Admin REST API** — runtime stats, drain/enable/disable servers
-- **Hot Reload** — SIGHUP reloads the whole config without dropping in-flight connections: backends (with sticky / CB / LeastConn state preserved on rename), per-listener routes / ACL / headers / error pages, TLS certs (Let's Encrypt rotation), and bind addresses (added or removed with 10s graceful drain). Pre-flight port-availability check ensures all-or-nothing apply. Open WebSocket tunnels are checked against the new rules: a tunnel the new config would refuse (IP lists, ACL, route, backend server) is closed, the others keep running.
+- **Admin REST API** — runtime stats, backend inspection (`balance`, `server_details`), drain/enable/disable servers, dynamic IP denylist, and cache purge (`POST /api/v1/cache/purge`)
+- **Hot Reload** — SIGHUP reloads the whole config without dropping in-flight connections: backends (with sticky / CB / LeastConn state preserved, and balancers reconciled on algorithm/weight changes), hot response caches (preserved when cache settings are unchanged), per-listener routes / ACL / headers / error pages, TLS certs (Let's Encrypt rotation), and bind addresses (added or removed with 10s graceful drain). Pre-flight port-availability check ensures all-or-nothing apply. Open WebSocket tunnels are checked against the new rules: a tunnel the new config would refuse (IP lists, ACL, route, backend server) is closed, the others keep running.
 
 ### Extensibility
 - **PROXY Protocol v2** — pass client IP to TCP, UDP and HTTP backends in HAProxy format (`send_proxy_v2`; for HTTP, every backend connection serves one client connection); accept it from trusted relays (`accept_proxy_from`) on TCP, UDP, HTTP and HTTPS listeners (HTTP/1.1, HTTP/2 and HTTP/3); a listed relay must send it, and is never taken for the client of what it relays
 - **DNS Service Discovery** — periodic hostname resolution with auto-update
 - **Modular Config** — split configs via `include` glob patterns
-- **Config Validation** — comprehensive validation at load time. A key that no setting reads is refused with the file, the line and the nearest real key (`nvelox.yaml:42:5: unknown setting "ip_denylst" in listeners[0] (did you mean "ip_denylist"?)`), in the main file and in every included one, so a misspelled setting cannot start and quietly do nothing. Keys that are parsed but not implemented (`tracing`, and on a listener `zero_copy`, `grpc`, `root`, `tls.auto_cert`, `tls.ocsp_stapling`, `sni_routes`, `throttle`, `buffering.request_body_buffer`, `routes[].scripts`, `routes[].fastcgi.index`) are rejected with an error naming the key, and so are the settings only http and https listeners read when a tcp or udp listener sets them, and `timeouts` on a udp listener. Started as root with `server.user` / `group`, nvelox binds its ports, writes `server.pid_file` when one is set, and then switches to that user
+- **Config Validation** — comprehensive validation at load time. A key that no setting reads is refused with the file, the line and the nearest real key (`nvelox.yaml:42:5: unknown setting "ip_denylst" in listeners[0] (did you mean "ip_denylist"?)`), in the main file and in every included one, so a misspelled setting cannot start and quietly do nothing. Keys that are parsed but not implemented (`tracing`, and on a listener `zero_copy`, `grpc`, `root`, `tls.auto_cert`, `tls.ocsp_stapling`, `throttle`, `buffering.request_body_buffer`, `routes[].scripts`, `routes[].fastcgi.index`) are rejected with an error naming the key, and so are the settings only http and https listeners read when a tcp or udp listener sets them, and `timeouts` on a udp listener. Started as root with `server.user` / `group`, nvelox binds its ports, writes `server.pid_file` when one is set, and then switches to that user
 - **Config Check** — `nvelox --check --config FILE` prints `FILE: configuration is valid` and exits 0, or prints what a start would refuse and exits 1; it binds no port and writes nothing
 - **Workers** — `server.workers` sets how many event loops run (default: one per CPU core the process may use), so nvelox can share a machine; the start log names the count
 
@@ -137,9 +139,11 @@ graph TD
 
 | Feature | Nvelox | HAProxy | Nginx |
 | :--- | :--- | :--- | :--- |
-| **L4 + L7** | Both | Both | Both |
-| **HTTP/3** | Yes (own QUIC transport on Linux) | Yes (quictls) | Yes (quic) |
-| **FastCGI (PHP)** | Yes | No | Yes |
+| **L4 + L7** | Both (+ SNI passthrough, upstream L4 TLS) | Both | Both |
+| **HTTP/3** | Yes (own QUIC transport on Linux; upstream `h3`) | Yes (quictls) | Yes (quic) |
+| **Load Balancing** | RR, SWRR, LeastConn, P2C, Maglev, backup, slow_start | RR, LeastConn, Hash, backup | RR, Weighted, LeastConn, Hash, backup |
+| **Compression & Cache** | Zstd/Brotli/Gzip + RFC 9111 memory/disk cache | Gzip + small cache | Gzip (+ modules) + disk cache |
+| **FastCGI (PHP)** | Yes (with keepalive pool) | No | Yes |
 | **Static Files** | Yes | No | Yes |
 | **try_files** | Yes | No | Yes |
 | **Lua Scripting** | No | Yes (SPOE) | Yes |
@@ -161,7 +165,7 @@ GOPRIVATE=github.com/nvelox/ngx go build -o nvelox main.go
 # Run with example config
 ./nvelox -config examples/01-basic-tcp-proxy.yaml
 
-# See all 30 examples
+# See all 35 examples
 cat examples/README.md
 ```
 
@@ -319,9 +323,88 @@ backends:
       - "10.0.1.1:8080"
 ```
 
-### HTTP/3 limits
+### Weighted & Consistent-Hash Load Balancing
+```yaml
+backends:
+  - name: "sharded-api"
+    balance: "consistent_hash"         # or: roundrobin, weighted, leastconn, random, p2c
+    hash_key: "header:X-Tenant-ID"     # client_ip, uri, path, header:<k>, cookie:<k>, query:<k>
+    slow_start: "15s"
+    servers:
+      - { address: "10.0.0.1:8080", weight: 3 }
+      - { address: "10.0.0.2:8080", weight: 2 }
+      - { address: "10.0.0.3:8080", backup: true }
+```
 
-The limits of HTTP/3 connections are settings under `server.http3`, for every listener with `http3: true`. Each is a size (`64KB`, `16MB`, `2GB`), but for `handshakes_per_source`, a count; the values below are the defaults.
+### L4 SNI Passthrough & Upstream L4 TLS
+```yaml
+listeners:
+  - name: "tcp-sni-passthrough"
+    bind: ":443"
+    protocol: "tcp"
+    timeouts: { read_header: "5s", idle: "5m" }
+    sni_routes:
+      - { server_name: "api.example.com", backend: "api-tls" }
+      - { server_name: "*.app.example.com", backend: "app-tls" }
+    backend: "default-tls"             # optional fallback
+
+backends:
+  - name: "upstream-tls-tcp"
+    servers: ["10.0.2.1:5432"]
+    backend_tls:
+      enabled: true
+      ca_cert: "/etc/nvelox/certs/ca.pem"
+      server_name: "db.internal"       # or "$sni" on a TLS-terminating TCP listener
+```
+
+### Compression (Zstd / Brotli / Gzip) & RFC 9111 Caching
+```yaml
+listeners:
+  - name: "edge"
+    bind: ":443"
+    protocol: "https"
+    tls: { cert: "/etc/ssl/cert.pem", key: "/etc/ssl/key.pem" }
+    backend: "web"
+    compression:
+      enabled: true
+      algorithms: ["zstd", "br", "gzip"]
+      level: 4
+      static_precompressed: true
+    cache:
+      enabled: true
+      max_size: "256MB"
+      max_entry_size: "8MB"
+      default_ttl: "5m"
+      max_ttl: "24h"
+      respect_origin_headers: true
+      lock: true
+      stale_while_revalidate: "30s"
+      stale_if_error: "5m"
+      status_header: true
+      # dir: "/var/cache/nvelox"
+      # max_disk_size: "2GB"
+```
+
+### Cleartext HTTP/2 (h2c), gRPC & Upstream HTTP/2 / HTTP/3
+```yaml
+listeners:
+  - name: "internal-h2c"
+    bind: ":8080"
+    protocol: "http"
+    h2c: true
+    backend: "grpc-pool"
+backends:
+  - name: "grpc-pool"
+    balance: "p2c"
+    protocol: "grpc"                   # http1 (default), h2, h2c, grpc, h3
+    servers: ["10.0.1.1:50051", "10.0.1.2:50051"]
+    health_check:
+      active: { type: "grpc", service: "myapp.v1.UserService", interval: "5s", timeout: "2s" }
+```
+
+### HTTP/3 settings & limits
+
+HTTP/3 transport options and limits live under `server.http3`, for every listener with `http3: true`. The values below are the defaults.
 
 ```yaml
 server:
@@ -334,9 +417,13 @@ server:
     # max_receive_memory: "2GB"            # all connections together: upload windows beyond the first
     socket_buffer: "4MB"                   # asked for each UDP socket (one per event loop), to receive and to send
     handshakes_per_source: 32              # QUIC handshakes one client address may have running on each loop; 0: no limit
+    ecn: false                             # QUIC ECN marking and reporting when supported by the kernel
+    qpack_max_table_capacity: "0"          # dynamic QPACK table size (e.g. "4KB", up to "64KB"); "0" = static only
+    qpack_max_blocked_streams: 0           # max streams waiting on QPACK updates (0..100); needs non-zero capacity
+    zero_rtt: false                        # opt-in 0-RTT early data for GET/HEAD/OPTIONS (others get 425 Too Early)
 ```
 
-The two totals default to an eighth of the memory nvelox may use (64 MiB at the least). `handshakes_per_source` counts an IPv4 address, or an IPv6 /64, and behind a trusted relay the client it names: the first packets of further clients are dropped (they send them again) and counted in `nvelox_h3_handshakes_refused_total{reason="per_source"}`, and clients behind one address, a company's NAT say, share it. It counts the clients that proved their address (they came back with the token of the server's Retry packet), so first packets with a made-up source cannot keep an address out. A reload applies all eight: the totals and `handshakes_per_source` at once, `socket_buffer` to bind addresses started after it, the others to connections opened after it. `nvelox.example.yaml` says what each one costs and gains.
+The two totals default to an eighth of the memory nvelox may use (64 MiB at the least). `handshakes_per_source` counts an IPv4 address, or an IPv6 /64, and behind a trusted relay the client it names: the first packets of further clients are dropped (they send them again) and counted in `nvelox_h3_handshakes_refused_total{reason="per_source"}`, and clients behind one address, a company's NAT say, share it. It counts the clients that proved their address (they came back with the token of the server's Retry packet), so first packets with a made-up source cannot keep an address out. A reload applies changes: the totals and `handshakes_per_source` at once, `socket_buffer` to bind addresses started after it, and the connection settings to connections opened after it. `nvelox.example.yaml` says what each one costs and gains.
 
 The kernel grants a socket buffer up to `net.core.rmem_max` and `net.core.wmem_max` (208 KiB each by default), and all of it to a process started with `CAP_NET_ADMIN`. With a small receive buffer a fast upload loses datagrams before nvelox reads them. A listener whose sockets got less than `socket_buffer` says so in a startup warning; raising the two kernel limits to the value of `socket_buffer` or more settles it.
 
@@ -359,6 +446,8 @@ curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   -d '{"ip":"203.0.113.7","ttl_seconds":3600}' http://127.0.0.1:9091/api/v1/denylist
 curl -X DELETE -H "X-API-Key: $KEY" "http://127.0.0.1:9091/api/v1/denylist?cidr=203.0.113.7"
+curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  "http://127.0.0.1:9091/api/v1/cache/purge?prefix=/api/"
 ```
 
 ### Metrics
@@ -395,23 +484,23 @@ Only the files nvelox opens itself are reopened. If a service manager appends nv
 
 ## Examples
 
-See [`examples/`](examples/) for 30 ready-to-run configs with test commands:
+See [`examples/`](examples/) for 35 ready-to-run configs with test commands:
 
 | # | Feature | Config |
 |---|---------|--------|
 | 01 | Basic TCP proxy | `01-basic-tcp-proxy.yaml` |
-| 02 | Load balancing | `02-load-balancing.yaml` |
-| 03 | Health checks | `03-health-checks.yaml` |
+| 02 | Load balancing (weighted + backup) | `02-load-balancing.yaml` |
+| 03 | Health checks (TCP/HTTP/HTTPS/gRPC) | `03-health-checks.yaml` |
 | 04 | Rate limiting | `04-rate-limiting.yaml` |
 | 05 | TLS termination | `05-tls-termination.yaml` |
 | 06 | HTTPS + HTTP/2 | `06-https-http2.yaml` |
-| 07 | HTTP/3 QUIC | `07-http3-quic.yaml` |
+| 07 | HTTP/3 QUIC (ECN, QPACK, 0-RTT) | `07-http3-quic.yaml` |
 | 08 | Host routing | `08-host-routing.yaml` |
 | 09 | Path routing | `09-path-routing.yaml` |
 | 10 | Regex + rewrite | `10-regex-rewrite.yaml` |
 | 11 | Redirects | `11-redirects.yaml` |
 | 12 | Header manipulation | `12-header-manipulation.yaml` |
-| 13 | Compression | `13-compression.yaml` |
+| 13 | Compression (Zstd, Brotli, Gzip) | `13-compression.yaml` |
 | 14 | Retries / failover | `14-retries-failover.yaml` |
 | 15 | Sticky sessions | `15-sticky-sessions.yaml` |
 | 16 | Max connections | `16-max-connections.yaml` |
@@ -420,15 +509,20 @@ See [`examples/`](examples/) for 30 ready-to-run configs with test commands:
 | 19 | Body size limit | `19-body-size-limit.yaml` |
 | 20 | Circuit breaker | `20-circuit-breaker.yaml` |
 | 21 | Prometheus metrics | `21-metrics-prometheus.yaml` |
-| 22 | Admin API | `22-admin-api.yaml` |
+| 22 | Admin API (+ cache purge) | `22-admin-api.yaml` |
 | 23 | Timeouts | `23-timeouts.yaml` |
-| 24 | Caching | `24-caching.yaml` |
+| 24 | Caching (RFC 9111, lock, stale, disk) | `24-caching.yaml` |
 | 25 | Port range | `25-port-range.yaml` |
 | 26 | PROXY protocol | `26-proxy-protocol.yaml` |
 | 27 | UDP proxy | `27-udp-proxy.yaml` |
 | 28 | Full production | `28-full-production.yaml` |
 | 29 | Static files + try_files | `29-static-files.yaml` |
-| 30 | PHP-FPM FastCGI | `30-php-fpm-fastcgi.yaml` |
+| 30 | PHP-FPM FastCGI (+ keepalive pool) | `30-php-fpm-fastcgi.yaml` |
+| 31 | Multi-site per port | `31-multisite-per-port.yaml` |
+| 32 | SIGHUP hot reload | `32-hot-reload.yaml` |
+| 33 | Consistent hash (Maglev), P2C, slow_start | `33-consistent-hash-weighted-lb.yaml` |
+| 34 | L4 SNI passthrough & upstream L4 TLS | `34-sni-passthrough-l4-tls.yaml` |
+| 35 | Cleartext h2c, gRPC & upstream H2/H3 | `35-h2c-grpc-upstream-h3.yaml` |
 
 ## Testing
 
@@ -456,25 +550,26 @@ core/
     bindgroup.go     — One socket per bind address: sites by SNI and Host
     fasthost.go      — On Linux: the sites, relays and hooks given to the HTTP server of the ngx module (event loops)
     router.go        — Route matching (host/path/regex)
-    static.go        — Static files, try_files, expires
-    fastcgi.go       — FastCGI client (PHP-FPM)
-    compress.go      — Gzip compression
-    cache.go         — Response caching
+    static.go        — Static files, try_files, expires, pre-compressed sidecars
+    fastcgi.go       — FastCGI client (PHP-FPM) with keepalive connection pool
+    compress.go      — Zstd, Brotli and Gzip compression
+    cache.go         — 64-shard RFC 9111 memory cache, stampede lock, stale serving
+    cache_disk.go    — Optional disk cache tier
     errorhtml/       — Styled error pages
   acl/               — Access control lists
-  admin/             — Admin REST API
+  admin/             — Admin REST API (stats, backends, denylist, cache purge)
   circuitbreaker/    — Circuit breaker state machine
   discovery/         — DNS service discovery
-  health/            — Active health checks
+  health/            — Active health checks (TCP, HTTP, HTTPS, gRPC)
   metrics/           — Prometheus metrics
   middleware/        — Per-IP rate limiting
   scripting/         — Lua VM pool (not wired into the engine)
-  sni/               — SNI-based TLS routing (not wired into the engine)
+  sni/               — L4 SNI passthrough TLS ClientHello router
   sticky/            — Sticky session store
   throttle/          — Bandwidth throttling (not wired into the engine)
   tlsutil/           — TLS versions/ciphers, client cert auth, SNI matching
 config/              — YAML config parsing + validation
-lb/                  — Load balancing algorithms
+lb/                  — Load balancing (roundrobin, SWRR weighted, leastconn, random, P2C, Maglev consistent_hash)
 proxy/               — PROXY Protocol v2
 ```
 

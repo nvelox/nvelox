@@ -79,6 +79,9 @@ listeners:
             connect: "5s"
             send: "60s"
             response_header: "60s"
+          # Persistent connection pool to PHP-FPM (reduces TCP/Unix socket churn):
+          keepalive: 16
+          keepalive_timeout: "60s"
 
       # Everything else — try static, fall back to the front controller
       - match:

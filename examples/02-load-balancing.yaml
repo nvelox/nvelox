@@ -1,5 +1,6 @@
-## 02 — Load Balancing (roundrobin, leastconn, random)
-## Distributes HTTP requests across 3 backends.
+## 02 — Load Balancing (roundrobin, weighted, leastconn, random, p2c, consistent_hash)
+## Distributes HTTP requests across weighted primary backends with a backup server.
+## See example 33 for Maglev consistent_hash and slow_start.
 version: "2"
 logging:
   level: "debug"
@@ -10,8 +11,12 @@ listeners:
     backend: "web-pool"
 backends:
   - name: "web-pool"
-    balance: "leastconn"
+    # Algorithms: roundrobin, weighted, leastconn, random, p2c, consistent_hash
+    balance: "weighted"
+    # slow_start: "30s"
     servers:
-      - "127.0.0.1:8081"
-      - "127.0.0.1:8082"
-      - "127.0.0.1:8083"
+      - address: "127.0.0.1:8081"
+        weight: 3
+      - "127.0.0.1:8082"             # scalar shorthand (weight: 1)
+      - address: "127.0.0.1:8083"
+        backup: true                 # used only when all primaries are down

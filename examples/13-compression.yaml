@@ -1,5 +1,6 @@
-## 13 — Response Compression (gzip)
-## Compresses text/html and application/json responses.
+## 13 — Response Compression (Zstd, Brotli, Gzip + Pre-compressed Static)
+## Negotiates Accept-Encoding in configured preference order (zstd -> br -> gzip)
+## and serves .zst/.br/.gz sidecar files on static routes when present.
 version: "2"
 logging:
   level: "debug"
@@ -10,6 +11,12 @@ listeners:
     backend: "backend"
     compression:
       enabled: true
+      algorithms:
+        - "zstd"
+        - "br"
+        - "gzip"
+      level: 4
+      static_precompressed: true
       types:
         - "text/plain"
         - "text/html"
