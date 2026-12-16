@@ -12,6 +12,14 @@
 ## bind), POST requests need "Content-Type: application/json", and browser
 ## cross-site requests are refused. Bound to anything but loopback, keep the
 ## port firewalled to the hosts that manage nvelox.
+##
+## Endpoints:
+##   GET  /api/v1/stats
+##   GET  /api/v1/backends                     (includes balance + server_details)
+##   POST /api/v1/backends/<name>/drain?server=<addr>
+##   POST /api/v1/backends/<name>/enable?server=<addr>
+##   POST /api/v1/cache/purge[?prefix=/path]   (purges memory + disk cache entries)
+##   GET/POST/DELETE /api/v1/denylist
 version: "2"
 logging:
   level: "debug"

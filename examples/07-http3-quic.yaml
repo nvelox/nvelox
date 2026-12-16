@@ -1,7 +1,14 @@
 ## 07 — HTTP/3 (QUIC)
 ## HTTPS + HTTP/3 on same port. Advertises Alt-Svc for client discovery.
+## Demonstrates ECN, dynamic QPACK header compression, and optional 0-RTT early data.
 ## Requires: examples/certs/server.pem and server-key.pem (see README).
 version: "2"
+server:
+  http3:
+    ecn: true
+    qpack_max_table_capacity: "4KB"
+    qpack_max_blocked_streams: 16
+    # zero_rtt: false              # opt-in 0-RTT early data for GET/HEAD/OPTIONS (others receive 425)
 logging:
   level: "debug"
 listeners:

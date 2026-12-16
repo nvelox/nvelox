@@ -1,0 +1,45 @@
+## 33 — Consistent Hashing (Maglev), Weighted Pools, Backup & Slow Start
+## Routes requests with the same X-Tenant-ID header to the same weighted primary
+## server using Maglev consistent hashing, falls back to a backup server only when
+## all primaries are unhealthy, and ramps recovered servers over slow_start.
+## Also shows a Power of Two Random Choices (p2c) backend on /search/.
+version: "2"
+logging:
+  level: "debug"
+listeners:
+  - name: "http-maglev"
+    bind: ":9000"
+    protocol: "http"
+    backend: "tenant-shard-pool"
+    routes:
+      - match:
+          path_prefix: "/search/"
+        backend: "search-p2c-pool"
+backends:
+  - name: "tenant-shard-pool"
+    balance: "consistent_hash"
+    # Hash keys: client_ip, uri, path, header:<name>, cookie:<name>, query:<param>
+    hash_key: "header:X-Tenant-ID"
+    slow_start: "15s"
+    servers:
+      - address: "127.0.0.1:8081"
+        weight: 3
+      - address: "127.0.0.1:8082"
+        weight: 2
+      - address: "127.0.0.1:8083"
+        backup: true
+    health_check:
+      active:
+        type: "http"
+        path: "/health"
+        interval: "3s"
+        timeout: "1s"
+      passive:
+        max_fails: 3
+
+  - name: "search-p2c-pool"
+    balance: "p2c"
+    servers:
+      - address: "127.0.0.1:8081"
+        weight: 2
+      - "127.0.0.1:8082"

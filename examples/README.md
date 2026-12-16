@@ -46,18 +46,23 @@ echo "hello" | nc 127.0.0.1 9000
 
 ## 02 — Load Balancing
 
+Demonstrates weighted Smooth Weighted Round-Robin (`weight: 3` on `:8081`,
+default `weight: 1` on `:8082`) and a `backup: true` server on `:8083` that
+only receives traffic when all primary servers are down. Other supported
+algorithms: `roundrobin`, `leastconn`, `random`, `p2c`, and `consistent_hash`.
+
 ```bash
-# 3 backends
+# 3 backends (backend-3 acts as backup)
 go run examples/http_backend.go :8081 "backend-1" &
 go run examples/http_backend.go :8082 "backend-2" &
-go run examples/http_backend.go :8083 "backend-3" &
+go run examples/http_backend.go :8083 "backend-3-backup" &
 
 # Nvelox
 ./nvelox -config examples/02-load-balancing.yaml
 
-# Test — responses should rotate across backends
-for i in $(seq 1 6); do curl -s http://127.0.0.1:9000/ | head -1; done
-# Expected: alternating "Hello from backend-1/2/3"
+# Test — 3:1 split across backend-1 and backend-2 (backup stays idle)
+for i in $(seq 1 8); do curl -s http://127.0.0.1:9000/ | head -1; done
+# Expected: ~6x "Hello from backend-1", ~2x "Hello from backend-2"
 ```
 
 ## 03 — Health Checks
@@ -118,6 +123,11 @@ curl -k -v https://127.0.0.1:9443/ 2>&1 | grep "< HTTP/"
 ```
 
 ## 07 — HTTP/3 (QUIC)
+
+Enables HTTP/3 over QUIC with ECN (`server.http3.ecn: true`), dynamic QPACK
+header compression (`qpack_max_table_capacity`, `qpack_max_blocked_streams`),
+and optional 0-RTT early data (`zero_rtt: true`, for idempotent GET/HEAD/OPTIONS
+requests; non-idempotent early requests receive `425 Too Early`).
 
 ```bash
 ./examples/generate-certs.sh
@@ -206,16 +216,28 @@ curl -v http://127.0.0.1:9000/ 2>&1
 # Expected at backend: X-Proxy: nvelox header received
 ```
 
-## 13 — Compression
+## 13 — Compression (Zstd, Brotli, Gzip & Pre-compressed Static)
+
+Negotiates `Accept-Encoding` in the configured preference order (`zstd`, `br`,
+`gzip`), and serves pre-compressed `.zst`, `.br`, or `.gz` sidecar files on
+static routes when `static_precompressed: true`.
 
 ```bash
 go run examples/http_backend.go :8081 "backend"
 ./nvelox -config examples/13-compression.yaml
 
-curl -H "Accept-Encoding: gzip" -v http://127.0.0.1:9000/ 2>&1 | grep "Content-Encoding"
+# Negotiates zstd first when offered
+curl -H "Accept-Encoding: zstd, br, gzip" -v http://127.0.0.1:9000/ 2>&1 | grep -i "content-encoding"
+# Expected: Content-Encoding: zstd
+
+# Brotli or gzip when requested individually
+curl -H "Accept-Encoding: br" -v http://127.0.0.1:9000/ 2>&1 | grep -i "content-encoding"
+# Expected: Content-Encoding: br
+
+curl -H "Accept-Encoding: gzip" -v http://127.0.0.1:9000/ 2>&1 | grep -i "content-encoding"
 # Expected: Content-Encoding: gzip
 
-# Without gzip
+# Without Accept-Encoding
 curl http://127.0.0.1:9000/
 # Expected: plain text (no compression)
 ```
@@ -349,9 +371,9 @@ KEY=replace-with-the-output-of-openssl-rand-hex-32
 curl -H "X-API-Key: $KEY" http://127.0.0.1:9091/api/v1/stats
 # Expected: {"uptime":"...","backends":1}
 
-# List backends
+# List backends (includes balance algorithm and per-server weight/backup/health details)
 curl -H "X-API-Key: $KEY" http://127.0.0.1:9091/api/v1/backends
-# Expected: [{"name":"pool"}]
+# Expected: [{"name":"pool","balance":"roundrobin","servers":[...],"server_details":[...]}]
 
 # Drain a server (POST needs Content-Type: application/json)
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
@@ -364,6 +386,11 @@ curl http://127.0.0.1:9000/
 # Re-enable
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   "http://127.0.0.1:9091/api/v1/backends/pool/enable?server=127.0.0.1:8081"
+
+# Purge cached responses (entire cache, or scoped with ?prefix=/path)
+curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  "http://127.0.0.1:9091/api/v1/cache/purge?prefix=/api/"
+# Expected: {"status":"purged","prefix":"/api/"}
 
 # Without the key → 401; without the JSON Content-Type → 415;
 # called by another name than the bind address → 403
@@ -397,21 +424,26 @@ disables a timeout (unlimited).
 
 ## 24 — Response Caching
 
+Enables the 64-shard RFC 9111 memory cache (with event-loop fast-path HITs on
+HTTP/1.1, HTTP/2 and HTTP/3, singleflight stampede `lock`,
+`stale_while_revalidate`, `stale_if_error`, `X-Cache-Status` headers, and an
+optional disk tier via `dir` / `max_disk_size`).
+
 ```bash
 go run examples/http_backend.go :8081 "backend"
 ./nvelox -config examples/24-caching.yaml
 
 # First request — cache MISS
-curl -v http://127.0.0.1:9000/ 2>&1 | grep "X-Cache"
-# Expected: no X-Cache header (or MISS)
+curl -v http://127.0.0.1:9000/ 2>&1 | grep -i "X-Cache-Status"
+# Expected: X-Cache-Status: MISS
 
-# Second request — cache HIT
-curl -v http://127.0.0.1:9000/ 2>&1 | grep "X-Cache"
-# Expected: X-Cache: HIT
+# Second request — cache HIT (served directly from memory on the event loop)
+curl -v http://127.0.0.1:9000/ 2>&1 | grep -i "X-Cache-Status"
+# Expected: X-Cache-Status: HIT
 
 # Bypass cache
-curl -H "Cache-Control: no-cache" http://127.0.0.1:9000/
-# Expected: fresh response from backend
+curl -H "Cache-Control: no-cache" -v http://127.0.0.1:9000/ 2>&1 | grep -i "X-Cache-Status"
+# Expected: X-Cache-Status: BYPASS (fresh response from backend)
 ```
 
 ## 25 — Port Range
@@ -590,6 +622,8 @@ listeners:
           pass: "127.0.0.1:9000"
           document_root: "/var/www/html"
           split_path_info: "^(.+\\.php)(/.*)$"
+          keepalive: 16
+          keepalive_timeout: "60s"
 
       - match:
           path_prefix: "/"
@@ -727,6 +761,89 @@ certbot renew --post-hook "kill -HUP $(pidof nvelox)"
 ```
 
 `certbot renew` writes new files to the same paths in `tls.cert` / `tls.key`. nvelox re-reads them on SIGHUP and serves the new cert on the next TLS handshake. Existing TLS sessions complete on the old cert; clients with cached session tickets resume cleanly.
+
+---
+
+## 33 — Consistent Hashing (Maglev), Weighted Pools, Backup & Slow Start
+
+Routes requests deterministically by `X-Tenant-ID` across weighted primaries
+using Maglev consistent hashing (`M=65537`), fails over to a `backup: true`
+server only when all primaries are down, ramps recovered servers smoothly over
+`slow_start: "15s"`, and uses Power of Two Random Choices (`p2c`) on `/search/`.
+
+```bash
+# Start 2 primaries + 1 backup
+go run examples/http_backend.go :8081 "primary-1" &
+go run examples/http_backend.go :8082 "primary-2" &
+go run examples/http_backend.go :8083 "backup-1" &
+
+./nvelox -config examples/33-consistent-hash-weighted-lb.yaml
+
+# Same X-Tenant-ID always lands on the same primary
+for i in $(seq 1 5); do
+  curl -s -H "X-Tenant-ID: acme" http://127.0.0.1:9000/ | head -1
+done
+# Expected: same primary every time
+
+# Different tenants distribute ~3:2 according to server weights
+for t in a b c d e f g h; do
+  echo -n "tenant=$t -> "
+  curl -s -H "X-Tenant-ID: $t" http://127.0.0.1:9000/ | head -1
+done
+
+# Power of Two Random Choices route
+curl -s http://127.0.0.1:9000/search/items | head -1
+```
+
+---
+
+## 34 — L4 SNI Passthrough & Upstream L4 TLS
+
+Demonstrates two Layer 4 TCP capabilities:
+1. **SNI Passthrough (`:9443`)**: inspects the TLS ClientHello SNI without
+   terminating TLS (no `tls:` block) and routes exact names before leftmost
+   wildcards (`*.app.example.com`) with an optional fallback `backend:`.
+2. **Upstream L4 TLS (`:9444`)**: accepts plaintext TCP and opens a TLS
+   connection to the backend (`backend_tls.enabled: true`). On a
+   TLS-terminating TCP listener, `server_name: "$sni"` forwards the client's SNI.
+
+```bash
+# Validate the config
+./nvelox --check --config examples/34-sni-passthrough-l4-tls.yaml
+
+# Run with TLS-speaking origins listening on :8441, :8442, :8443, :8444
+./nvelox -config examples/34-sni-passthrough-l4-tls.yaml
+
+# Test SNI passthrough (origin presents its own certificate end-to-end)
+openssl s_client -connect 127.0.0.1:9443 -servername api.example.com </dev/null
+openssl s_client -connect 127.0.0.1:9443 -servername beta.app.example.com </dev/null
+
+# Test plaintext-in -> TLS-out on :9444
+nc 127.0.0.1 9444
+```
+
+---
+
+## 35 — Cleartext HTTP/2 (h2c), gRPC & Upstream HTTP/2 / HTTP/3
+
+Accepts both HTTP/1.1 and prior-knowledge cleartext HTTP/2 (`h2c: true`) on
+`:9000`, and demonstrates all four new upstream protocols:
+- `protocol: "grpc"` with active `grpc` health checks (`service: "myapp.v1.UserService"`)
+- `protocol: "h2c"` (cleartext HTTP/2 upstream)
+- `protocol: "h2"` (HTTP/2 over TLS, requires `backend_tls.enabled: true`)
+- `protocol: "h3"` (HTTP/3 over QUIC + TLS, requires `backend_tls.enabled: true`)
+
+```bash
+# Validate the config
+./nvelox --check --config examples/35-h2c-grpc-upstream-h3.yaml
+
+# Start an h2c/gRPC/h2/h3 backend and run nvelox
+./nvelox -config examples/35-h2c-grpc-upstream-h3.yaml
+
+# Test prior-knowledge h2c client request
+curl --http2-prior-knowledge -v http://127.0.0.1:9000/ 2>&1 | grep "< HTTP/"
+# Expected: < HTTP/2 200
+```
 
 ---
 

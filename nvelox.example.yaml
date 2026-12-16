@@ -162,10 +162,26 @@ server:
   #   # nvelox_h3_handshakes_refused_total. Clients behind one address (a
   #   # company's NAT) share it. 0 (no limit) to 4096.
   #   handshakes_per_source: 32
-  #   # max_send_buffer, the two totals, socket_buffer and
-  #   # handshakes_per_source belong to the QUIC transport nvelox runs on
-  #   # Linux. On other platforms they change nothing (a startup WARNING
-  #   # says so) and the other three are read when a bind address starts.
+  #   # Explicit Congestion Notification (ECN, RFC 9000 §13.4): mark
+  #   # outgoing QUIC packets with ECT(0), report received ECN counts in
+  #   # ACK_ECN frames, and react to Congestion Experienced (CE) marks.
+  #   ecn: false
+  #   # Bounded Dynamic QPACK (RFC 9204): dynamic header table size (up to
+  #   # 64KB; 0 = static table only) and maximum simultaneously blocked
+  #   # streams waiting for encoder instructions (0..100).
+  #   qpack_max_table_capacity: "4KB"
+  #   qpack_max_blocked_streams: 16
+  #   # Opt-in QUIC 0-RTT early data (RFC 9001 §4.6 / RFC 8470). Off by
+  #   # default. When enabled, only idempotent requests (GET, HEAD, OPTIONS)
+  #   # are accepted as early data (with "Early-Data: 1" injected); all
+  #   # other methods receive 425 Too Early without reaching any backend,
+  #   # and a rotating anti-replay filter blocks replayed tickets.
+  #   zero_rtt: false
+  #   # max_send_buffer, the two totals, socket_buffer, handshakes_per_source,
+  #   # ecn, qpack_max_table_capacity, qpack_max_blocked_streams and zero_rtt
+  #   # belong to the QUIC transport nvelox runs on Linux. On other platforms
+  #   # they change nothing (a startup WARNING says so) and the other three
+  #   # are read when a bind address starts.
 
 # ─── Logging ───────────────────────────────────────────────
 # Log files are created 0640 in 0750 directories (an existing file is
@@ -206,10 +222,11 @@ admin:
   # refused. On a non-loopback bind, firewall the port to the managing hosts.
   # Endpoints:
   #   GET    /api/v1/stats
-  #   GET    /api/v1/backends
+  #   GET    /api/v1/backends   (includes balance and server_details: weight, backup, healthy)
   #   POST   /api/v1/backends/{name}/drain?server=addr
   #   POST   /api/v1/backends/{name}/enable?server=addr
   #   POST   /api/v1/backends/{name}/disable?server=addr
+  #   POST   /api/v1/cache/purge {"listener": "<name>", "prefix": "/assets/", "all": false}
   #   GET    /api/v1/denylist
   #   POST   /api/v1/denylist {"ip": "<ip or cidr>", "ttl_seconds": N}
   #          (ttl <= 0 = until restart; ranges wider than /8 IPv4 or
@@ -234,7 +251,7 @@ admin:
 # so a misspelled setting cannot start and quietly do nothing. The same
 # holds for a key that is parsed but not implemented yet (`tracing`, and
 # on a listener `zero_copy`, `grpc`, `tls.auto_cert`,
-# `tls.ocsp_stapling`, `sni_routes`, `throttle`,
+# `tls.ocsp_stapling`, `throttle`,
 # `buffering.request_body_buffer`, `routes[].scripts`): the error says so.
 # To check a file without starting anything:
 #   nvelox --check --config /etc/nvelox/nvelox.yaml
@@ -255,6 +272,9 @@ listeners:
   - name: "http-redirect"
     bind: ":80"
     protocol: "http"
+    # h2c: false  # Set true on a protocol: http listener to accept prior-knowledge
+    #             # cleartext HTTP/2 (RFC 9113 §3.4) alongside HTTP/1.1 on the same
+    #             # port (served on the event loops on Linux and net/http elsewhere).
     routes:
       - match:
           path_prefix: "/"
@@ -269,11 +289,12 @@ listeners:
     bind: ":443"
     protocol: "https"
     http3: true  # QUIC on same port, advertises Alt-Svc
-    #   HTTP/3 does not take 0-RTT: the first request of a resumed connection
-    #   waits for the handshake, so a captured request cannot be replayed as
-    #   early data. A request header section above 64 KiB is answered 431
-    #   over HTTP/3 (HTTP/1.1 and HTTP/2 keep their 1 MiB limit); that and
-    #   the other limits of HTTP/3 connections are settings: server.http3.
+    #   0-RTT early data is off by default (opt-in via server.http3.zero_rtt,
+    #   idempotent GET/HEAD/OPTIONS only with Early-Data: 1 and 425 Too Early
+    #   for non-idempotent methods). A request header section above 64 KiB is
+    #   answered 431 over HTTP/3 (HTTP/1.1 and HTTP/2 keep their 1 MiB limit);
+    #   that and the other HTTP/3 limits, ECN and dynamic QPACK are under
+    #   server.http3.
     backend: "web-cluster"
     # Multiple HTTPS listeners may share the same `bind:` — see the
     # "Multi-server-per-port" section below for how SNI + server_names
@@ -476,16 +497,31 @@ listeners:
     # Response processing
     compression:
       enabled: true
+      algorithms: ["zstd", "br", "gzip"]  # preference order; default ["gzip"]
+      level: 4                            # 0 = default (gzip 1-9, br 0-11, zstd 1-4)
       types: ["text/html", "application/json", "text/css", "application/javascript"]
       min_length: 1024   # by Content-Length (as nginx); unknown length is compressed
+      static_precompressed: true          # serve .zst/.br/.gz sidecars on static routes with zero CPU
 
-    # Only a 200 received in full is cached; Range / If-* requests bypass the
-    # cache. One entry holds at most 8MB (or max_size); unset max_size = 64MB.
+    # 64-shard RFC 9111 response cache. Fresh cache HITs are served directly on
+    # the Linux event loops across HTTP/1.1, HTTP/2 and HTTP/3 (misses and
+    # revalidations hand over to net/http). Hot entries survive SIGHUP reload
+    # when the cache configuration is unchanged.
     cache:
       enabled: true
       max_size: "256MB"
+      max_entry_size: "8MB"
       default_ttl: "5m"
-      methods: ["GET"]
+      max_ttl: "24h"
+      respect_origin_headers: true        # honor Cache-Control s-maxage / max-age / Expires
+      lock: true                          # singleflight stampede protection (proxy_cache_lock)
+      lock_timeout: "5s"
+      stale_while_revalidate: "60s"       # serve stale while refreshing asynchronously
+      stale_if_error: "5m"                # serve stale on upstream 5xx / connect / timeout
+      status_header: true                 # emit X-Cache-Status (HIT|MISS|STALE|REVALIDATED|BYPASS)
+      methods: ["GET", "HEAD"]
+      # dir: "/var/cache/nvelox"          # optional content-addressed disk tier (absolute path)
+      # max_disk_size: "2GB"              # disk cache cap when dir is set (default 1GB)
 
     # The buffer a response body is copied through, on a listener that
     # compresses, caches or asks for client certificates (default 32KB).
@@ -553,6 +589,8 @@ listeners:
           document_root: "/var/www/html"
           split_path_info: "^(.+\\.php)(/.*)$"
           # script_name: "/index.php"     # SCRIPT_NAME (default: from the path)
+          keepalive: 32                    # persistent FCGI_KEEP_CONN idle pool size (0 = off)
+          keepalive_timeout: "60s"         # idle expiry for pooled FastCGI connections
           params:
             HTTPS: "on"
 
@@ -612,10 +650,25 @@ listeners:
   #     servers: ["10.1.0.5:17999"]  # explicit mux port → all range ports land here
   #     send_proxy_v2: true
 
-  # ─── TLS passthrough ───────────────────────────────────
-  # A tcp listener without a tls block forwards TLS untouched to its one
-  # backend. (sni_routes — routing passthrough by SNI — is not implemented;
-  # a listener that sets it is rejected at load.)
+  # ─── L4 TLS SNI passthrough (without termination) ──────
+  # Inspects the TLS ClientHello SNI on a protocol: tcp listener (zero-goroutine
+  # epoll inspection on Linux; mutually exclusive with tls.cert/tls.key) and
+  # relays the raw TLS stream untouched to the matching backend. Exact names
+  # take priority over leftmost wildcards (*.example.com). An optional backend:
+  # acts as the fallback for unmatched SNI or non-TLS traffic (omit to close).
+  # sni_routes reload live on SIGHUP without dropping active connections.
+  # - name: "tls-sni-passthrough"
+  #   bind: ":8443"
+  #   protocol: "tcp"
+  #   backend: "web-cluster"              # optional default fallback backend
+  #   timeouts:
+  #     read_header: "5s"                 # max wait for the TLS ClientHello
+  #     idle: "5m"
+  #   sni_routes:
+  #     - server_name: "app.example.com"
+  #       backend: "web-cluster"
+  #     - server_name: "*.api.example.com"
+  #       backend: "api-servers"
 
   # ─── Multi-server-per-port (nginx-style) ───────────────
   # Multiple HTTPS listeners may share the same `bind:`. Each is its own
@@ -675,7 +728,11 @@ listeners:
 
 backends:
   - name: "web-cluster"
-    balance: "roundrobin"  # roundrobin, leastconn, random
+    balance: "roundrobin"  # roundrobin, weighted (SWRR), leastconn, random, p2c, consistent_hash
+    # hash_key: "client_ip"  # for balance: consistent_hash (Maglev): client_ip, uri, path,
+    #                        # header:<Name>, cookie:<Name>, query:<Param>
+    # slow_start: "30s"      # linearly ramp a recovered server's weight from 1 to its weight
+    # protocol: "http1"      # upstream HTTP protocol: http1 (default), h2, h2c, grpc, h3
     max_connections: 200   # concurrent HTTP requests / TCP conns / UDP sessions
     # send_proxy_v2 prepends a PROXY protocol v2 header so the backend
     # sees the real client address.
@@ -737,8 +794,9 @@ backends:
     # Health checks
     health_check:
       active:
-        type: "http"           # tcp or http
+        type: "http"           # tcp, http, https or grpc (grpc.health.v1.Health/Check)
         path: "/health"
+        # service: "my.pkg.Service"  # optional gRPC service name when type is grpc
         interval: "5s"
         timeout: "2s"
       passive:
@@ -753,21 +811,24 @@ backends:
       timeout: "30s"           # Time before half-open probe
       half_open_max: 2         # Probe requests in half-open state
 
-    # Backend TLS (connect to upstream via TLS — http/https listeners only;
-    # a tcp/udp listener on a backend_tls backend is rejected at load).
+    # Backend TLS (connect to upstream via TLS — http, https and tcp listeners;
+    # a udp listener on a backend_tls backend is rejected at load).
     # Defaults are secure: InsecureSkipVerify=false, system roots,
     # MinVersion=TLS1.2. Setting `insecure: true` explicitly opts out of cert
     # verification and is logged at WARN on startup. A ca_cert or client
     # key pair that cannot be loaded fails the load / reload — nvelox never
-    # falls back to plaintext.
+    # falls back to plaintext. On a TLS-terminating tcp listener,
+    # server_name: "$sni" forwards the client's SNI to the upstream TLS server.
+    # When combined with send_proxy_v2, the PROXY v2 header is written before
+    # the upstream TLS handshake.
     # backend_tls:
     #   enabled: true
     #   ca_cert: "/etc/ssl/ca.pem"
     #   client_cert: "/etc/ssl/client.pem"       # mTLS to backend
     #   client_key:  "/etc/ssl/client.key"       # both or neither
     #   server_name: "app.internal"              # name sent (SNI) and checked on
-    #                                            # the certificate; default: the
-    #                                            # host of the server's address
+    #                                            # the certificate ("$sni" on TLS tcp);
+    #                                            # default: the host of the server's address
     #   insecure: false
 
     # DNS service discovery (re-resolve hostnames in `servers:`).
@@ -777,9 +838,15 @@ backends:
     #   CGNAT. Leave false unless backends actually live on a private
     #   network — prevents DNS-rebinding SSRF on public hostnames.
 
+    # Servers may be "host:port" strings (weight=1, primary) or objects with
+    # address, weight (1..1000) and backup (used only when all primaries are down).
     servers:
       - "10.0.0.1:8080"
-      - "10.0.0.2:8080"
+      - address: "10.0.0.2:8080"
+        weight: 3
+      - address: "10.0.0.3:8080"
+        weight: 1
+        backup: true
 
   - name: "api-servers"
     balance: "leastconn"

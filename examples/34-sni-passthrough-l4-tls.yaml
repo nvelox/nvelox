@@ -1,0 +1,54 @@
+## 34 — L4 SNI Passthrough & Upstream L4 TLS
+## Listener 1 (:9443): inspects the TLS ClientHello SNI on raw TCP connections
+## without terminating TLS (no tls block) and forwards encrypted bytes end-to-end
+## to the matching backend. Exact names match before leftmost wildcards.
+## Listener 2 (:9444): accepts plaintext TCP and connects to the upstream over TLS.
+version: "2"
+logging:
+  level: "debug"
+listeners:
+  - name: "tcp-sni-passthrough"
+    bind: ":9443"
+    protocol: "tcp"
+    timeouts:
+      read_header: "5s"              # max wait for TLS ClientHello SNI peek
+      idle: "5m"
+    sni_routes:
+      - server_name: "api.example.com"
+        backend: "api-tls-origin"
+      - server_name: "*.app.example.com"
+        backend: "app-tls-origin"
+    backend: "default-tls-origin"    # optional fallback for unmatched or non-TLS traffic
+
+  - name: "tcp-l4-upstream-tls"
+    bind: ":9444"
+    protocol: "tcp"
+    backend: "upstream-tls-tcp"
+
+backends:
+  - name: "api-tls-origin"
+    balance: "roundrobin"
+    servers:
+      - "127.0.0.1:8441"
+
+  - name: "app-tls-origin"
+    balance: "roundrobin"
+    servers:
+      - "127.0.0.1:8442"
+
+  - name: "default-tls-origin"
+    balance: "roundrobin"
+    servers:
+      - "127.0.0.1:8443"
+
+  - name: "upstream-tls-tcp"
+    balance: "roundrobin"
+    servers:
+      - "127.0.0.1:8444"
+    backend_tls:
+      enabled: true
+      server_name: "db.internal"     # on a TLS-terminating tcp listener, "$sni" forwards the client's SNI
+      insecure: true                 # demo only — replace with ca_cert in production
+      # ca_cert: "/etc/nvelox/certs/ca.pem"
+      # client_cert: "/etc/nvelox/certs/client.pem"
+      # client_key: "/etc/nvelox/certs/client-key.pem"

@@ -290,14 +290,14 @@ func TestReference(t *testing.T) {
 
 // noExample are the settings no shipped configuration shows, and why: a
 // setting that is refused at load, or a former name, has no example to
-// give.
+// give. Refused settings whose leaf key matches a live setting (such as
+// tracing.enabled, tracing.service, listeners[].root, fastcgi.index) are
+// omitted because TestReference_Examples matches by leaf key.
 var noExample = map[string]string{
 	"tracing":                                      "refused at load",
 	"tracing.endpoint":                             "refused at load",
-	"tracing.service":                              "refused at load",
 	"listeners[].zero_copy":                        "refused at load",
 	"listeners[].default_backend":                  "the former name of backend",
-	"listeners[].sni_routes":                       "pending v2.0.0-rc.6 example",
 	"listeners[].grpc":                             "refused at load",
 	"listeners[].throttle":                         "refused at load",
 	"listeners[].throttle.read_rate":               "refused at load",
@@ -308,29 +308,6 @@ var noExample = map[string]string{
 	"listeners[].routes[].scripts":                 "refused at load",
 	"listeners[].routes[].scripts.request_script":  "refused at load",
 	"listeners[].routes[].scripts.response_script": "refused at load",
-	// New v2.0.0-rc.6 settings awaiting addition to nvelox.example.yaml.
-	"server.http3.ecn":                               "pending v2.0.0-rc.6 example",
-	"server.http3.qpack_max_table_capacity":          "pending v2.0.0-rc.6 example",
-	"server.http3.qpack_max_blocked_streams":         "pending v2.0.0-rc.6 example",
-	"server.http3.zero_rtt":                          "pending v2.0.0-rc.6 example",
-	"listeners[].h2c":                                "pending v2.0.0-rc.6 example",
-	"listeners[].routes[].fastcgi.keepalive":         "pending v2.0.0-rc.6 example",
-	"listeners[].routes[].fastcgi.keepalive_timeout": "pending v2.0.0-rc.6 example",
-	"listeners[].compression.algorithms":             "pending v2.0.0-rc.6 example",
-	"listeners[].compression.static_precompressed":   "pending v2.0.0-rc.6 example",
-	"listeners[].cache.max_entry_size":               "pending v2.0.0-rc.6 example",
-	"listeners[].cache.max_ttl":                      "pending v2.0.0-rc.6 example",
-	"listeners[].cache.respect_origin_headers":       "pending v2.0.0-rc.6 example",
-	"listeners[].cache.lock":                         "pending v2.0.0-rc.6 example",
-	"listeners[].cache.lock_timeout":                 "pending v2.0.0-rc.6 example",
-	"listeners[].cache.stale_while_revalidate":       "pending v2.0.0-rc.6 example",
-	"listeners[].cache.stale_if_error":               "pending v2.0.0-rc.6 example",
-	"listeners[].cache.status_header":                "pending v2.0.0-rc.6 example",
-	"listeners[].cache.dir":                          "pending v2.0.0-rc.6 example",
-	"listeners[].cache.max_disk_size":                "pending v2.0.0-rc.6 example",
-	"backends[].hash_key":                            "pending v2.0.0-rc.6 example",
-	"backends[].slow_start":                          "pending v2.0.0-rc.6 example",
-	"backends[].health_check.active.service":         "pending v2.0.0-rc.6 example",
 }
 
 // Every setting is shown in a shipped configuration (nvelox.example.yaml or

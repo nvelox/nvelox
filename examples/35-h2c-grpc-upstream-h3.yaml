@@ -1,0 +1,65 @@
+## 35 — Cleartext HTTP/2 (h2c), gRPC & Upstream HTTP/2 / HTTP/3
+## Accepts HTTP/1.1 and prior-knowledge cleartext HTTP/2 (h2c) on :9000 and
+## routes to gRPC (with native gRPC health checks), h2c, h2 (TLS), and h3 (QUIC)
+## upstream pools.
+version: "2"
+logging:
+  level: "debug"
+listeners:
+  - name: "http-h2c"
+    bind: ":9000"
+    protocol: "http"
+    h2c: true
+    backend: "h2c-pool"
+    routes:
+      - match:
+          path_prefix: "/myapp.v1."
+        backend: "grpc-pool"
+      - match:
+          path_prefix: "/h2/"
+        backend: "h2-tls-pool"
+      - match:
+          path_prefix: "/h3/"
+        backend: "h3-quic-pool"
+
+backends:
+  - name: "grpc-pool"
+    balance: "p2c"
+    protocol: "grpc"                 # gRPC over HTTP/2 (h2c without backend_tls, h2 with backend_tls)
+    servers:
+      - "127.0.0.1:50051"
+      - "127.0.0.1:50052"
+    health_check:
+      active:
+        type: "grpc"
+        service: "myapp.v1.UserService"
+        interval: "5s"
+        timeout: "2s"
+
+  - name: "h2c-pool"
+    balance: "roundrobin"
+    protocol: "h2c"                  # cleartext HTTP/2 upstream (forbids backend_tls)
+    servers:
+      - "127.0.0.1:8081"
+
+  - name: "h2-tls-pool"
+    balance: "roundrobin"
+    protocol: "h2"                   # HTTP/2 over TLS (requires backend_tls.enabled: true)
+    servers:
+      - "127.0.0.1:8443"
+    backend_tls:
+      enabled: true
+      server_name: "api.internal"
+      insecure: true                 # demo only — replace with ca_cert in production
+      # ca_cert: "/etc/nvelox/certs/ca.pem"
+
+  - name: "h3-quic-pool"
+    balance: "roundrobin"
+    protocol: "h3"                   # HTTP/3 over QUIC + TLS (requires backend_tls.enabled: true)
+    servers:
+      - "127.0.0.1:8443"
+    backend_tls:
+      enabled: true
+      server_name: "edge.internal"
+      insecure: true                 # demo only — replace with ca_cert in production
+      # ca_cert: "/etc/nvelox/certs/ca.pem"
