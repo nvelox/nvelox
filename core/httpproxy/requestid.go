@@ -75,10 +75,8 @@ func (s *HTTPServer) resolveRequestID(r *http.Request) (string, bool) {
 		if s.Listener.RequestID.TrustInbound {
 			return inbound, true
 		}
-		if peer, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-			if ip := net.ParseIP(peer); ip != nil && s.ipTrusted(ip) {
-				return inbound, true
-			}
+		if ip := net.ParseIP(peerHost(r.RemoteAddr)); ip != nil && s.ipTrusted(ip) {
+			return inbound, true
 		}
 	}
 	return generateRequestID(), true

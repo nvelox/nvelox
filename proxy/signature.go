@@ -8,14 +8,74 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 )
+
+type keyHMACPool struct {
+	key  string
+	pool *sync.Pool
+}
+
+const maxCachedHMACPools = 64
+
+var (
+	hmacCacheMu sync.Mutex
+	hmacCache   atomic.Pointer[[]keyHMACPool]
+)
+
+func newHMACPool(key []byte) *sync.Pool {
+	k := append([]byte(nil), key...)
+	return &sync.Pool{
+		New: func() any {
+			return hmac.New(sha256.New, k)
+		},
+	}
+}
+
+func getHMACPool(key []byte) *sync.Pool {
+	if entries := hmacCache.Load(); entries != nil {
+		for i := range *entries {
+			if (*entries)[i].key == string(key) {
+				return (*entries)[i].pool
+			}
+		}
+	}
+	return getHMACPoolSlow(key)
+}
+
+func getHMACPoolSlow(key []byte) *sync.Pool {
+	hmacCacheMu.Lock()
+	defer hmacCacheMu.Unlock()
+	var cur []keyHMACPool
+	if entries := hmacCache.Load(); entries != nil {
+		cur = *entries
+		for i := range cur {
+			if cur[i].key == string(key) {
+				return cur[i].pool
+			}
+		}
+	}
+	p := newHMACPool(key)
+	var next []keyHMACPool
+	if len(cur) >= maxCachedHMACPools {
+		next = make([]keyHMACPool, 0, maxCachedHMACPools)
+		next = append(next, cur[1:]...)
+	} else {
+		next = make([]keyHMACPool, len(cur), len(cur)+1)
+		copy(next, cur)
+	}
+	next = append(next, keyHMACPool{key: string(key), pool: p})
+	hmacCache.Store(&next)
+	return p
+}
 
 // Signed PROXY v2 headers.
 //
@@ -224,13 +284,17 @@ type Count struct {
 // ErrSignedBeforeStart. key is the index of the key a version 2 signature
 // was made with.
 func verifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Time, ends Ends, notBefore []int64) (c Count, key int, err error) {
+	return verifyFromPooled(h, keys, nil, payload, now, ends, notBefore)
+}
+
+func verifyFromPooled(h *proxyproto.Header, keys [][]byte, macPools []*sync.Pool, payload []byte, now time.Time, ends Ends, notBefore []int64) (c Count, key int, err error) {
 	v, err := signatureValue(h)
 	if err != nil {
 		return Count{}, 0, err
 	}
 	switch {
 	case len(v) == signatureLen && v[0] == signatureVersion:
-		return Count{}, 0, verifyV1(h, keys, payload, now, v)
+		return Count{}, 0, verifyV1Pooled(h, keys, macPools, payload, now, v)
 	case len(v) == signatureV2Len && v[0] == signatureV2:
 	default:
 		return Count{}, 0, ErrSignatureMalformed
@@ -242,12 +306,18 @@ func verifyFrom(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Ti
 	if !ends.valid() {
 		return Count{}, 0, ErrEndsUnknown
 	}
+	var hdrParts [37]byte
+	if err := packHeaderParts(&hdrParts, h); err != nil {
+		return Count{}, 0, fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
+	}
+	var sum [sha256.Size]byte
 	for i, k := range keys {
-		mac, err := signatureMACv2(k, h, ts, counter, ends, payload)
-		if err != nil {
-			return Count{}, 0, fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
+		var pool *sync.Pool
+		if i < len(macPools) {
+			pool = macPools[i]
 		}
-		if hmac.Equal(mac, v[17:]) {
+		computeMACv2(&sum, pool, k, ts, counter, ends, &hdrParts, payload)
+		if hmac.Equal(sum[:], v[17:]) {
 			// A relay's counter starts at its clock in nanoseconds and goes
 			// up by one a header: it cannot pass that clock, which signed
 			// ts. One that does would hold its socket's window above every
@@ -290,16 +360,26 @@ func signatureValue(h *proxyproto.Header) ([]byte, error) {
 
 // verifyV1 checks the version 1 signature value v of h.
 func verifyV1(h *proxyproto.Header, keys [][]byte, payload []byte, now time.Time, v []byte) error {
+	return verifyV1Pooled(h, keys, nil, payload, now, v)
+}
+
+func verifyV1Pooled(h *proxyproto.Header, keys [][]byte, macPools []*sync.Pool, payload []byte, now time.Time, v []byte) error {
 	ts := binary.BigEndian.Uint64(v[1:9])
 	if expired(ts, now) {
 		return ErrSignatureExpired
 	}
-	for _, k := range keys {
-		mac, err := signatureMAC(k, h, ts, payload)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
+	var hdrParts [37]byte
+	if err := packHeaderParts(&hdrParts, h); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignatureMalformed, err)
+	}
+	var sum [sha256.Size]byte
+	for i, k := range keys {
+		var pool *sync.Pool
+		if i < len(macPools) {
+			pool = macPools[i]
 		}
-		if hmac.Equal(mac, v[9:]) {
+		computeMACv1(&sum, pool, k, ts, &hdrParts, payload)
+		if hmac.Equal(sum[:], v[9:]) {
 			return nil
 		}
 	}
@@ -333,7 +413,7 @@ func signHeader(h *proxyproto.Header, sign func(parsed *proxyproto.Header) (prox
 	if err != nil {
 		return err
 	}
-	parsed, err := proxyproto.Read(bufioReader(raw))
+	parsed, err := parseV2Direct(raw)
 	if err != nil {
 		return fmt.Errorf("parse own PROXY header: %w", err)
 	}
@@ -348,34 +428,89 @@ func signHeader(h *proxyproto.Header, sign func(parsed *proxyproto.Header) (prox
 	return h.SetTLVs(append(tlvs, t))
 }
 
+// packHeaderPartsFromBytes extracts the 37 canonical signature bytes directly
+// from a complete raw PROXY v2 header slice without allocating.
+func packHeaderPartsFromBytes(dst *[37]byte, header []byte) error {
+	if len(header) < 16 || !bytes.Equal(header[:12], V2Signature) {
+		return ErrBadHeader
+	}
+	if !validV2Prefix(header[12], header[13]) {
+		return ErrBadHeader
+	}
+	payloadLen := int(binary.BigEndian.Uint16(header[14:16]))
+	if len(header) < 16+payloadLen {
+		return ErrBadHeader
+	}
+	body := header[16 : 16+payloadLen]
+	tp := proxyproto.AddressFamilyAndProtocol(header[13])
+	dst[0] = byte(tp)
+	switch tp {
+	case proxyproto.TCPv4, proxyproto.UDPv4:
+		if len(body) < 12 {
+			return ErrBadHeader
+		}
+		// IPv4-mapped IPv6 form for src and dst (16 bytes each)
+		clear(dst[1:11])
+		dst[11], dst[12] = 0xff, 0xff
+		copy(dst[13:17], body[0:4])
+		copy(dst[17:19], body[8:10])
+		clear(dst[19:29])
+		dst[29], dst[30] = 0xff, 0xff
+		copy(dst[31:35], body[4:8])
+		copy(dst[35:37], body[10:12])
+		return nil
+	case proxyproto.TCPv6, proxyproto.UDPv6:
+		if len(body) < 36 {
+			return ErrBadHeader
+		}
+		copy(dst[1:17], body[0:16])
+		copy(dst[17:19], body[32:34])
+		copy(dst[19:35], body[16:32])
+		copy(dst[35:37], body[34:36])
+		return nil
+	default:
+		return fmt.Errorf("unsupported PROXY transport protocol 0x%02x", byte(tp))
+	}
+}
+
 // SignedHeaderBytes returns header (a complete PROXY v2 header as written)
 // with a version 1 signature TLV for payload appended, its length field
 // updated.
 func SignedHeaderBytes(header []byte, key []byte, payload []byte, now time.Time) ([]byte, error) {
-	h, err := proxyproto.Read(bufioReader(header))
-	if err != nil {
+	var hdrParts [37]byte
+	if err := packHeaderPartsFromBytes(&hdrParts, header); err != nil {
 		return nil, fmt.Errorf("parse own PROXY header: %w", err)
 	}
-	t, err := Sign(key, h, payload, now)
-	if err != nil {
-		return nil, err
-	}
-	return AppendTLV(header, t)
+	ts := uint64(now.Unix())
+	var sum [sha256.Size]byte
+	computeMACv1(&sum, nil, key, ts, &hdrParts, payload)
+	var v [signatureLen]byte
+	v[0] = signatureVersion
+	binary.BigEndian.PutUint64(v[1:9], ts)
+	copy(v[9:], sum[:])
+	return AppendTLV(header, proxyproto.TLV{Type: SignatureTLV, Value: v[:]})
 }
 
 // SignedHeaderBytesFrom is SignedHeaderBytes with a version 2 signature, for
 // the datagram with the ends ends, as its relay socket's header number
 // counter.
 func SignedHeaderBytesFrom(header []byte, key []byte, payload []byte, now time.Time, ends Ends, counter uint64) ([]byte, error) {
-	h, err := proxyproto.Read(bufioReader(header))
-	if err != nil {
+	if !ends.valid() {
+		return nil, ErrEndsUnknown
+	}
+	var hdrParts [37]byte
+	if err := packHeaderPartsFromBytes(&hdrParts, header); err != nil {
 		return nil, fmt.Errorf("parse own PROXY header: %w", err)
 	}
-	t, err := SignFrom(key, h, payload, now, ends, counter)
-	if err != nil {
-		return nil, err
-	}
-	return AppendTLV(header, t)
+	ts := uint64(now.Unix())
+	var sum [sha256.Size]byte
+	computeMACv2(&sum, nil, key, ts, counter, ends, &hdrParts, payload)
+	var v [signatureV2Len]byte
+	v[0] = signatureV2
+	binary.BigEndian.PutUint64(v[1:9], ts)
+	binary.BigEndian.PutUint64(v[9:17], counter)
+	copy(v[17:], sum[:])
+	return AppendTLV(header, proxyproto.TLV{Type: SignatureTLV, Value: v[:]})
 }
 
 // AppendTLV appends t to a complete PROXY v2 header and updates its length.
@@ -395,48 +530,76 @@ func AppendTLV(header []byte, t proxyproto.TLV) ([]byte, error) {
 	return out, nil
 }
 
-func signatureMAC(key []byte, h *proxyproto.Header, ts uint64, payload []byte) ([]byte, error) {
-	m := hmac.New(sha256.New, key)
+func computeMACv1(dst *[sha256.Size]byte, pool *sync.Pool, key []byte, ts uint64, hdrParts *[37]byte, payload []byte) {
+	if pool == nil {
+		pool = getHMACPool(key)
+	}
+	m := pool.Get().(hash.Hash)
+	m.Reset()
 	m.Write(signatureDomain)
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], ts)
-	m.Write(b[:])
-	if err := writeHeaderParts(m, h); err != nil {
+	var buf [8 + 37]byte
+	binary.BigEndian.PutUint64(buf[0:8], ts)
+	copy(buf[8:45], hdrParts[:])
+	m.Write(buf[:])
+	if len(payload) > 0 {
+		m.Write(payload)
+	}
+	m.Sum(dst[:0])
+	pool.Put(m)
+}
+
+func computeMACv2(dst *[sha256.Size]byte, pool *sync.Pool, key []byte, ts, counter uint64, ends Ends, hdrParts *[37]byte, payload []byte) {
+	if pool == nil {
+		pool = getHMACPool(key)
+	}
+	m := pool.Get().(hash.Hash)
+	m.Reset()
+	m.Write(signatureDomainV2)
+	var buf [8 + 8 + 18 + 18 + 37]byte
+	binary.BigEndian.PutUint64(buf[0:8], ts)
+	binary.BigEndian.PutUint64(buf[8:16], counter)
+	putEnd(buf[16:34], ends.Relay)
+	putEnd(buf[34:52], ends.Receiver)
+	copy(buf[52:89], hdrParts[:])
+	m.Write(buf[:])
+	if len(payload) > 0 {
+		m.Write(payload)
+	}
+	m.Sum(dst[:0])
+	pool.Put(m)
+}
+
+func putEnd(dst []byte, e netip.AddrPort) {
+	a := e.Addr().Unmap().As16()
+	copy(dst[0:16], a[:])
+	binary.BigEndian.PutUint16(dst[16:18], e.Port())
+}
+
+func signatureMAC(key []byte, h *proxyproto.Header, ts uint64, payload []byte) ([]byte, error) {
+	var hdrParts [37]byte
+	if err := packHeaderParts(&hdrParts, h); err != nil {
 		return nil, err
 	}
-	m.Write(payload)
-	return m.Sum(nil), nil
+	var sum [sha256.Size]byte
+	computeMACv1(&sum, nil, key, ts, &hdrParts, payload)
+	out := make([]byte, sha256.Size)
+	copy(out, sum[:])
+	return out, nil
 }
 
 func signatureMACv2(key []byte, h *proxyproto.Header, ts, counter uint64, ends Ends, payload []byte) ([]byte, error) {
-	m := hmac.New(sha256.New, key)
-	m.Write(signatureDomainV2)
-	var b [16 + 2 + 16 + 2]byte
-	binary.BigEndian.PutUint64(b[:8], ts)
-	m.Write(b[:8])
-	binary.BigEndian.PutUint64(b[:8], counter)
-	m.Write(b[:8])
-	m.Write(appendEnd(appendEnd(b[:0], ends.Relay), ends.Receiver))
-	if err := writeHeaderParts(m, h); err != nil {
+	var hdrParts [37]byte
+	if err := packHeaderParts(&hdrParts, h); err != nil {
 		return nil, err
 	}
-	m.Write(payload)
-	return m.Sum(nil), nil
+	var sum [sha256.Size]byte
+	computeMACv2(&sum, nil, key, ts, counter, ends, &hdrParts, payload)
+	out := make([]byte, sha256.Size)
+	copy(out, sum[:])
+	return out, nil
 }
 
-// appendEnd appends what a signature covers of one end: its address in 16
-// bytes (IPv4 in IPv4-mapped form, whichever form it came in; no zone) and
-// its port.
-func appendEnd(dst []byte, e netip.AddrPort) []byte {
-	a := e.Addr().Unmap().As16()
-	dst = append(dst, a[:]...)
-	return binary.BigEndian.AppendUint16(dst, e.Port())
-}
-
-// writeHeaderParts writes what a signature covers of h: the transport
-// protocol byte, the source address and port, the destination address and
-// port (16 bytes each address, IPv4 in IPv4-mapped form).
-func writeHeaderParts(m io.Writer, h *proxyproto.Header) error {
+func packHeaderParts(dst *[37]byte, h *proxyproto.Header) error {
 	srcIP, srcPort, err := addrParts(h.SourceAddr)
 	if err != nil {
 		return fmt.Errorf("source: %w", err)
@@ -445,15 +608,24 @@ func writeHeaderParts(m io.Writer, h *proxyproto.Header) error {
 	if err != nil {
 		return fmt.Errorf("destination: %w", err)
 	}
-	var b [2]byte
-	m.Write([]byte{byte(h.TransportProtocol)})
-	m.Write(srcIP)
-	binary.BigEndian.PutUint16(b[:], srcPort)
-	m.Write(b[:])
-	m.Write(dstIP)
-	binary.BigEndian.PutUint16(b[:], dstPort)
-	m.Write(b[:])
+	dst[0] = byte(h.TransportProtocol)
+	copy(dst[1:17], srcIP)
+	binary.BigEndian.PutUint16(dst[17:19], srcPort)
+	copy(dst[19:35], dstIP)
+	binary.BigEndian.PutUint16(dst[35:37], dstPort)
 	return nil
+}
+
+// writeHeaderParts writes what a signature covers of h: the transport
+// protocol byte, the source address and port, the destination address and
+// port (16 bytes each address, IPv4 in IPv4-mapped form).
+func writeHeaderParts(m io.Writer, h *proxyproto.Header) error {
+	var buf [37]byte
+	if err := packHeaderParts(&buf, h); err != nil {
+		return err
+	}
+	_, err := m.Write(buf[:])
+	return err
 }
 
 // NextCounter returns the counter of the next header a relay socket signs

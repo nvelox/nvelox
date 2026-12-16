@@ -25,3 +25,22 @@ Changes from v0.8.0:
   however long its lines (a line longer than the reader's 1 KiB buffer is
   read in parts); a larger head is answered 500. v0.8.0 refused any line
   over 1 KiB and set no limit on the head as a whole.
+- `fcgi.go`, `writePairs`: return `w.Close()`'s error instead of discarding
+  it so buffered `FCGI_PARAMS` flush/write failures are propagated.
+- `client.go`, `writeRequest`: bump the stdin and filter-data read buffers
+  from 1 KiB to 32 KiB and do not treat a `(0, nil)` `io.Reader` return as
+  EOF (truncating request bodies).
+- `client.go`, `Do` / `Close`: guard `client.closed` with a mutex and pass
+  the captured `*conn` into `writeRequest`/`readResponse` instead of setting
+  `c.conn = nil`, preventing data races and nil-pointer dereferences when
+  `Close()` runs concurrently with in-flight `Do()` goroutines.
+- `client.go`, `Do` / `writeResponse`: detect `*http.MaxBytesError` when
+  reading the request body and answer `413 Request Entity Too Large` instead
+  of piping the error string to stderr and returning 500.
+- `client.go`, `writeResponse`: match the CGI `Status` header
+  case-insensitively (`strings.EqualFold`) and strip RFC 9110 hop-by-hop
+  response headers (including headers listed in `Connection`) before copying
+  headers to the HTTP client.
+- `session.go`, `BasicParamsMap`: preserve bare IP `r.RemoteAddr` values
+  without a port in `REMOTE_ADDR`, and populate `REQUEST_SCHEME` as `"https"`
+  or `"http"` when `r.URL.Scheme` is empty on incoming `net/http` requests.

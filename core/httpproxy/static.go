@@ -2,7 +2,9 @@ package httpproxy
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -82,8 +84,8 @@ func (h *StaticHandler) Resolve(urlPath string, scripts bool) (staticFile, bool)
 		realRoot = cleanRoot
 	}
 	realPath, err := filepath.EvalSymlinks(fullPath)
-	if err != nil || !withinRoot(realRoot, realPath) {
-		return staticFile{}, false // symlink points outside document root
+	if err != nil || !withinRoot(realRoot, realPath) || hasResolvedDotfile(realRoot, realPath) {
+		return staticFile{}, false // symlink points outside document root or to a dotfile
 	}
 
 	if !info.IsDir() {
@@ -96,9 +98,12 @@ func (h *StaticHandler) Resolve(urlPath string, scripts bool) (staticFile, bool)
 
 	// Directory: the first index file that exists inside the root.
 	for _, idx := range h.index {
+		if hasDotfileSegment(idx) {
+			continue
+		}
 		indexPath := filepath.Join(fullPath, idx)
 		realIdx, err := filepath.EvalSymlinks(indexPath)
-		if err != nil || !withinRoot(realRoot, realIdx) {
+		if err != nil || !withinRoot(realRoot, realIdx) || hasResolvedDotfile(realRoot, realIdx) {
 			continue
 		}
 		fi, err := os.Stat(realIdx)
@@ -121,9 +126,24 @@ func (h *StaticHandler) Resolve(urlPath string, scripts bool) (staticFile, bool)
 // extension, application/octet-stream when the extension is unknown — never
 // from content sniffing, which would serve an uploaded .md / .log /
 // extension-less file that contains HTML as text/html.
+//
+// Uses http.ServeContent on the opened file rather than http.ServeFile so that
+// requests ending in "/index.html" (direct or via SPA try_files fallback) are
+// served as 200 OK without net/http's hardcoded 301 "./" redirect.
 func (h *StaticHandler) Serve(w http.ResponseWriter, r *http.Request, f staticFile) {
 	if f.dir {
 		h.serveListing(w, r, f)
+		return
+	}
+	file, err := os.Open(f.path)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
 	ctype := mime.TypeByExtension(filepath.Ext(f.path))
@@ -131,7 +151,7 @@ func (h *StaticHandler) Serve(w http.ResponseWriter, r *http.Request, f staticFi
 		ctype = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", ctype)
-	http.ServeFile(w, r, f.path)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 
 // ServeFile tries to serve a static file. Returns true if served, false if not
@@ -203,6 +223,18 @@ func hasDotfileSegment(p string) bool {
 	return false
 }
 
+// hasResolvedDotfile reports whether the symlink-resolved path realPath lies
+// beneath any dotfile segment relative to realRoot (e.g. a symlink pointing to
+// ".env" or ".git/config"). Checking the relative path avoids false positives
+// when realRoot itself is inside a dot-prefixed parent directory.
+func hasResolvedDotfile(realRoot, realPath string) bool {
+	rel, err := filepath.Rel(realRoot, realPath)
+	if err != nil {
+		return true
+	}
+	return hasDotfileSegment(filepath.ToSlash(rel))
+}
+
 // TryFiles implements nginx-style try_files logic.
 // Supported variables in file patterns:
 //
@@ -219,34 +251,75 @@ func hasDotfileSegment(p string) bool {
 // redirect, splitting path and query itself), or "" when no fallback is
 // configured.
 func TryFiles(root string, r *http.Request, files []string, fallback string) (target string, isFallback bool) {
+	return tryFilesWithIndex(root, nil, true, r, files, fallback)
+}
+
+// tryFilesWithIndex implements TryFiles with configured directory index names,
+// dotfile and symlink containment checks, and optional script exclusion.
+func tryFilesWithIndex(root string, index []string, scripts bool, r *http.Request, files []string, fallback string) (target string, isFallback bool) {
 	uri := r.URL.Path
 	args := r.URL.RawQuery
 	isArgs := ""
 	if args != "" {
 		isArgs = "?"
 	}
+	if len(index) == 0 {
+		index = []string{"index.html"}
+	}
 
 	cleanRoot := filepath.Clean(root)
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		realRoot = cleanRoot
+	}
+
 	for _, pattern := range files {
 		resolved, _, _ := strings.Cut(expandTryFileVars(pattern, uri, isArgs, args), "?")
+		reqPath := path.Clean("/" + resolved)
+		if hasDotfileSegment(reqPath) {
+			continue
+		}
 
 		// Rooted before cleaning, so a candidate can never leave root.
-		fullPath := filepath.Join(cleanRoot, filepath.FromSlash(path.Clean("/"+resolved)))
+		fullPath := filepath.Join(cleanRoot, filepath.FromSlash(reqPath))
 		if !withinRoot(cleanRoot, fullPath) {
 			continue
 		}
 
-		info, err := os.Stat(fullPath)
+		realPath, err := filepath.EvalSymlinks(fullPath)
+		if err != nil || !withinRoot(realRoot, realPath) || hasResolvedDotfile(realRoot, realPath) {
+			continue
+		}
+
+		info, err := os.Stat(realPath)
 		if err != nil {
 			continue
 		}
 
 		if info.IsDir() {
-			// Try index files in directory
-			indexPath := filepath.Join(fullPath, "index.html")
-			if _, err := os.Stat(indexPath); err == nil {
+			// Try configured index files in directory with full containment checks.
+			for _, idx := range index {
+				if hasDotfileSegment(idx) {
+					continue
+				}
+				indexPath := filepath.Join(fullPath, idx)
+				realIdx, err := filepath.EvalSymlinks(indexPath)
+				if err != nil || !withinRoot(realRoot, realIdx) || hasResolvedDotfile(realRoot, realIdx) {
+					continue
+				}
+				fi, err := os.Stat(realIdx)
+				if err != nil || fi.IsDir() {
+					continue
+				}
+				if !scripts && (isScriptFile(indexPath) || isScriptFile(realIdx)) {
+					continue
+				}
 				return resolved, false
 			}
+			continue
+		}
+
+		if !scripts && (isScriptFile(fullPath) || isScriptFile(realPath)) {
 			continue
 		}
 
@@ -261,11 +334,11 @@ func TryFiles(root string, r *http.Request, files []string, fallback string) (ta
 }
 
 func expandTryFileVars(pattern, uri, isArgs, args string) string {
-	result := pattern
-	result = strings.ReplaceAll(result, "$uri", uri)
-	result = strings.ReplaceAll(result, "$is_args", isArgs)
-	result = strings.ReplaceAll(result, "$args", args)
-	return result
+	return strings.NewReplacer(
+		"$uri", uri,
+		"$is_args", isArgs,
+		"$args", args,
+	).Replace(pattern)
 }
 
 // SetExpires sets Cache-Control and Expires headers based on the expires config value.
@@ -372,56 +445,74 @@ func (e *expiresWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(e.ResponseWriter).Hijack()
 }
 
+// ReadFrom preserves the server's sendfile path when serving static files.
+func (e *expiresWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !e.wroteHeader {
+		e.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := e.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	return io.Copy(struct{ io.Writer }{e.ResponseWriter}, src)
+}
+
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (e *expiresWriter) Unwrap() http.ResponseWriter { return e.ResponseWriter }
 
-// parseExpiresDuration parses "1y", "30d", etc. into time.Duration.
+// parseExpiresDuration parses "1y", "30d", "3600s", etc. into time.Duration.
 // time.Duration is nanoseconds int64 — "292y" already overflows. Guard
-// against attacker-supplied configs like "9999y" by capping at ~100 years
-// which is already well beyond any reasonable cache lifetime and leaves
-// plenty of headroom below math.MaxInt64.
+// against attacker-supplied configs like "9999y" by clamping the total duration
+// at 100 years (100 * 365 * 24h), safely below math.MaxInt64.
 func parseExpiresDuration(s string) time.Duration {
 	s = strings.TrimSpace(s)
 	if len(s) < 2 {
 		return 0
 	}
 
+	const maxDuration = 100 * 365 * 24 * time.Hour
+
 	unit := s[len(s)-1]
 	numStr := s[:len(s)-1]
-	num, err := strconv.Atoi(numStr)
+	num, err := strconv.ParseInt(numStr, 10, 64)
 	if err != nil {
-		// Try Go duration format
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(numStr, "-") {
+			switch unit {
+			case 'y', 'd', 'h', 'm', 's':
+				return maxDuration
+			}
+		}
+		// Try Go duration format (e.g. "1h30m")
 		d, err := time.ParseDuration(s)
-		if err != nil {
+		if err != nil || d < 0 {
 			return 0
+		}
+		if d > maxDuration {
+			return maxDuration
 		}
 		return d
 	}
-	if num < 0 {
+	if num <= 0 {
 		return 0
 	}
 
-	// 100 years in nanoseconds = ~3.15e18, safely under MaxInt64 (~9.2e18).
-	// Anything past this is either a typo or a hostile config — clamp so we
-	// never produce a negative Duration via overflow, which would disable
-	// Cache-Control entirely in SetExpires.
-	const maxYears = 100
-	if num > maxYears {
-		num = maxYears
-	}
-
+	var mult time.Duration
 	switch unit {
 	case 'y':
-		return time.Duration(num) * 365 * 24 * time.Hour
+		mult = 365 * 24 * time.Hour
 	case 'd':
-		return time.Duration(num) * 24 * time.Hour
+		mult = 24 * time.Hour
 	case 'h':
-		return time.Duration(num) * time.Hour
+		mult = time.Hour
 	case 'm':
-		return time.Duration(num) * time.Minute
+		mult = time.Minute
 	case 's':
-		return time.Duration(num) * time.Second
+		mult = time.Second
 	default:
 		return 0
 	}
+
+	if num > int64(maxDuration/mult) {
+		return maxDuration
+	}
+	return time.Duration(num) * mult
 }

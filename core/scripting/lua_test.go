@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"nvelox/core/logging"
@@ -255,5 +256,143 @@ func TestStringRepCap_WithSeparator(t *testing.T) {
 	expected := "abc---abc---abc---abc---abc---abc---abc---abc---abc---abc"
 	if r.Header.Get("X-Out") != expected {
 		t.Errorf("unexpected output: %q", r.Header.Get("X-Out"))
+	}
+}
+
+func TestSandbox_DangerousGlobalsStripped(t *testing.T) {
+	tmpDir := t.TempDir()
+	script := filepath.Join(tmpDir, "check_globals.lua")
+	os.WriteFile(script, []byte(`
+		local forbidden = {
+			"loadstring", "collectgarbage", "getmetatable", "setmetatable",
+			"getfenv", "setfenv", "newproxy", "print", "_printregs",
+			"module", "require", "dofile", "loadfile", "load",
+			"rawget", "rawset", "rawequal", "os", "io", "debug", "package", "coroutine"
+		}
+		for _, name in ipairs(forbidden) do
+			if _G[name] ~= nil then
+				error("forbidden global present: " .. name)
+			end
+		end
+		if string.dump ~= nil then
+			error("string.dump must be removed")
+		end
+		-- Verify safe stdlib functions still work.
+		assert(type(string.upper("ok")) == "string")
+		assert(math.abs(-5) == 5)
+		local tbl = {"a", "b"}
+		assert(table.concat(tbl, "-") == "a-b")
+	`), 0644)
+
+	pool := NewLuaPool()
+	r := httptest.NewRequest("GET", "/", nil)
+	if err := RunRequestScript(pool, script, &RequestContext{Request: r}); err != nil {
+		t.Fatalf("sandbox check failed: %v", err)
+	}
+}
+
+func TestStringRep_OverflowAndEmptyFastPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	pool := NewLuaPool()
+
+	// Huge multiplier that would wrap int64 if multiplied directly.
+	overflow := filepath.Join(tmpDir, "overflow.lua")
+	os.WriteFile(overflow, []byte(`local x = string.rep("AB", 4611686018427387904)`), 0644)
+	if err := RunRequestScript(pool, overflow, &RequestContext{Request: httptest.NewRequest("GET", "/", nil)}); err == nil {
+		t.Error("expected error for int64-overflow string.rep")
+	}
+
+	hugeSep := filepath.Join(tmpDir, "sep_overflow.lua")
+	os.WriteFile(hugeSep, []byte(`local x = string.rep("", 10000000, "XXXX")`), 0644)
+	if err := RunRequestScript(pool, hugeSep, &RequestContext{Request: httptest.NewRequest("GET", "/", nil)}); err == nil {
+		t.Error("expected error for separator overflow string.rep")
+	}
+
+	// Empty string + empty separator with huge n must return "" immediately without spinning.
+	emptyFast := filepath.Join(tmpDir, "empty_fast.lua")
+	os.WriteFile(emptyFast, []byte(`
+		local x = string.rep("", 1e15)
+		nvelox.set_header("X-Empty", tostring(#x))
+	`), 0644)
+	r := httptest.NewRequest("GET", "/", nil)
+	if err := RunRequestScript(pool, emptyFast, &RequestContext{Request: r}); err != nil {
+		t.Fatalf("empty string.rep failed: %v", err)
+	}
+	if r.Header.Get("X-Empty") != "0" {
+		t.Errorf("expected X-Empty=0, got %q", r.Header.Get("X-Empty"))
+	}
+}
+
+func TestSandbox_NoCrossRequestStateLeakageAndBytecodeCached(t *testing.T) {
+	tmpDir := t.TempDir()
+	pool := NewLuaPool()
+
+	dirty := filepath.Join(tmpDir, "dirty.lua")
+	os.WriteFile(dirty, []byte(`
+		leaked_global = "secret-from-req-1"
+		string.upper = nil
+		error("boom")
+	`), 0644)
+	if err := RunRequestScript(pool, dirty, &RequestContext{Request: httptest.NewRequest("GET", "/", nil)}); err == nil {
+		t.Fatal("expected error from dirty script")
+	}
+
+	clean := filepath.Join(tmpDir, "clean.lua")
+	os.WriteFile(clean, []byte(`
+		assert(leaked_global == nil, "global leaked across requests!")
+		assert(string.upper("ok") == "OK", "string.upper mutation leaked!")
+		nvelox.set_header("X-Clean", "yes")
+	`), 0644)
+	if err := pool.LoadScript(clean); err != nil {
+		t.Fatalf("LoadScript: %v", err)
+	}
+	// Remove source file from disk to prove execution uses cached FunctionProto.
+	if err := os.Remove(clean); err != nil {
+		t.Fatal(err)
+	}
+
+	r := httptest.NewRequest("GET", "/", nil)
+	if err := RunRequestScript(pool, clean, &RequestContext{Request: r}); err != nil {
+		t.Fatalf("cached script failed: %v", err)
+	}
+	if r.Header.Get("X-Clean") != "yes" {
+		t.Errorf("expected X-Clean=yes, got %q", r.Header.Get("X-Clean"))
+	}
+}
+
+func TestRunRequestScript_SetPathClearsRawPathAndLogSanitized(t *testing.T) {
+	tmpDir := t.TempDir()
+	errLog := filepath.Join(tmpDir, "err.log")
+	if err := logging.Init("info", "", errLog); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logging.Init("debug", "", "") })
+
+	script := filepath.Join(tmpDir, "path_log.lua")
+	os.WriteFile(script, []byte(`
+		nvelox.set_path("/clean")
+		nvelox.log("line1\nFORGED")
+	`), 0644)
+
+	pool := NewLuaPool()
+	r := httptest.NewRequest("GET", "/orig%2Fencoded", nil)
+	r.URL.RawPath = "/orig%2Fencoded"
+	if err := RunRequestScript(pool, script, &RequestContext{Request: r}); err != nil {
+		t.Fatalf("script error: %v", err)
+	}
+	if r.URL.Path != "/clean" || r.URL.RawPath != "" {
+		t.Errorf("expected Path=/clean and RawPath=\"\", got Path=%q RawPath=%q", r.URL.Path, r.URL.RawPath)
+	}
+
+	data, err := os.ReadFile(errLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(data)
+	if strings.Contains(content, "\nFORGED") {
+		t.Errorf("nvelox.log allowed newline injection: %q", content)
+	}
+	if !strings.Contains(content, `line1\nFORGED`) {
+		t.Errorf("expected escaped newline in log output: %q", content)
 	}
 }

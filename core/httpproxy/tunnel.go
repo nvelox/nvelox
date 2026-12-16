@@ -27,8 +27,9 @@ type tunnelConn struct {
 	net.Conn
 	set     *tunnelSet
 	cancel  context.CancelFunc
+	started time.Time    // monotonic origin for last (immune to wall-clock jumps)
 	idle    atomic.Int64 // the idle period (a reload can change it)
-	last    atomic.Int64 // UnixNano of the last byte in either direction
+	last    atomic.Int64 // monotonic elapsed nanoseconds since started of last byte
 	written atomic.Int64 // bytes written to the client
 
 	// adm is what the tunnel was admitted with (nil: nothing a reload can
@@ -176,12 +177,12 @@ func (s *HTTPServer) setTunnelSet(ts *tunnelSet, gen uint64) {
 // re-checked against the current sites.
 func (s *HTTPServer) trackTunnel(c net.Conn, cancel context.CancelFunc, adm *tunnelAdmission, client net.IP) *tunnelConn {
 	set, gen := s.tunnelSet()
-	t := &tunnelConn{Conn: c, set: set, cancel: cancel, adm: adm, gen: gen}
+	t := &tunnelConn{Conn: c, set: set, cancel: cancel, started: time.Now(), adm: adm, gen: gen}
 	t.idle.Store(int64(s.tunnelIdleTimeout()))
 	if client != nil {
 		t.client.Store(&client)
 	}
-	t.last.Store(time.Now().UnixNano())
+	t.last.Store(0)
 	ok, stale := t.set.add(t)
 	if !ok {
 		_ = t.Close()
@@ -207,7 +208,7 @@ func (s *HTTPServer) trackTunnel(c net.Conn, cancel context.CancelFunc, adm *tun
 func (t *tunnelConn) Read(b []byte) (int, error) {
 	n, err := t.Conn.Read(b)
 	if n > 0 {
-		t.last.Store(time.Now().UnixNano())
+		t.last.Store(int64(time.Since(t.started)))
 	}
 	return n, err
 }
@@ -215,7 +216,7 @@ func (t *tunnelConn) Read(b []byte) (int, error) {
 func (t *tunnelConn) Write(b []byte) (int, error) {
 	n, err := t.Conn.Write(b)
 	if n > 0 {
-		t.last.Store(time.Now().UnixNano())
+		t.last.Store(int64(time.Since(t.started)))
 		t.written.Add(int64(n))
 	}
 	return n, err
@@ -242,7 +243,7 @@ func (t *tunnelConn) Close() error {
 // if no byte moved for the idle period, else waits for the rest of it.
 func (t *tunnelConn) checkIdle() {
 	idle := time.Duration(t.idle.Load())
-	idleFor := time.Since(time.Unix(0, t.last.Load()))
+	idleFor := time.Since(t.started) - time.Duration(t.last.Load())
 	if idleFor >= idle {
 		logging.Info("[WS] closing tunnel %s idle for %v", t.Conn.RemoteAddr(), idleFor.Round(time.Millisecond))
 		_ = t.Close()
@@ -266,5 +267,6 @@ func (t *tunnelConn) setIdle(d time.Duration) {
 	if t.closed || t.timer == nil {
 		return
 	}
-	t.timer.Reset(max(0, d-time.Since(time.Unix(0, t.last.Load()))))
+	idleFor := time.Since(t.started) - time.Duration(t.last.Load())
+	t.timer.Reset(max(0, d-idleFor))
 }

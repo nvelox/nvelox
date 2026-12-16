@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -45,52 +47,80 @@ func TestIPRateLimiter_DifferentIPs(t *testing.T) {
 	}
 }
 
-// TestEvictUnsafe_PrefersOldest verifies the cap-hit eviction removes the
-// oldest entries (by lastTime), not random ones. A bot-farm attacker with
-// many IPs must not be able to evict legitimate users' token buckets,
-// which would reset their rate limits on demand.
-func TestEvictUnsafe_PrefersOldest(t *testing.T) {
+// TestEvictOldestLocked_PrefersOldest verifies the O(1) LRU eviction removes
+// the least-recently-used entries first, and that hitting an older entry
+// promotes it to the tail so it survives eviction.
+func TestEvictOldestLocked_PrefersOldest(t *testing.T) {
 	rl := NewIPRateLimiter(1, 1)
 	defer rl.Stop()
 
+	s := &rl.shards[0]
 	base := time.Now()
-	rl.mu.Lock()
+	s.mu.Lock()
 	for i, ip := range []string{"old1", "old2", "new1", "new2", "new3"} {
-		rl.ips[ip] = &ipEntry{
+		e := &ipEntry{
+			ip:       ip,
 			tokens:   1.0,
 			lastTime: base.Add(time.Duration(i) * time.Second),
 		}
+		s.ips[ip] = e
+		s.pushBackLocked(e)
 	}
-	// Evict 40% (2 out of 5) to exercise the oldest-first logic deterministically.
-	// evictUnsafe always picks len/10 but min 1; force the path with a manual call
-	// using the private helper to prove ordering.
-	entries := make(map[string]bool)
-	for k := range rl.ips {
-		entries[k] = true
-	}
-	rl.mu.Unlock()
+	// Promote old1 as if it was just hit: now old2 and new1 are oldest.
+	s.moveToBackLocked(s.ips["old1"])
+	s.evictOldestLocked(2)
 
-	// Shrink len/10 calculation by seeding more entries so 10% == 2.
-	rl.mu.Lock()
-	for i := 0; i < 15; i++ {
-		ip := "pad" + time.Duration(i).String()
-		rl.ips[ip] = &ipEntry{
-			tokens:   1.0,
-			lastTime: base.Add(1 * time.Hour), // padding is newer than our old1/old2
+	_, hasOld1 := s.ips["old1"]
+	_, hasOld2 := s.ips["old2"]
+	_, hasNew1 := s.ips["new1"]
+	_, hasNew2 := s.ips["new2"]
+	s.mu.Unlock()
+
+	if !hasOld1 {
+		t.Error("recently-promoted entry (old1) must survive eviction")
+	}
+	if hasOld2 || hasNew1 {
+		t.Error("least-recently-used entries (old2, new1) must be evicted first")
+	}
+	if !hasNew2 {
+		t.Error("newer entry (new2) must survive eviction")
+	}
+}
+
+func TestIPRateLimiter_ShardedConcurrentAndEvict(t *testing.T) {
+	rl := NewIPRateLimiter(100, 5)
+	defer func() {
+		rl.Stop()
+		rl.Stop() // double Stop must not panic
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				ip := fmt.Sprintf("10.%d.%d.%d:1234", id, i/10, i%10)
+				_ = rl.Allow(ip)
+				if i%50 == 0 {
+					rl.evict()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify entries spread across multiple shards.
+	nonEmptyShards := 0
+	for i := range rl.shards {
+		rl.shards[i].mu.Lock()
+		if len(rl.shards[i].ips) > 0 {
+			nonEmptyShards++
 		}
+		rl.shards[i].mu.Unlock()
 	}
-	rl.evictUnsafe()
-	// After evictUnsafe, 10% of 20 = 2 entries removed — must be old1,old2.
-	_, hasOld1 := rl.ips["old1"]
-	_, hasOld2 := rl.ips["old2"]
-	_, hasNew1 := rl.ips["new1"]
-	rl.mu.Unlock()
-
-	if hasOld1 || hasOld2 {
-		t.Error("oldest entries (old1, old2) must be evicted first")
-	}
-	if !hasNew1 {
-		t.Error("newer entry (new1) must survive the eviction")
+	if nonEmptyShards < 16 {
+		t.Errorf("expected entries spread across many shards, only %d non-empty", nonEmptyShards)
 	}
 }
 

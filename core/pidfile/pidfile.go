@@ -41,29 +41,24 @@ var errNotOurs = errors.New("the file at the path is not the one nvelox wrote (i
 func Write(path string) (remove func(), err error) {
 	pid := os.Getpid()
 	dir := filepath.Dir(path)
-	// O_EXCL: the temporary name must not exist, whether as a file or as a
-	// link, so nothing is ever written through a path someone else made.
-	tmp := filepath.Join(dir, fmt.Sprintf(".%s.%d.tmp", filepath.Base(path), pid))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if errors.Is(err, os.ErrExist) {
-		// Left behind by an earlier process that had this ID and died
-		// between the write and the rename (or a link someone planted:
-		// removing a link removes the link, not what it points to).
-		if rmErr := os.Remove(tmp); rmErr != nil {
-			return nil, rmErr
-		}
-		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	}
+	// os.CreateTemp creates a unique file with O_CREATE|O_EXCL and a random
+	// suffix in dir, so nothing is ever written through a predictable name or
+	// pre-planted symlink.
+	f, err := os.CreateTemp(dir, fmt.Sprintf(".%s.*.tmp", filepath.Base(path)))
 	if err != nil {
 		return nil, err
 	}
+	tmp := f.Name()
 	content := strconv.Itoa(pid) + "\n"
-	// The mode the file is created with is cut by the umask; a pid file is
+	// The mode the file is created with is 0600 (CreateTemp); a pid file is
 	// for others to read. It is set on the open file: by its name it could
 	// already be a link to another file.
 	werr := f.Chmod(0o644)
 	if werr == nil {
 		_, werr = f.WriteString(content)
+	}
+	if werr == nil {
+		werr = f.Sync()
 	}
 	var written os.FileInfo
 	if werr == nil {

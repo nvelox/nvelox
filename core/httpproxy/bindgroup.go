@@ -60,6 +60,11 @@ type BindGroup struct {
 	// ReloadCerts swaps without disturbing in-flight handshakes.
 	tlsState atomic.Pointer[tlsState]
 
+	// caEpoch is bumped whenever client_auth policies or client CA bundles may
+	// have changed (buildTLSConfig, ReplaceSites, ReloadCerts), invalidating
+	// per-connection mTLS verification caches on live H1/H2/H3 connections.
+	caEpoch atomic.Uint64
+
 	// tlsBase is the group's shared server tls.Config (set by
 	// buildTLSConfig). Sites with client_auth get a clone of it carrying
 	// their client-certificate policy, chosen per handshake by SNI.
@@ -98,10 +103,11 @@ func (g *BindGroup) BoundAddr() net.Addr { return g.bound }
 // Pre-computed exact / wildcard / default lookup tables so pickSite is one
 // map probe in the common case.
 type siteSet struct {
-	all         []*HTTPServer          // for iteration (cert reload etc.)
-	exact       map[string]*HTTPServer // lowercased exact server_name → site
-	wildcard    []*HTTPServer          // sites with leftmost-wildcard names
-	defaultSite *HTTPServer            // explicit default_server, else first site
+	all             []*HTTPServer                    // for iteration (cert reload etc.)
+	exact           map[string]*HTTPServer           // lowercased exact server_name → site
+	wildcard        []*HTTPServer                    // sites with leftmost-wildcard names
+	wildcardEntries []tlsutil.SiteEntry[*HTTPServer] // pre-built for tlsutil.MatchSite
+	defaultSite     *HTTPServer                      // explicit default_server, else first site
 }
 
 // tlsState is the immutable snapshot of every site's loaded cert for
@@ -110,7 +116,34 @@ type siteSet struct {
 // completes, then it's GC'd.
 type tlsState struct {
 	certs       []siteCert
+	exact       map[string]*siteCert           // lowercased exact server_name → siteCert
+	certEntries []tlsutil.SiteEntry[*siteCert] // pre-built for wildcard tlsutil.MatchSite
 	defaultCert *siteCert
+}
+
+// mtlsConnCache caches the last successful client-certificate verification on
+// a persistent H1/H2/H3 connection so steady-state requests avoid full X.509
+// chain verification, while CA rotation (caEpoch / caPool change) or cert
+// expiration (notBefore/notAfter) revokes the connection immediately.
+type mtlsConnCache struct {
+	mu        sync.Mutex
+	valid     bool
+	epoch     uint64
+	caPool    *x509.CertPool
+	leaf      *x509.Certificate
+	notBefore time.Time
+	notAfter  time.Time
+}
+
+type mtlsCacheKey struct{}
+
+func withMTLSCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mtlsCacheKey{}, &mtlsConnCache{})
+}
+
+func mtlsCacheOf(ctx context.Context) *mtlsConnCache {
+	mc, _ := ctx.Value(mtlsCacheKey{}).(*mtlsConnCache)
+	return mc
 }
 
 // Addr returns the bind address the group is listening on. Used by
@@ -175,14 +208,23 @@ func buildSiteSet(all []*HTTPServer) *siteSet {
 		exact: make(map[string]*HTTPServer),
 	}
 	for _, s := range all {
+		hasWildcard := false
 		for _, name := range s.Listener.ServerNames {
-			ln := strings.ToLower(name)
+			ln := strings.ToLower(strings.TrimSuffix(name, "."))
 			if strings.HasPrefix(ln, "*.") {
-				ss.wildcard = append(ss.wildcard, s)
-				break // wildcard candidate; matched by tlsutil.MatchSite
-			} else {
-				ss.exact[ln] = s
+				hasWildcard = true
+			} else if ln != "" {
+				if _, exists := ss.exact[ln]; !exists {
+					ss.exact[ln] = s
+				}
 			}
+		}
+		if hasWildcard {
+			ss.wildcard = append(ss.wildcard, s)
+			ss.wildcardEntries = append(ss.wildcardEntries, tlsutil.SiteEntry[*HTTPServer]{
+				Patterns: s.Listener.ServerNames,
+				Payload:  s,
+			})
 		}
 		if s.Listener.DefaultServer {
 			ss.defaultSite = s
@@ -264,14 +306,13 @@ func (g *BindGroup) siteForHost(ss *siteSet, host string) *HTTPServer {
 	if len(ss.all) == 1 {
 		return ss.all[0]
 	}
-	// Strip port if present. IPv6 literals are bracketed; SplitHostPort
-	// handles both.
-	if i := strings.LastIndex(host, ":"); i != -1 {
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		} else if !strings.Contains(host[:i], "]") {
-			host = host[:i]
+	// Strip port if present without corrupting portless bracketed IPv6 literals.
+	if strings.HasPrefix(host, "[") {
+		if end := strings.IndexByte(host, ']'); end != -1 {
+			host = host[1:end]
 		}
+	} else if idx := strings.LastIndexByte(host, ':'); idx != -1 && strings.IndexByte(host, ':') == idx {
+		host = host[:idx]
 	}
 	return g.pickSite(ss, host)
 }
@@ -283,7 +324,8 @@ func (g *BindGroup) siteForHost(ss *siteSet, host string) *HTTPServer {
 // that same site — otherwise a client could handshake as a site without
 // client_auth and then ask for the mTLS site by Host (answered 421 Misdirected
 // Request, which tells a browser to retry on a new connection). For
-// "require" the connection must also carry a verified client certificate.
+// "require" the connection must also carry a verified client certificate that
+// is still valid against the site's current CA pool and validity window.
 func (g *BindGroup) clientAuthOK(ss *siteSet, site *HTTPServer, r *http.Request) bool {
 	ca, configured := g.clientAuthOf(site)
 	if configured && ca == nil {
@@ -296,8 +338,71 @@ func (g *BindGroup) clientAuthOK(ss *siteSet, site *HTTPServer, r *http.Request)
 	if g.pickSite(ss, r.TLS.ServerName) != site {
 		return false
 	}
-	if ca.Requires() && len(r.TLS.VerifiedChains) == 0 {
+	if ca.Requires() && (len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0) {
 		return false
+	}
+	return g.clientCertValid(ca, r)
+}
+
+// clientCertValid verifies that r's client certificate is still valid against
+// ca's current CA pool and within its validity window. Uses the per-connection
+// mtlsConnCache (keyed by caEpoch, ca.CAs pointer, leaf cert, and chain
+// NotBefore/NotAfter) so steady-state requests on persistent H1/H2/H3
+// connections skip full X.509 verification while CA rotation or cert expiry
+// takes effect immediately.
+func (g *BindGroup) clientCertValid(ca *tlsutil.ClientAuth, r *http.Request) bool {
+	cs := r.TLS
+	if ca == nil || ca.CAs == nil || cs == nil || len(cs.PeerCertificates) == 0 {
+		return true
+	}
+	if ca.Mode != tls.VerifyClientCertIfGiven && ca.Mode != tls.RequireAndVerifyClientCert {
+		return true
+	}
+	leaf := cs.PeerCertificates[0]
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return false
+	}
+	epoch := g.caEpoch.Load()
+	mc := mtlsCacheOf(r.Context())
+	if mc != nil {
+		mc.mu.Lock()
+		if mc.valid && mc.epoch == epoch && mc.caPool == ca.CAs && mc.leaf == leaf &&
+			!now.Before(mc.notBefore) && now.Before(mc.notAfter) {
+			mc.mu.Unlock()
+			return true
+		}
+		mc.mu.Unlock()
+	}
+	chains, ok := verifyClientCert(ca, cs)
+	if !ok {
+		if mc != nil {
+			mc.mu.Lock()
+			mc.valid = false
+			mc.mu.Unlock()
+		}
+		return false
+	}
+	if mc != nil {
+		notBefore, notAfter := leaf.NotBefore, leaf.NotAfter
+		if len(chains) > 0 {
+			for _, cert := range chains[0] {
+				if cert.NotBefore.After(notBefore) {
+					notBefore = cert.NotBefore
+				}
+				if cert.NotAfter.Before(notAfter) {
+					notAfter = cert.NotAfter
+				}
+			}
+		}
+		mc.mu.Lock()
+		mc.valid = true
+		mc.epoch = epoch
+		mc.caPool = ca.CAs
+		mc.leaf = leaf
+		mc.notBefore = notBefore
+		mc.notAfter = notAfter
+		mc.mu.Unlock()
 	}
 	return true
 }
@@ -322,19 +427,27 @@ func (g *BindGroup) clientAuthOf(site *HTTPServer) (ca *tlsutil.ClientAuth, conf
 // the policy verifies no certificate or the connection presented none
 // (clientAuthOK decides whether one is required).
 func clientCertCurrent(ca *tlsutil.ClientAuth, cs *tls.ConnectionState) bool {
+	_, ok := verifyClientCert(ca, cs)
+	return ok
+}
+
+func verifyClientCert(ca *tlsutil.ClientAuth, cs *tls.ConnectionState) ([][]*x509.Certificate, bool) {
 	if ca == nil || ca.CAs == nil || cs == nil || len(cs.PeerCertificates) == 0 {
-		return true
+		return nil, true
 	}
 	if ca.Mode != tls.VerifyClientCertIfGiven && ca.Mode != tls.RequireAndVerifyClientCert {
-		return true
+		return nil, true
 	}
 	intermediates := x509.NewCertPool()
 	for _, c := range cs.PeerCertificates[1:] {
 		intermediates.AddCert(c)
 	}
-	_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: ca.CAs, Intermediates: intermediates,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
-	return err == nil
+	chains, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+		Roots:         ca.CAs,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	return chains, err == nil
 }
 
 // clientAuthConfigured reports whether a tls.client_auth value turns client
@@ -397,23 +510,24 @@ func (g *BindGroup) resolveHeaderAndIdleTimeouts() (readHeader, idle time.Durati
 // O(1) exact lookup, O(wildcards) fallback.
 func (g *BindGroup) pickSite(ss *siteSet, host string) *HTTPServer {
 	if host != "" {
-		if site, ok := ss.exact[strings.ToLower(host)]; ok {
+		norm := strings.ToLower(strings.TrimSuffix(host, "."))
+		if site, ok := ss.exact[norm]; ok {
 			return site
 		}
-		if len(ss.wildcard) > 0 {
-			entries := make([]tlsutil.SiteEntry[*HTTPServer], 0, len(ss.wildcard))
-			for _, s := range ss.wildcard {
-				entries = append(entries, tlsutil.SiteEntry[*HTTPServer]{
-					Patterns: s.Listener.ServerNames,
-					Payload:  s,
-				})
-			}
-			if site, ok := tlsutil.MatchSite(host, entries); ok {
+		if len(ss.wildcardEntries) > 0 {
+			if site, ok := tlsutil.MatchSite(norm, ss.wildcardEntries); ok {
 				return site
 			}
 		}
 	}
 	return ss.defaultSite
+}
+
+func altSvcForSite(s *HTTPServer) string {
+	if s.Listener == nil || !s.Listener.HTTP3 {
+		return ""
+	}
+	return fmt.Sprintf(`h3=":%d"; ma=86400`, s.Listener.Port)
 }
 
 // ReplaceSites atomically swaps the bind group's site list. Used by
@@ -442,10 +556,38 @@ func (g *BindGroup) pickSite(ss *siteSet, host string) *HTTPServer {
 // server_names or cert paths changed. Failures during cert load follow
 // the same partial-success policy as ReloadCerts (keep prev cert).
 func (g *BindGroup) ReplaceSites(newSites []*HTTPServer) error {
+	_, _, err := g.ReplaceSitesWithCerts(newSites)
+	return err
+}
+
+// ReplaceSitesWithCerts atomically swaps the site set and refreshes TLS
+// certificates once, returning the number of rotated certificates and any
+// missing-certificate error alongside a structural swap error.
+func (g *BindGroup) ReplaceSitesWithCerts(newSites []*HTTPServer) (rotated int, certErr error, err error) {
 	if len(newSites) == 0 {
-		return fmt.Errorf("bind group %s: ReplaceSites called with empty site list", g.addr)
+		return 0, nil, fmt.Errorf("bind group %s: ReplaceSites called with empty site list", g.addr)
 	}
 	oldSet := g.sites.Load()
+
+	// Preserve HTTP/3 Alt-Svc advertisement across SIGHUP reloads whenever
+	// HTTP/3 is running on this BindGroup. Written on newly-constructed sites
+	// before g.sites.Store so both net/http and the ngx fast path (fs.AltSvc)
+	// observe it without racing in-flight requests on kept sites.
+	if g.h3loops != nil || g.http3Server != nil {
+		var oldSites map[*HTTPServer]struct{}
+		if oldSet != nil {
+			oldSites = make(map[*HTTPServer]struct{}, len(oldSet.all))
+			for _, old := range oldSet.all {
+				oldSites[old] = struct{}{}
+			}
+		}
+		for _, s := range newSites {
+			if _, kept := oldSites[s]; !kept {
+				s.altSvcHeader = altSvcForSite(s)
+				s.fastCfg.Store(nil)
+			}
+		}
+	}
 
 	// Publish the new site set BEFORE closing dropped sites — in-flight
 	// requests should see the new set, and dropped sites' Close stops
@@ -455,17 +597,16 @@ func (g *BindGroup) ReplaceSites(newSites []*HTTPServer) error {
 		s.setTunnelSet(&g.tunnels, gen)
 	}
 	g.sites.Store(buildSiteSet(newSites))
+	g.caEpoch.Add(1)
 	g.warnH3RelayNeedsRestart()
 
 	// Primary tracks the first site; update so subsequent ReloadCerts
 	// / Stop pick up the right reference for shared-TLS-profile lookups.
 	g.primary = newSites[0]
 
-	// Refresh TLS state. Per-site failures keep previous cert. (A site
-	// that is left without a certificate is reported by the engine's
-	// reload, which reads the certificates once more.)
+	// Refresh TLS state once. Per-site failures keep previous cert.
 	if g.ServesTLS() {
-		_, _ = g.ReloadCerts()
+		rotated, certErr = g.ReloadCerts()
 	}
 
 	// Keep only the tunnels the new sites admit (after the cert refresh:
@@ -486,7 +627,7 @@ func (g *BindGroup) ReplaceSites(newSites []*HTTPServer) error {
 			}
 		}
 	}
-	return nil
+	return rotated, certErr, nil
 }
 
 // recheckTunnel closes tunnel t unless the group's current sites would admit
@@ -598,8 +739,8 @@ func (g *BindGroup) Start() error {
 		// field's first read in HTTPServer.ServeHTTP (race-detector clean).
 		var anyH3 bool
 		for _, s := range g.siteList() {
-			if s.Listener.HTTP3 {
-				s.altSvcHeader = fmt.Sprintf(`h3=":%d"; ma=86400`, s.Listener.Port)
+			if alt := altSvcForSite(s); alt != "" {
+				s.altSvcHeader = alt
 				anyH3 = true
 			}
 		}
@@ -685,7 +826,7 @@ func (g *BindGroup) Start() error {
 					// connection came through one.
 					cb := &clientBackends{live: func() (net.Addr, net.Addr) { return g.h3ClientAddr(c.RemoteAddr()), c.LocalAddr() }}
 					context.AfterFunc(c.Context(), cb.close)
-					return withClientBackends(ctx, cb)
+					return withMTLSCache(withClientBackends(ctx, cb))
 				},
 			}
 			go func() {
@@ -720,6 +861,7 @@ func (g *BindGroup) Start() error {
 		g.bound = ln.Addr()
 		if fastPathEnabled() {
 			if err := g.newFast(ln, readHeaderTO, idleTO); err != nil {
+				ln.Close()
 				return err
 			}
 			g.serveFast()
@@ -788,6 +930,7 @@ func (g *BindGroup) buildTLSConfig() (*tls.Config, error) {
 		return nil, err
 	}
 	g.tlsState.Store(state)
+	g.caEpoch.Add(1)
 	// Set Certificates to a single-element slice so callers/tooling that
 	// inspect c.Certificates see something sensible. The actual cert
 	// served at handshake time comes from GetCertificate.
@@ -865,7 +1008,41 @@ func (g *BindGroup) loadCertState() (*tlsState, error) {
 	if len(certs) == 0 {
 		return nil, fmt.Errorf("bind group %s: no TLS-enabled sites", g.addr)
 	}
-	return &tlsState{certs: certs, defaultCert: defaultCert}, nil
+	return buildTLSState(certs, defaultCert), nil
+}
+
+// buildTLSState pre-computes exact-name lookup and wildcard SiteEntry tables
+// once at cert load / reload so pickSiteCert performs zero allocations per
+// TLS handshake.
+func buildTLSState(certs []siteCert, defaultCert *siteCert) *tlsState {
+	exact := make(map[string]*siteCert, len(certs))
+	var certEntries []tlsutil.SiteEntry[*siteCert]
+	for i := range certs {
+		sc := &certs[i]
+		hasWildcard := false
+		for _, name := range sc.patterns {
+			ln := strings.ToLower(strings.TrimSuffix(name, "."))
+			if strings.HasPrefix(ln, "*.") {
+				hasWildcard = true
+			} else if ln != "" {
+				if _, exists := exact[ln]; !exists {
+					exact[ln] = sc
+				}
+			}
+		}
+		if hasWildcard {
+			certEntries = append(certEntries, tlsutil.SiteEntry[*siteCert]{
+				Patterns: sc.patterns,
+				Payload:  sc,
+			})
+		}
+	}
+	return &tlsState{
+		certs:       certs,
+		exact:       exact,
+		certEntries: certEntries,
+		defaultCert: defaultCert,
+	}
 }
 
 // ReloadCerts re-reads every site's TLS cert from disk and atomically
@@ -964,7 +1141,8 @@ func (g *BindGroup) ReloadCerts() (int, error) {
 		return 0, errors.Join(append(without, fmt.Errorf("bind group %s: no TLS-enabled sites after reload", g.addr))...)
 	}
 
-	g.tlsState.Store(&tlsState{certs: certs, defaultCert: defaultCert})
+	g.tlsState.Store(buildTLSState(certs, defaultCert))
+	g.caEpoch.Add(1)
 	return rotated, errors.Join(without...)
 }
 
@@ -1015,15 +1193,14 @@ func (g *BindGroup) pickSiteCert(sni string) *siteCert {
 	if sni == "" {
 		return state.defaultCert
 	}
-	entries := make([]tlsutil.SiteEntry[*siteCert], 0, len(state.certs))
-	for i := range state.certs {
-		entries = append(entries, tlsutil.SiteEntry[*siteCert]{
-			Patterns: state.certs[i].patterns,
-			Payload:  &state.certs[i],
-		})
-	}
-	if sc, ok := tlsutil.MatchSite(sni, entries); ok {
+	norm := strings.ToLower(strings.TrimSuffix(sni, "."))
+	if sc, ok := state.exact[norm]; ok {
 		return sc
+	}
+	if len(state.certEntries) > 0 {
+		if sc, ok := tlsutil.MatchSite(norm, state.certEntries); ok {
+			return sc
+		}
 	}
 	return state.defaultCert
 }

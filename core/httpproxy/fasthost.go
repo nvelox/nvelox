@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -170,7 +171,11 @@ func (g *BindGroup) anyClientAuth() bool {
 // it. They name the client's address as it is when they are opened.
 func (h fastHost) ConnContext(ctx context.Context, addrs func() (client, local net.Addr)) (context.Context, func()) {
 	cb := &clientBackends{live: addrs}
-	return withClientBackends(ctx, cb), cb.closeFromLoop
+	ctx = withClientBackends(ctx, cb)
+	if h.g.protocol == "https" || h.g.ServesTLS() {
+		ctx = withMTLSCache(ctx)
+	}
+	return ctx, cb.closeFromLoop
 }
 
 // Trusted: a relay the group's listener trusts (accept_proxy_from) sends a
@@ -379,8 +384,20 @@ func (s *HTTPServer) fastBackend(name string) *web.Backend {
 // request from the live fields.
 func (s *HTTPServer) fastIneligible() bool {
 	l := s.Listener
-	return s.ResponseCache != nil || l == nil || l.Compression.Enabled ||
-		l.ClientAuth != nil || (l.TLS != nil && clientAuthConfigured(l.TLS.ClientAuth))
+	if s.ResponseCache != nil || l == nil || l.Compression.Enabled ||
+		l.ClientAuth != nil || (l.TLS != nil && clientAuthConfigured(l.TLS.ClientAuth)) {
+		return true
+	}
+	// ngx's web.Request does not expose Host through Get("Host"), whereas
+	// acl.Engine.DecideClientIP matches Host rules against r.Host on net/http.
+	for i := range l.ACL {
+		for k := range l.ACL[i].Match.Headers {
+			if strings.EqualFold(k, "Host") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // admit is the gates of ServeHTTP that come before a request is proxied,
@@ -411,6 +428,9 @@ func (s *HTTPServer) admit(r *web.Request) int {
 // clientStatusIP is clientStatus for a parsed client address.
 func (s *HTTPServer) clientStatusIP(ip net.IP) int {
 	if ip == nil {
+		if len(s.IPAllowlist) > 0 {
+			return http.StatusForbidden
+		}
 		return 0
 	}
 	if len(s.IPDenylist) > 0 && ipInNets(ip, s.IPDenylist) {

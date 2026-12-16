@@ -310,7 +310,7 @@ func TestUDPSock_SessionEndedBeforeItsBackendConnects(t *testing.T) {
 	from := netip.MustParseAddrPort("127.0.0.9:40009")
 	c := &udpConn{sock: sock, remote: from, raddr: net.UDPAddrFromAddrPort(from)}
 	ctx := &ConnContext{StartTime: time.Now(), Proto: "udp", RealClientIP: "127.0.0.9", listener: l, closed: true}
-	ctx.Buffer = []byte("must not reach the backend")
+	ctx.Buffer = [][]byte{[]byte("must not reach the backend")}
 
 	h.connectBackend(c, ctx, l)
 

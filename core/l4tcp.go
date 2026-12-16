@@ -10,8 +10,6 @@ import (
 
 	"nvelox/core/logging"
 	"nvelox/proxy"
-
-	"github.com/pires/go-proxyproto"
 )
 
 // Plain (non-TLS-terminating) L4 TCP listeners: one accept loop per listener
@@ -123,7 +121,7 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 			return
 		}
 	}
-	if rl, ok := e.RateLimiters[l.Name]; ok && !rl.Allow() {
+	if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
 		logging.Warn("[RATE] Connection from %s rejected (rate limit on %s)", clientConn.RemoteAddr(), l.Name)
 		if !peerTrusted && l.logsAccess() {
 			logging.AccessL4(ipStrOf(clientConn.RemoteAddr()), l.Protocol, dstPort, l4StatusRateLimited, 0, 0, 0)
@@ -132,20 +130,24 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 		return
 	}
 
-	logging.Info("[CONN] New %s client %s -> :%d", l.Protocol, clientConn.RemoteAddr(), dstPort)
+	if logging.Enabled(logging.InfoLevel) {
+		logging.Info("[CONN] New %s client %s -> :%d", l.Protocol, clientConn.RemoteAddr(), dstPort)
+	}
 	start := time.Now()
 	realClientIP := ipStrOf(clientConn.RemoteAddr()) // upgraded to the PROXY-v2 client if a trusted header resolves
 	clientResolved := false
 	linked := false
 	refused := "" // access-log status when the resolved client or a limit refuses the session
 	var sessErr error
+	var bytesIn, bytesOut int64
 	defer func() {
 		clientConn.Close()
-		logging.Info("[CONN] Closed %s (Dur: %v, Err: %v)", clientConn.RemoteAddr(), time.Since(start), sessErr)
+		if logging.Enabled(logging.InfoLevel) {
+			logging.Info("[CONN] Closed %s (Dur: %v, Err: %v)", clientConn.RemoteAddr(), time.Since(start), sessErr)
+		}
 		// L4 access record: "ok" when a backend was linked, else "no_route" (the
-		// L4 analogue of a 404) or the refusal status. Bytes are not accumulated
-		// in v1. SUPPRESSED when the peer is a trusted relay whose real client
-		// was never resolved.
+		// L4 analogue of a 404) or the refusal status. SUPPRESSED when the peer
+		// is a trusted relay whose real client was never resolved.
 		if !peerTrusted || clientResolved {
 			status := "no_route"
 			switch {
@@ -156,7 +158,7 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 			}
 			if l.logsAccess() {
 				durMs := float64(time.Since(start).Nanoseconds()) / 1e6
-				logging.AccessL4(realClientIP, l.Protocol, dstPort, status, 0, 0, durMs)
+				logging.AccessL4(realClientIP, l.Protocol, dstPort, status, bytesIn, bytesOut, durMs)
 			}
 		}
 	}()
@@ -237,7 +239,12 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 	// relay dialed), NOT our ephemeral source toward the backend — that is
 	// what lets one backend socket MUX a whole port range.
 	if backend != nil && backend.SendProxyV2 {
-		header := proxyproto.HeaderProxyFromAddrs(2, src, clientConn.LocalAddr())
+		header, err := proxy.BuildProxyV2Header(src, clientConn.LocalAddr())
+		if err != nil {
+			logging.Error("Failed to build PROXY v2 header: %v", err)
+			sessErr = err
+			return
+		}
 		if len(backend.SendProxyKey) > 0 {
 			if err := proxy.SignHeaderFrom(header, backend.SendProxyKey, time.Now(), proxy.RelayEnds(backendConn.LocalAddr(), backendConn.RemoteAddr())); err != nil {
 				logging.Error("Failed to sign PROXY v2 header: %v", err)
@@ -245,7 +252,14 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 				return
 			}
 		}
-		if _, err := header.WriteTo(backendConn); err != nil {
+		if connectTimeout > 0 {
+			backendConn.SetWriteDeadline(time.Now().Add(connectTimeout))
+		}
+		_, err = header.WriteTo(backendConn)
+		if connectTimeout > 0 {
+			backendConn.SetWriteDeadline(time.Time{})
+		}
+		if err != nil {
 			logging.Error("Failed to write PROXY v2 header: %v", err)
 			sessErr = err
 			return
@@ -259,5 +273,7 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 	defer balancer.OnDisconnect(target)
 
 	res := relayL4(clientConn, backendConn, e.tcpIdleTimeout(l))
+	bytesIn = res.ClientToBackend
+	bytesOut = res.BackendToClient
 	sessErr = res.Err
 }

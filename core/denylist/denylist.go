@@ -15,8 +15,10 @@
 package denylist
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +62,23 @@ func checkWidth(n *net.IPNet) error {
 	return nil
 }
 
+// MaxEntries is the default cap on total stored entries (exact + ranges) to
+// prevent unbounded memory growth. Expired entries are swept automatically
+// before rejecting new additions.
+const MaxEntries = 100000
+
+// ErrDenylistFull is returned by Add when the denylist has reached its max
+// entry cap even after sweeping expired entries.
+var ErrDenylistFull = errors.New("denylist is at maximum capacity")
+
+func ipToAddr(ip net.IP) (netip.Addr, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
 type entry struct {
 	cidr      string     // canonical key (normalized bare IP or CIDR network)
 	ipnet     *net.IPNet // set for range entries; nil for exact single-IP entries
@@ -68,9 +87,10 @@ type entry struct {
 
 // Dynamic is a thread-safe, TTL-aware IP/CIDR denylist.
 type Dynamic struct {
-	mu     sync.RWMutex
-	exact  map[string]entry // key: net.IP.String() for single-host blocks
-	ranges map[string]entry // key: canonical CIDR (net.IPNet.String()) for multi-host blocks
+	mu         sync.RWMutex
+	exact      map[netip.Addr]entry // key: unmapped netip.Addr (zero-alloc lookup)
+	ranges     map[string]entry     // key: canonical CIDR (net.IPNet.String()) for multi-host blocks
+	maxEntries int                  // 0 defaults to MaxEntries
 
 	subMu   sync.Mutex
 	subs    map[int]func() // OnAdd callbacks
@@ -79,6 +99,20 @@ type Dynamic struct {
 	// size is len(exact)+len(ranges), kept under mu, so that Empty can
 	// answer without the lock.
 	size atomic.Int64
+}
+
+func (d *Dynamic) maxCap() int {
+	if d.maxEntries > 0 {
+		return d.maxEntries
+	}
+	return MaxEntries
+}
+
+// SetMaxEntries overrides the maximum entry cap (<=0 restores MaxEntries).
+func (d *Dynamic) SetMaxEntries(max int) {
+	d.mu.Lock()
+	d.maxEntries = max
+	d.mu.Unlock()
 }
 
 // syncSize records the entry count; d.mu held for writing.
@@ -97,16 +131,10 @@ type Entry struct {
 // New returns an empty Dynamic denylist.
 func New() *Dynamic {
 	return &Dynamic{
-		exact:  make(map[string]entry),
-		ranges: make(map[string]entry),
+		exact:      make(map[netip.Addr]entry),
+		ranges:     make(map[string]entry),
+		maxEntries: MaxEntries,
 	}
-}
-
-func expiry(ttl time.Duration) time.Time {
-	if ttl <= 0 {
-		return time.Time{} // never expires
-	}
-	return time.Now().Add(ttl)
 }
 
 func expPtr(t time.Time) *time.Time {
@@ -131,12 +159,28 @@ func (d *Dynamic) Add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
 	return ent, err
 }
 
+func (d *Dynamic) ensureCapacityLocked(now time.Time) error {
+	capLimit := d.maxCap()
+	if len(d.exact)+len(d.ranges) < capLimit {
+		return nil
+	}
+	d.sweepLocked(now)
+	if len(d.exact)+len(d.ranges) >= capLimit {
+		return ErrDenylistFull
+	}
+	return nil
+}
+
 func (d *Dynamic) add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
 	ipOrCIDR = strings.TrimSpace(ipOrCIDR)
 	if ipOrCIDR == "" {
 		return Entry{}, fmt.Errorf("empty ip/cidr")
 	}
-	exp := expiry(ttl)
+	now := time.Now()
+	var exp time.Time
+	if ttl > 0 {
+		exp = now.Add(ttl)
+	}
 
 	if ip, ipnet, err := net.ParseCIDR(ipOrCIDR); err == nil {
 		if err := checkWidth(ipnet); err != nil {
@@ -147,21 +191,44 @@ func (d *Dynamic) add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
 		defer d.mu.Unlock()
 		defer d.syncSize()
 		if ones == bits { // /32 or /128 → single host
+			addr, ok := ipToAddr(ip)
+			if !ok {
+				return Entry{}, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+			}
+			if _, exists := d.exact[addr]; !exists {
+				if err := d.ensureCapacityLocked(now); err != nil {
+					return Entry{}, err
+				}
+			}
 			key := ip.String()
-			d.exact[key] = entry{cidr: key, expiresAt: exp}
+			d.exact[addr] = entry{cidr: key, expiresAt: exp}
 			return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
 		}
 		key := ipnet.String()
+		if _, exists := d.ranges[key]; !exists {
+			if err := d.ensureCapacityLocked(now); err != nil {
+				return Entry{}, err
+			}
+		}
 		d.ranges[key] = entry{cidr: key, ipnet: ipnet, expiresAt: exp}
 		return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
 	}
 
 	if ip := net.ParseIP(ipOrCIDR); ip != nil {
+		addr, ok := ipToAddr(ip)
+		if !ok {
+			return Entry{}, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+		}
 		key := ip.String()
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		defer d.syncSize()
-		d.exact[key] = entry{cidr: key, expiresAt: exp}
+		if _, exists := d.exact[addr]; !exists {
+			if err := d.ensureCapacityLocked(now); err != nil {
+				return Entry{}, err
+			}
+		}
+		d.exact[addr] = entry{cidr: key, expiresAt: exp}
 		return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
 	}
 
@@ -202,15 +269,16 @@ func (d *Dynamic) notifyAdd() {
 }
 
 // Blocked reports whether ip is currently denied (present and not expired).
-// Hot path: exact-match map lookup first, then a scan of CIDR ranges.
+// Hot path: zero-allocation exact-match netip.Addr lookup first, then CIDR scan.
 func (d *Dynamic) Blocked(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := ipToAddr(ip)
+	if !ok {
 		return false
 	}
 	now := time.Now()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if e, ok := d.exact[ip.String()]; ok {
+	if e, ok := d.exact[addr]; ok {
 		if e.expiresAt.IsZero() || now.Before(e.expiresAt) {
 			return true
 		}
@@ -234,10 +302,11 @@ func (d *Dynamic) Remove(ipOrCIDR string) bool {
 	if ip, ipnet, err := net.ParseCIDR(ipOrCIDR); err == nil {
 		ones, bits := ipnet.Mask.Size()
 		if ones == bits {
-			key := ip.String()
-			if _, ok := d.exact[key]; ok {
-				delete(d.exact, key)
-				return true
+			if addr, ok := ipToAddr(ip); ok {
+				if _, exists := d.exact[addr]; exists {
+					delete(d.exact, addr)
+					return true
+				}
 			}
 			return false
 		}
@@ -249,10 +318,11 @@ func (d *Dynamic) Remove(ipOrCIDR string) bool {
 		return false
 	}
 	if ip := net.ParseIP(ipOrCIDR); ip != nil {
-		key := ip.String()
-		if _, ok := d.exact[key]; ok {
-			delete(d.exact, key)
-			return true
+		if addr, ok := ipToAddr(ip); ok {
+			if _, exists := d.exact[addr]; exists {
+				delete(d.exact, addr)
+				return true
+			}
 		}
 	}
 	return false
@@ -293,6 +363,10 @@ func (d *Dynamic) Sweep() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer d.syncSize()
+	return d.sweepLocked(now)
+}
+
+func (d *Dynamic) sweepLocked(now time.Time) int {
 	removed := 0
 	for k, e := range d.exact {
 		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {

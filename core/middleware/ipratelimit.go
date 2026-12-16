@@ -1,24 +1,42 @@
 package middleware
 
 import (
+	"hash/maphash"
 	"net"
-	"sort"
 	"sync"
 	"time"
 )
 
-// IPRateLimiter provides per-IP rate limiting using token buckets.
+const (
+	ipRateLimitShards  = 64
+	ipRateLimitMaxIPs  = 100000
+	maxEntriesPerShard = (ipRateLimitMaxIPs + ipRateLimitShards - 1) / ipRateLimitShards
+)
+
+// IPRateLimiter provides per-IP rate limiting using sharded token buckets
+// with O(1) intrusive-LRU eviction per shard.
 type IPRateLimiter struct {
-	rate   float64
-	burst  int
-	mu     sync.Mutex
-	ips    map[string]*ipEntry
-	stopCh chan struct{}
+	rate     float64
+	burst    int
+	seed     maphash.Seed
+	shards   [ipRateLimitShards]ipShard
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+type ipShard struct {
+	mu   sync.Mutex
+	ips  map[string]*ipEntry
+	head *ipEntry // oldest (least recently used)
+	tail *ipEntry // newest (most recently used)
 }
 
 type ipEntry struct {
+	ip       string
 	tokens   float64
 	lastTime time.Time
+	prev     *ipEntry
+	next     *ipEntry
 }
 
 // NewIPRateLimiter creates a per-IP rate limiter.
@@ -29,11 +47,63 @@ func NewIPRateLimiter(rate float64, burst int) *IPRateLimiter {
 	rl := &IPRateLimiter{
 		rate:   rate,
 		burst:  burst,
-		ips:    make(map[string]*ipEntry),
+		seed:   maphash.MakeSeed(),
 		stopCh: make(chan struct{}),
+	}
+	for i := range rl.shards {
+		rl.shards[i].ips = make(map[string]*ipEntry)
 	}
 	go rl.cleanupLoop()
 	return rl
+}
+
+func (rl *IPRateLimiter) shardFor(host string) *ipShard {
+	h := maphash.String(rl.seed, host)
+	return &rl.shards[h&(ipRateLimitShards-1)]
+}
+
+func (s *ipShard) pushBackLocked(e *ipEntry) {
+	e.prev = s.tail
+	e.next = nil
+	if s.tail != nil {
+		s.tail.next = e
+	} else {
+		s.head = e
+	}
+	s.tail = e
+}
+
+func (s *ipShard) unlinkLocked(e *ipEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if s.head == e {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if s.tail == e {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (s *ipShard) moveToBackLocked(e *ipEntry) {
+	if e == s.tail {
+		return
+	}
+	s.unlinkLocked(e)
+	s.pushBackLocked(e)
+}
+
+// evictOldestLocked pops up to n least-recently-used entries from the head of
+// the shard's intrusive LRU list in O(1) per victim. Must be called with s.mu held.
+func (s *ipShard) evictOldestLocked(n int) {
+	for i := 0; i < n && s.head != nil; i++ {
+		victim := s.head
+		s.unlinkLocked(victim)
+		delete(s.ips, victim.ip)
+	}
 }
 
 // Allow checks if a request from the given remote address is allowed.
@@ -43,31 +113,36 @@ func (rl *IPRateLimiter) Allow(remoteAddr string) bool {
 		host = remoteAddr
 	}
 
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	s := rl.shardFor(host)
+	now := time.Now()
 
-	entry, ok := rl.ips[host]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.ips[host]
 	if !ok {
-		// Prevent unbounded growth — evict oldest if over 100k entries
-		const maxEntries = 100000
-		if len(rl.ips) >= maxEntries {
-			rl.evictUnsafe()
+		if len(s.ips) >= maxEntriesPerShard {
+			s.evictOldestLocked(1)
 		}
 		entry = &ipEntry{
+			ip:       host,
 			tokens:   float64(rl.burst) - 1,
-			lastTime: time.Now(),
+			lastTime: now,
 		}
-		rl.ips[host] = entry
+		s.ips[host] = entry
+		s.pushBackLocked(entry)
 		return true
 	}
 
-	now := time.Now()
 	elapsed := now.Sub(entry.lastTime).Seconds()
 	entry.lastTime = now
+	s.moveToBackLocked(entry)
 
-	entry.tokens += elapsed * rl.rate
-	if entry.tokens > float64(rl.burst) {
-		entry.tokens = float64(rl.burst)
+	if elapsed > 0 {
+		entry.tokens += elapsed * rl.rate
+		if entry.tokens > float64(rl.burst) {
+			entry.tokens = float64(rl.burst)
+		}
 	}
 
 	if entry.tokens >= 1.0 {
@@ -79,7 +154,9 @@ func (rl *IPRateLimiter) Allow(remoteAddr string) bool {
 
 // Stop shuts down the cleanup goroutine.
 func (rl *IPRateLimiter) Stop() {
-	close(rl.stopCh)
+	rl.stopOnce.Do(func() {
+		close(rl.stopCh)
+	})
 }
 
 func (rl *IPRateLimiter) cleanupLoop() {
@@ -95,44 +172,17 @@ func (rl *IPRateLimiter) cleanupLoop() {
 	}
 }
 
-// evictUnsafe removes the oldest 10% of entries (by lastTime). Must be called
-// with lock held. Random-order eviction would let a bot farm with many IPs
-// evict legitimate users' token buckets, which then re-initialize with full
-// burst allowance — effectively resetting the rate limit on demand.
-func (rl *IPRateLimiter) evictUnsafe() {
-	n := len(rl.ips) / 10
-	if n < 1 {
-		n = 1
-	}
-	if len(rl.ips) == 0 {
-		return
-	}
-	type entry struct {
-		ip string
-		ts time.Time
-	}
-	entries := make([]entry, 0, len(rl.ips))
-	for ip, e := range rl.ips {
-		entries = append(entries, entry{ip, e.lastTime})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].ts.Before(entries[j].ts)
-	})
-	if n > len(entries) {
-		n = len(entries)
-	}
-	for i := 0; i < n; i++ {
-		delete(rl.ips, entries[i].ip)
-	}
-}
-
 func (rl *IPRateLimiter) evict() {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
 	cutoff := time.Now().Add(-10 * time.Minute)
-	for ip, entry := range rl.ips {
-		if entry.lastTime.Before(cutoff) {
-			delete(rl.ips, ip)
+	for i := range rl.shards {
+		s := &rl.shards[i]
+		s.mu.Lock()
+		// List is ordered oldest-first by lastTime; stop at the first fresh entry.
+		for s.head != nil && s.head.lastTime.Before(cutoff) {
+			victim := s.head
+			s.unlinkLocked(victim)
+			delete(s.ips, victim.ip)
 		}
+		s.mu.Unlock()
 	}
 }

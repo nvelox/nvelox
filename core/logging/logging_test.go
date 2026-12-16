@@ -228,3 +228,61 @@ func TestAppendQuotedField_UnicodeControls(t *testing.T) {
 		}
 	}
 }
+
+func TestInit_ClosesPreviousLogFiles(t *testing.T) {
+	dir := t.TempDir()
+	a1 := filepath.Join(dir, "a1.log")
+	e1 := filepath.Join(dir, "e1.log")
+	if err := Init("info", a1, e1); err != nil {
+		t.Fatal(err)
+	}
+	prev := current.Load()
+	prevAccess := prev.accessFile
+	prevErr := prev.errorFile
+
+	// Re-init to stdout/stderr must close the previously opened files.
+	if err := Init("info", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prevAccess.Write([]byte("late\n")); err == nil {
+		t.Error("previous access logFile should be closed after Init re-initialization")
+	}
+	if _, err := prevErr.Write([]byte("late\n")); err == nil {
+		t.Error("previous error logFile should be closed after Init re-initialization")
+	}
+}
+
+func TestAccessHTTP_HostSpacesSanitized(t *testing.T) {
+	line := string(AppendAccessHTTPHead(nil, "203.0.113.1", `evil.com "GET /forged HTTP/1.1"`, "GET", "/real", "HTTP/1.1"))
+	// CLF head format: `<ip> - <host> "<method> <path> <proto>" `
+	// Splitting on spaces before the opening quote must produce exactly 3 tokens: ip, "-", host.
+	prefix, _, ok := strings.Cut(line, ` "`)
+	if !ok {
+		t.Fatalf("missing quoted request in %q", line)
+	}
+	fields := strings.Split(prefix, " ")
+	if len(fields) != 3 {
+		t.Fatalf("host with spaces split CLF tokens into %d fields (%q): %q", len(fields), fields, line)
+	}
+	if strings.ContainsAny(fields[2], " \"") {
+		t.Errorf("sanitized host token still contains space or quote: %q", fields[2])
+	}
+}
+
+func TestAccessHTTP_DropsOversizedPoolBuffer(t *testing.T) {
+	dir := t.TempDir()
+	accessPath := filepath.Join(dir, "oversized.log")
+	if err := Init("info", accessPath, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Init("warning", "", "") })
+
+	hugePath := "/" + strings.Repeat("a", maxPooledLineBufCap+2048)
+	AccessHTTP("1.2.3.4", "example.com", "GET", hugePath, "HTTP/1.1", 200, 0, 0.1, "be", "ua", "", "", false, "rid", "site")
+
+	bp := lineBufs.Get().(*[]byte)
+	if cap(*bp) > maxPooledLineBufCap {
+		t.Errorf("oversized buffer cap=%d was returned to lineBufs pool (max=%d)", cap(*bp), maxPooledLineBufCap)
+	}
+	lineBufs.Put(bp)
+}

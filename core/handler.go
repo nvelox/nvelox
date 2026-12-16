@@ -50,7 +50,9 @@ type ConnContext struct {
 	PeerConn      net.Conn
 	peerSent      *atomic.Uint64 // the counter of PeerConn's signed headers (UDPSession.sent)
 	StartTime     time.Time
-	Buffer        []byte      // Buffer for data received before backend is connected
+	Buffer        [][]byte    // Pending datagrams received before backend is connected
+	bufferBytes   int         // Total bytes across Buffer
+	poolKey       string      // Key in engine.UDPPool for removal in OnClose
 	BackendServer string      // Original value from balancer.Next() (matches conns map key)
 	BalancerRef   lb.Balancer // Reference for OnDisconnect in OnClose
 	// L4 access logging (one record per connection at close, via logging.AccessL4):
@@ -183,31 +185,18 @@ func (h *ProxyEventHandler) onOpen(c *udpConn, viaListedInterface bool) {
 		closeOnOpen(c)
 	}
 
-	// Access policy (ip_denylist, the dynamic admin-API denylist,
-	// ip_allowlist, acl) on the immediate peer when it IS the client,
-	// before the rate limit: a source the policy refuses takes nothing
-	// from the listener's rate. (A relay's client is checked when its
-	// header names it.)
+	// Access policy and rate limit on the immediate peer when it IS the client.
+	// For a trusted relay, both are deferred to OnData() until AFTER PROXY
+	// header / HMAC signature verification so spoofed datagrams claiming a
+	// relay IP cannot exhaust the listener's rate limiter.
 	ip := ipOf(c.RemoteAddr())
 	if !peerTrusted {
 		if ok, status := h.l4Admit(l, ip); !ok {
 			refuse(udpDropOfStatus(status), status)
 			return
 		}
-	}
-
-	// Check rate limit
-	if rl, ok := h.engine.RateLimiters[l.Name]; ok {
-		if !rl.Allow() {
-			// Attribute the rejection only when the peer IS the client (untrusted/direct).
-			// For a trusted relay the real client is unknowable here (no header parsed
-			// yet), so emitting would misattribute the relay — suppress it.
-			if peerTrusted {
-				h.udpDrops.note(udpDropRateLimit, l.Name, c.RemoteAddr())
-				closeOnOpen(c)
-			} else {
-				refuse(udpDropRateLimit, l4StatusRateLimited)
-			}
+		if rl := h.engine.rateLimiter(l.Name); rl != nil && !rl.Allow() {
+			refuse(udpDropRateLimit, l4StatusRateLimited)
 			return
 		}
 	}
@@ -261,7 +250,9 @@ func (h *ProxyEventHandler) onOpen(c *udpConn, viaListedInterface bool) {
 		limiter = cl
 	}
 
-	logging.Info("[CONN] New %s client %s -> :%d", l.Protocol, c.RemoteAddr(), dstPort)
+	if logging.Enabled(logging.InfoLevel) {
+		logging.Info("[CONN] New %s client %s -> :%d", l.Protocol, c.RemoteAddr(), dstPort)
+	}
 
 	h.engine.ActiveConns.Add(1)
 
@@ -319,11 +310,18 @@ func (h *ProxyEventHandler) OnClose(c *udpConn, err error) {
 	refused, refusedQuiet := ctx.refused, ctx.refusedQuiet
 	slotHeld, sessionIP, limiter := ctx.slotHeld, ctx.sessionIP, ctx.limiter
 	listener := ctx.listener
+	poolKey := ctx.poolKey
 	ctx.PeerConn = nil // prevent double-close
-	ctx.closed = true  // a late OnData must not charge the released session
+	ctx.poolKey = ""
+	ctx.Buffer = nil
+	ctx.bufferBytes = 0
+	ctx.closed = true // a late OnData must not charge the released session
 	ctx.limiter = nil
 	ctx.Mu.Unlock()
 
+	if poolKey != "" && h.engine != nil && h.engine.UDPPool != nil {
+		h.engine.UDPPool.Remove(poolKey)
+	}
 	if peer != nil {
 		peer.Close()
 	}
@@ -340,7 +338,9 @@ func (h *ProxyEventHandler) OnClose(c *udpConn, err error) {
 		if limiter != nil {
 			limiter.Release()
 		}
-		logging.Info("[CONN] Closed %s (Dur: %v, Err: %v)", c.RemoteAddr(), time.Since(ctx.StartTime), err)
+		if logging.Enabled(logging.InfoLevel) {
+			logging.Info("[CONN] Closed %s (Dur: %v, Err: %v)", c.RemoteAddr(), time.Since(ctx.StartTime), err)
+		}
 		// L4 access record (mirrors AccessHTTP for HTTP). A backend was linked iff
 		// peer!=nil at close → "ok"; otherwise the connection never reached a backend
 		// → "no_route" (the L4 analogue of a 404). A session refused after OnOpen
@@ -444,6 +444,11 @@ func (h *ProxyEventHandler) OnData(c *udpConn, data []byte) {
 			ok, status := h.l4Admit(l, ip)
 			reason := udpDropOfStatus(status)
 			if ok {
+				if rl := h.engine.rateLimiter(l.Name); rl != nil && !rl.Allow() {
+					ok, status, reason = false, l4StatusRateLimited, udpDropRateLimit
+				}
+			}
+			if ok {
 				if reason = h.udpSessions.acquire(key); reason != "" {
 					ok, status = false, l4StatusRateLimited
 				} else {
@@ -523,15 +528,23 @@ func (h *ProxyEventHandler) OnData(c *udpConn, data []byte) {
 			logging.Error("[DATA] Write failed: %v", err)
 		}
 	} else {
-		// Buffer data until backend connects (max 1MB to prevent DoS)
-		const maxBufferSize = 1 << 20 // 1MB
-		if len(ctx.Buffer)+len(data) > maxBufferSize {
+		// Buffer datagrams individually until backend connects (bounded by
+		// datagram count and total bytes to prevent DoS while preserving UDP
+		// message boundaries).
+		const (
+			maxBufferSize  = 1 << 20 // 1MB
+			maxBufferCount = 64
+		)
+		if len(ctx.Buffer) >= maxBufferCount || ctx.bufferBytes+len(data) > maxBufferSize {
 			ctx.Mu.Unlock()
 			logging.Warn("[DATA] Buffer overflow from %s, closing connection", c.RemoteAddr())
 			c.Close()
 			return
 		}
-		ctx.Buffer = append(ctx.Buffer, data...)
+		pkt := make([]byte, len(data))
+		copy(pkt, data)
+		ctx.Buffer = append(ctx.Buffer, pkt)
+		ctx.bufferBytes += len(pkt)
 		ctx.Mu.Unlock()
 	}
 }
@@ -667,17 +680,27 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 			return
 		}
 		clientCtx.PeerConn, clientCtx.peerSent = session.BackendConn, &session.sent
+		clientCtx.poolKey = poolKey
 		if !acceptInbound {
 			clientCtx.ProxyHeader = proxyHdr // else OnData builds it from the real client
 		}
 		if clientCtx.BalancerRef != nil {
 			clientCtx.BalancerRef.OnConnect(clientCtx.BackendServer)
 		}
-		if len(clientCtx.Buffer) > 0 {
-			writeWithProxy(session.BackendConn, clientCtx.ProxyHeader, h.sendKey(l), clientCtx.Buffer, &session.sent)
-			clientCtx.Buffer = nil
-		}
+		pending := clientCtx.Buffer
+		hdr := clientCtx.ProxyHeader
+		clientCtx.Buffer = nil
+		clientCtx.bufferBytes = 0
 		clientCtx.Mu.Unlock()
+		if len(pending) > 0 {
+			key := h.sendKey(l)
+			for _, pkt := range pending {
+				if _, err := writeWithProxy(session.BackendConn, hdr, key, pkt, &session.sent); err != nil {
+					logging.Error("Failed to flush UDP buffer: %v", err)
+					break
+				}
+			}
+		}
 		return
 	}
 
@@ -727,6 +750,7 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 		}
 		h.engine.UDPPool.Put(poolKey, session)
 		clientCtx.PeerConn, clientCtx.peerSent = backendConn, &session.sent
+		clientCtx.poolKey = poolKey
 		if !acceptInbound {
 			clientCtx.ProxyHeader = proxyHdr // else OnData builds it from the real client
 		}
@@ -736,19 +760,26 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 			clientCtx.BalancerRef.OnConnect(clientCtx.BackendServer)
 		}
 
-		// Flush any buffered data
-		if len(clientCtx.Buffer) > 0 {
-			_, writeErr := writeWithProxy(backendConn, clientCtx.ProxyHeader, h.sendKey(l), clientCtx.Buffer, &session.sent)
-			if writeErr != nil {
-				logging.Error("Failed to flush UDP buffer: %v", writeErr)
-				clientCtx.Mu.Unlock()
-				clientConn.Close()
-				backendConn.Close()
-				return
-			}
-			clientCtx.Buffer = nil
-		}
+		// Capture buffered datagrams and flush outside ctx.Mu so each UDP
+		// datagram keeps its own message boundary and PROXY header.
+		pending := clientCtx.Buffer
+		hdr := clientCtx.ProxyHeader
+		clientCtx.Buffer = nil
+		clientCtx.bufferBytes = 0
 		clientCtx.Mu.Unlock()
+
+		if len(pending) > 0 {
+			key := h.sendKey(l)
+			for _, pkt := range pending {
+				if _, writeErr := writeWithProxy(backendConn, hdr, key, pkt, &session.sent); writeErr != nil {
+					logging.Error("Failed to flush UDP buffer: %v", writeErr)
+					h.engine.UDPPool.Remove(poolKey)
+					clientConn.Close()
+					backendConn.Close()
+					return
+				}
+			}
+		}
 
 		// Read from backend and write to client. Until the backend's first
 		// reply the session lives udpNoReplyTimeout (a one-datagram or spoofed

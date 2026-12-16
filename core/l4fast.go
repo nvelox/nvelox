@@ -10,7 +10,6 @@ import (
 
 	"github.com/nvelox/ngx"
 	"github.com/nvelox/ngx/relay"
-	"github.com/pires/go-proxyproto"
 
 	"nvelox/core/logging"
 	"nvelox/lb"
@@ -101,7 +100,7 @@ func (f *l4FastServer) Accepted(s *relay.TCPSession) relay.Verdict {
 		}
 		return relay.Refuse
 	}
-	if rl, ok := e.RateLimiters[l.Name]; ok && !rl.Allow() {
+	if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
 		e.l4Conns.Delete(s)
 		logging.Warn("[RATE] Connection from %s rejected (rate limit on %s)", remote, l.Name)
 		if l.logsAccess() {
@@ -174,7 +173,11 @@ func (f *l4FastServer) Target(s *relay.TCPSession) (relay.TCPTarget, bool) {
 		key := backend.SendProxyKey
 		t.PrefaceFrom = len(key) > 0
 		t.Preface = func(src, dst *net.TCPAddr, from, to netip.AddrPort) ([]byte, error) {
-			header := proxyproto.HeaderProxyFromAddrs(2, src, dst)
+			header, err := proxy.BuildProxyV2Header(src, dst)
+			if err != nil {
+				logging.Error("Failed to build PROXY v2 header: %v", err)
+				return nil, err
+			}
 			if len(key) > 0 {
 				if !from.IsValid() || !to.IsValid() {
 					logging.Error("Failed to sign PROXY v2 header: the addresses of the connection to the backend are not known")

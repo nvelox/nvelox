@@ -8,16 +8,27 @@ import (
 	"time"
 )
 
-// Cache provides an in-memory HTTP response cache with TTL and size limits.
+// Cache provides an in-memory HTTP response cache with TTL, size limits, and
+// O(1) LRU eviction.
 type Cache struct {
-	mu       sync.RWMutex
-	entries  map[string]*CacheEntry
-	maxSize  int64 // max total bytes
-	maxEntry int64 // max bytes of one entry
+	mu       sync.Mutex
+	entries  map[string]*cacheNode
+	head     *cacheNode // most recently used
+	tail     *cacheNode // least recently used (evicted first)
+	maxSize  int64      // max total bytes
+	maxEntry int64      // max bytes of one entry
 	curSize  int64
 	ttl      time.Duration
 	methods  map[string]bool
 	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+type cacheNode struct {
+	key        string
+	entry      *CacheEntry
+	size       int64
+	prev, next *cacheNode
 }
 
 const (
@@ -63,7 +74,7 @@ func NewCache(maxSize int64, ttl time.Duration, methods []string) *Cache {
 		}
 	}
 	c := &Cache{
-		entries:  make(map[string]*CacheEntry),
+		entries:  make(map[string]*cacheNode),
 		maxSize:  maxSize,
 		maxEntry: maxEntry,
 		ttl:      ttl,
@@ -85,20 +96,18 @@ func (c *Cache) MaxEntrySize() int64 { return c.maxEntry }
 
 // Get returns a cached entry for the key, or nil if not found/expired.
 func (c *Cache) Get(key string) *CacheEntry {
-	c.mu.RLock()
-	entry, ok := c.entries[key]
-	c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, ok := c.entries[key]
 	if !ok {
 		return nil
 	}
-	if time.Since(entry.CreatedAt) > c.ttl {
-		c.mu.Lock()
-		c.curSize -= entry.Size
-		delete(c.entries, key)
-		c.mu.Unlock()
+	if time.Since(node.entry.CreatedAt) > c.ttl {
+		c.removeLocked(node)
 		return nil
 	}
-	return entry
+	c.moveToFrontLocked(node)
+	return node.entry
 }
 
 // Put stores a response in the cache. An entry larger than MaxEntrySize,
@@ -106,26 +115,30 @@ func (c *Cache) Get(key string) *CacheEntry {
 // the key and headers along with the body, so max_size bounds the memory the
 // cache holds.
 func (c *Cache) Put(key string, entry *CacheEntry) {
-	entry.Size = entrySize(key, entry)
-	if entry.Size > c.maxEntry || len(key) > maxCacheKeyLen {
+	size := entrySize(key, entry)
+	if size > c.maxEntry || len(key) > maxCacheKeyLen {
 		return
 	}
+	entry.Size = size
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Evict old entry if exists
+	// Remove existing entry from both the map and the LRU list before entering
+	// the eviction loop so evictOldestLocked cannot evict and double-decrement it.
 	if old, ok := c.entries[key]; ok {
-		c.curSize -= old.Size
+		c.removeLocked(old)
 	}
 
-	// Check size limit — evict oldest entries if needed
-	for c.maxSize > 0 && c.curSize+entry.Size > c.maxSize && len(c.entries) > 0 {
-		c.evictOldest()
+	// Check size limit — evict least-recently-used entries in O(1) each.
+	for c.maxSize > 0 && c.curSize+size > c.maxSize && c.tail != nil {
+		c.evictOldestLocked()
 	}
 
-	c.entries[key] = entry
-	c.curSize += entry.Size
+	node := &cacheNode{key: key, entry: entry, size: size}
+	c.entries[key] = node
+	c.pushFrontLocked(node)
+	c.curSize += size
 }
 
 // entrySize is the memory an entry takes: body, key and headers.
@@ -153,7 +166,7 @@ func entrySize(key string, e *CacheEntry) int64 {
 // still hit the same cache entry.
 func CacheKey(r *http.Request) string {
 	enc := "identity"
-	if ae := r.Header.Get("Accept-Encoding"); strings.Contains(ae, "gzip") {
+	if acceptsGzip(r) {
 		enc = "gzip"
 	}
 	return r.Method + "|" + r.Host + "|" + r.URL.EscapedPath() + "|" + r.URL.RawQuery + "|" + enc
@@ -165,6 +178,59 @@ func CacheKey(r *http.Request) string {
 // cache in both directions.
 var conditionalRequestHeaders = []string{
 	"Range", "If-Range", "If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since",
+}
+
+// hasCacheControlDirective reports whether any Cache-Control header line in h
+// contains one of targets (case-insensitive directive name, ignoring optional
+// "=value" arguments).
+func hasCacheControlDirective(h http.Header, targets ...string) bool {
+	for _, v := range h.Values("Cache-Control") {
+		for _, part := range strings.Split(v, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			name, _, _ := strings.Cut(part, "=")
+			name = strings.TrimSpace(name)
+			for _, t := range targets {
+				if strings.EqualFold(name, t) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// responseContentEncoding classifies a response's Content-Encoding headers into
+// the two classes CacheKey distinguishes ("identity" or "gzip"). Any other
+// encoding (br, zstd, deflate, or stacked encodings) returns ok == false so it
+// is never stored in the cache and cannot poison clients that don't support it.
+func responseContentEncoding(h http.Header) (enc string, ok bool) {
+	enc = "identity"
+	seen := false
+	for _, v := range h.Values("Content-Encoding") {
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if seen {
+				// Multiple / stacked encodings cannot be safely keyed.
+				return "", false
+			}
+			seen = true
+			switch {
+			case strings.EqualFold(tok, "identity"):
+				enc = "identity"
+			case strings.EqualFold(tok, "gzip"):
+				enc = "gzip"
+			default:
+				return "", false
+			}
+		}
+	}
+	return enc, true
 }
 
 // ShouldSkipCache checks if the request should bypass the cache.
@@ -183,27 +249,30 @@ func ShouldSkipCache(r *http.Request) bool {
 			return true
 		}
 	}
-	cc := r.Header.Get("Cache-Control")
-	return strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store")
+	return hasCacheControlDirective(r.Header, "no-cache", "no-store")
 }
 
 // ShouldSkipCacheResponse checks if the response should not be cached.
 func ShouldSkipCacheResponse(h http.Header) bool {
-	cc := h.Get("Cache-Control")
-	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
+	if hasCacheControlDirective(h, "no-cache", "no-store", "private") {
 		return true
 	}
 	// Don't cache responses with Set-Cookie
-	if h.Get("Set-Cookie") != "" {
+	if len(h.Values("Set-Cookie")) > 0 {
 		return true
 	}
-	// Vary only supports Accept-Encoding in our key. If the upstream
-	// says the response varies on anything else (User-Agent, Cookie,
-	// custom header, or "*"), we can't safely key it — skip caching.
-	if v := h.Get("Vary"); v != "" {
+	// Refuse responses with Content-Encoding values outside CacheKey's
+	// "identity"/"gzip" split (e.g. br, zstd, deflate, stacked encodings).
+	if _, ok := responseContentEncoding(h); !ok {
+		return true
+	}
+	// Vary only supports Accept-Encoding in our key. Check every Vary header
+	// line case-insensitively: if the upstream varies on anything else
+	// (User-Agent, Cookie, custom header, or "*"), we can't safely key it.
+	for _, v := range h.Values("Vary") {
 		for _, tok := range strings.Split(v, ",") {
-			tok = strings.TrimSpace(strings.ToLower(tok))
-			if tok == "" || tok == "accept-encoding" {
+			tok = strings.TrimSpace(tok)
+			if tok == "" || strings.EqualFold(tok, "accept-encoding") {
 				continue
 			}
 			return true
@@ -240,30 +309,61 @@ func ServeCached(w http.ResponseWriter, entry *CacheEntry) {
 
 // Stop shuts down the cleanup goroutine.
 func (c *Cache) Stop() {
-	close(c.stopCh)
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+	})
 }
 
 // Len returns the number of cached entries.
 func (c *Cache) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return len(c.entries)
 }
 
-func (c *Cache) evictOldest() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for k, e := range c.entries {
-		if first || e.CreatedAt.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = e.CreatedAt
-			first = false
-		}
+func (c *Cache) pushFrontLocked(n *cacheNode) {
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	} else {
+		c.tail = n
 	}
-	if oldestKey != "" {
-		c.curSize -= c.entries[oldestKey].Size
-		delete(c.entries, oldestKey)
+	c.head = n
+}
+
+func (c *Cache) unlinkLocked(n *cacheNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *Cache) moveToFrontLocked(n *cacheNode) {
+	if c.head == n {
+		return
+	}
+	c.unlinkLocked(n)
+	c.pushFrontLocked(n)
+}
+
+func (c *Cache) removeLocked(n *cacheNode) {
+	c.unlinkLocked(n)
+	delete(c.entries, n.key)
+	c.curSize -= n.size
+}
+
+func (c *Cache) evictOldestLocked() {
+	if c.tail != nil {
+		c.removeLocked(c.tail)
 	}
 }
 
@@ -284,19 +384,26 @@ func (c *Cache) evictExpired() {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, e := range c.entries {
-		if now.Sub(e.CreatedAt) > c.ttl {
-			c.curSize -= e.Size
-			delete(c.entries, k)
+	for n := c.tail; n != nil; {
+		prev := n.prev
+		if now.Sub(n.entry.CreatedAt) > c.ttl {
+			c.removeLocked(n)
 		}
+		n = prev
 	}
 }
 
-// cacheableResponse reports whether a backend response may be stored: a
-// 200 (never a 206 / 304 / error), not marked uncacheable, not a stream, and
-// not announced larger than limit.
-func cacheableResponse(resp *http.Response, limit int64) bool {
+// cacheableResponse reports whether a backend response may be stored under
+// cacheKey: a 200 (never a 206 / 304 / error), not marked uncacheable,
+// encoding-compatible with cacheKey, not a stream, and not announced larger
+// than limit.
+func cacheableResponse(resp *http.Response, cacheKey string, limit int64) bool {
 	if resp.StatusCode != http.StatusOK || ShouldSkipCacheResponse(resp.Header) {
+		return false
+	}
+	// Never store a gzip-encoded response under an "identity" cache key:
+	// future identity-only clients would receive gzipped bytes they cannot decode.
+	if ce, ok := responseContentEncoding(resp.Header); !ok || (ce == "gzip" && !strings.HasSuffix(cacheKey, "|gzip")) {
 		return false
 	}
 	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/event-stream") {

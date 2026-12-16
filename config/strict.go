@@ -315,13 +315,36 @@ func checkIncludeKeys(data []byte, file string) error {
 	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
 		return nil
 	}
-	n := doc.Content[0]
-	if n.Kind != yaml.MappingNode {
+	known := fieldsOf(reflect.TypeOf(Config{}))
+	return checkIncludeNode(doc.Content[0], file, known, map[*yaml.Node]bool{})
+}
+
+func checkIncludeNode(n *yaml.Node, file string, known map[string]reflect.Type, seen map[*yaml.Node]bool) error {
+	for n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	if n.Kind != yaml.MappingNode || seen[n] {
 		return nil
 	}
-	known := fieldsOf(reflect.TypeOf(Config{}))
+	seen[n] = true
+	defer delete(seen, n)
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k := n.Content[i]
+		k, v := n.Content[i], n.Content[i+1]
+		if k.Tag == "!!merge" {
+			for v.Kind == yaml.AliasNode && v.Alias != nil {
+				v = v.Alias
+			}
+			if v.Kind == yaml.SequenceNode {
+				for _, m := range v.Content {
+					if err := checkIncludeNode(m, file, known, seen); err != nil {
+						return err
+					}
+				}
+			} else if err := checkIncludeNode(v, file, known, seen); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, ok := known[k.Value]; ok && !includeKeys[k.Value] {
 			return fmt.Errorf("%s:%d:%d: %q is read from the main config file only (an included file adds listeners and backends); move it there", file, k.Line, k.Column, k.Value)
 		}

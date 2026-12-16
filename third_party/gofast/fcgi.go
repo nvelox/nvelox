@@ -225,8 +225,9 @@ func (c *conn) writePairs(recType recType, reqID uint16, pairs map[string]string
 			return err
 		}
 	}
-	w.Close()
-	return nil
+	// nvelox: propagate the flush/close error of the buffered params stream
+	// instead of discarding it.
+	return w.Close()
 }
 
 func readSize(s []byte) (uint32, int) {

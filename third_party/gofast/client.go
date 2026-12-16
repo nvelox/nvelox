@@ -14,6 +14,7 @@ package gofast
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -112,52 +113,58 @@ func newIDs() *idPool {
 
 // client is the default implementation of Client
 type client struct {
-	conn *conn
-	ids  *idPool
+	mu     sync.Mutex // nvelox: protects closed against concurrent Do/Close
+	closed bool       // nvelox: marks Close without nil'ing c.conn while Do goroutines run
+	conn   *conn
+	ids    *idPool
 }
 
 // writeRequest writes params and stdin to the FastCGI application
-func (c *client) writeRequest(reqID uint16, req *Request) (err error) {
+func (c *client) writeRequest(conn *conn, reqID uint16, req *Request) (err error) {
 
 	// end request whenever the function block ends
 	defer func() {
 		if err != nil {
 			// abort the request if there is any error
 			// in previous request writing process.
-			c.conn.writeAbortRequest(reqID)
+			conn.writeAbortRequest(reqID)
 			return
 		}
 	}()
 
 	// write request header with specified role
-	err = c.conn.writeBeginRequest(reqID, req.Role, 1)
+	err = conn.writeBeginRequest(reqID, req.Role, 1)
 	if err != nil {
 		return
 	}
-	err = c.conn.writePairs(typeParams, reqID, req.Params)
+	err = conn.writePairs(typeParams, reqID, req.Params)
 	if err != nil {
 		return
 	}
 
 	// write the stdin stream
-	stdinWriter := newWriter(c.conn, typeStdin, reqID)
+	stdinWriter := newWriter(conn, typeStdin, reqID)
 	if req.Stdin != nil {
 		defer req.Stdin.Close()
-		p := make([]byte, 1024)
+		// nvelox: 32 KiB stdin read buffer (was 1 KiB) and do not abort on
+		// valid io.Reader (0, nil) returns.
+		p := make([]byte, 32<<10)
 		var count int
 		for {
 			count, err = req.Stdin.Read(p)
+			if count > 0 {
+				var werr error
+				_, werr = stdinWriter.Write(p[:count])
+				if werr != nil {
+					err = werr
+					stdinWriter.Close()
+					return
+				}
+			}
 			if err == io.EOF {
 				err = nil
-			} else if err != nil {
-				stdinWriter.Close()
-				return
-			}
-			if count == 0 {
 				break
 			}
-
-			_, err = stdinWriter.Write(p[:count])
 			if err != nil {
 				stdinWriter.Close()
 				return
@@ -171,22 +178,25 @@ func (c *client) writeRequest(reqID uint16, req *Request) (err error) {
 	// for filter role, also add the data stream
 	if req.Role == RoleFilter {
 		// write the data stream
-		dataWriter := newWriter(c.conn, typeData, reqID)
+		dataWriter := newWriter(conn, typeData, reqID)
 		defer req.Data.Close()
-		p := make([]byte, 1024)
+		// nvelox: 32 KiB read buffer and handle (0, nil) reads per io.Reader contract.
+		p := make([]byte, 32<<10)
 		var count int
 		for {
 			count, err = req.Data.Read(p)
+			if count > 0 {
+				var werr error
+				_, werr = dataWriter.Write(p[:count])
+				if werr != nil {
+					err = werr
+					return
+				}
+			}
 			if err == io.EOF {
 				err = nil
-			} else if err != nil {
-				return
-			}
-			if count == 0 {
 				break
 			}
-
-			_, err = dataWriter.Write(p[:count])
 			if err != nil {
 				return
 			}
@@ -201,7 +211,7 @@ func (c *client) writeRequest(reqID uint16, req *Request) (err error) {
 // readResponse read the FastCGI stdout and stderr, then write
 // to the response pipe. Protocol error will also be written
 // to the error writer in ResponsePipe.
-func (c *client) readResponse(ctx context.Context, resp *ResponsePipe, req *Request) (err error) {
+func (c *client) readResponse(ctx context.Context, conn *conn, resp *ResponsePipe, req *Request) (err error) {
 
 	var rec record
 	done := make(chan int)
@@ -228,7 +238,7 @@ func (c *client) readResponse(ctx context.Context, resp *ResponsePipe, req *Requ
 			}
 		}
 		close(done)
-	}(c.conn.rwc)
+	}(conn.rwc)
 
 	select {
 	case <-ctx.Done():
@@ -266,7 +276,12 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 	}
 
 	// check if connection exists
-	if c.conn == nil {
+	// nvelox: snapshot conn under c.mu so concurrent Close cannot race or nil c.conn.
+	c.mu.Lock()
+	closed := c.closed
+	conn := c.conn
+	c.mu.Unlock()
+	if closed || conn == nil {
 		err = fmt.Errorf("client connection has been closed")
 		return
 	}
@@ -299,7 +314,7 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 
 	// write the request through request pipe
 	go func() {
-		if err := c.writeRequest(reqID, req); err != nil {
+		if err := c.writeRequest(conn, reqID, req); err != nil {
 			rwError <- err
 		}
 		wg.Done()
@@ -307,7 +322,7 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 
 	// get response from client and write through response pipe
 	go func() {
-		if err := c.readResponse(ctx, resp, req); err != nil {
+		if err := c.readResponse(ctx, conn, resp, req); err != nil {
 			rwError <- err
 		}
 		wg.Done()
@@ -323,6 +338,13 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 		for {
 			select {
 			case err := <-rwError:
+				// nvelox: detect *http.MaxBytesError from r.Body.Read instead of
+				// piping it to stderr so writeResponse / the caller can answer 413.
+				var mbe *http.MaxBytesError
+				if errors.As(err, &mbe) {
+					resp.setTooLarge(mbe)
+					continue
+				}
 				// pass the read / write error to error stream
 				resp.stdErrWriter.Write([]byte(err.Error()))
 				continue
@@ -344,12 +366,17 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 // If the inner connection has been closed before,
 // this method would do nothing and return nil
 func (c *client) Close() (err error) {
-	if c.conn == nil {
-		return
+	// nvelox: guard with c.mu and mark closed instead of nil'ing c.conn so
+	// concurrent Do() goroutines never race or dereference nil.
+	c.mu.Lock()
+	if c.closed || c.conn == nil {
+		c.mu.Unlock()
+		return nil
 	}
-	err = c.conn.Close()
-	c.conn = nil
-	return
+	c.closed = true
+	conn := c.conn
+	c.mu.Unlock()
+	return conn.Close()
 }
 
 // Client is a client interface of FastCGI
@@ -418,6 +445,22 @@ type ResponsePipe struct {
 	stdOutWriter io.WriteCloser
 	stdErrReader io.Reader
 	stdErrWriter io.WriteCloser
+	// nvelox: set when reading the HTTP request body fails with *http.MaxBytesError.
+	mu       sync.Mutex
+	tooLarge *http.MaxBytesError
+}
+
+func (pipes *ResponsePipe) setTooLarge(mbe *http.MaxBytesError) {
+	pipes.mu.Lock()
+	pipes.tooLarge = mbe
+	pipes.mu.Unlock()
+}
+
+func (pipes *ResponsePipe) getTooLarge() *http.MaxBytesError {
+	pipes.mu.Lock()
+	mbe := pipes.tooLarge
+	pipes.mu.Unlock()
+	return mbe
 }
 
 // Close close all writers
@@ -529,7 +572,7 @@ func (pipes *ResponsePipe) writeResponse(w http.ResponseWriter) (err error) {
 		header = strings.TrimSpace(header)
 		val = strings.TrimSpace(val)
 		switch {
-		case header == "Status":
+		case strings.EqualFold(header, "Status"): // nvelox: CGI header names are case-insensitive
 			if len(val) < 3 {
 				w.WriteHeader(http.StatusInternalServerError) // nvelox: as for the other refused heads
 				err = fmt.Errorf("gofast: bogus status (short): %q", val)
@@ -549,6 +592,12 @@ func (pipes *ResponsePipe) writeResponse(w http.ResponseWriter) (err error) {
 		}
 	}
 	if headerLines == 0 || !sawBlankLine {
+		// nvelox: if the request body exceeded max_body_size, answer 413 instead of 500.
+		if mbe := pipes.getTooLarge(); mbe != nil {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			err = mbe
+			return
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		err = fmt.Errorf("gofast: no headers")
 		return
@@ -576,6 +625,10 @@ func (pipes *ResponsePipe) writeResponse(w http.ResponseWriter) (err error) {
 		statusCode = http.StatusOK
 	}
 
+	// nvelox: strip RFC 9110 hop-by-hop headers (and any header nominated by
+	// Connection) before forwarding the FastCGI response headers to the client.
+	removeHopByHopHeaders(headers)
+
 	// Copy headers to rw's headers, after we've decided not to
 	// go into handleInternalRedirect, which won't want its rw
 	// headers to have been touched.
@@ -592,6 +645,32 @@ func (pipes *ResponsePipe) writeResponse(w http.ResponseWriter) (err error) {
 		err = fmt.Errorf("gofast: copy error: %v", err)
 	}
 	return
+}
+
+// nvelox: RFC 9110 hop-by-hop response headers stripped from FastCGI responses.
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func removeHopByHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, f := range strings.Split(v, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				h.Del(f)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
 }
 
 // ClientFunc is a function wrapper of a Client interface

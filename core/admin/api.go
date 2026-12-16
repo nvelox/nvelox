@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +49,11 @@ const (
 
 // maxBodyBytes bounds a JSON request body.
 const maxBodyBytes = 4096
+
+// MaxDenylistTTLSeconds caps finite denylist TTLs to 10 years so multiplying
+// by time.Second can never overflow int64 nanoseconds and wrap negative into
+// a permanent ban.
+const MaxDenylistTTLSeconds = 315360000
 
 type authAttempt struct {
 	failures    int
@@ -411,10 +418,19 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
-	var backends []BackendStatus
-	for name := range s.currentBalancers() {
-		backends = append(backends, BackendStatus{Name: name})
+	balancers := s.currentBalancers()
+	backends := make([]BackendStatus, 0, len(balancers))
+	for name, b := range balancers {
+		var servers []string
+		if b != nil {
+			servers = b.Servers()
+		}
+		if servers == nil {
+			servers = []string{}
+		}
+		backends = append(backends, BackendStatus{Name: name, Servers: servers})
 	}
+	sort.Slice(backends, func(i, j int) bool { return backends[i].Name < backends[j].Name })
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(backends)
 }
@@ -446,16 +462,24 @@ func (s *Server) handleBackendAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !slices.Contains(balancer.Servers(), server) {
+		http.Error(w, "Server not found", http.StatusNotFound)
+		return
+	}
+
+	safeServer := logging.SanitizeLogField(server)
+	safeBackend := logging.SanitizeLogField(backendName)
+
 	switch action {
 	case "drain":
 		balancer.MarkDraining(server)
-		logging.Info("[ADMIN] Server %s in %s marked as draining", server, backendName)
+		logging.Info("[ADMIN] Server %s in %s marked as draining", safeServer, safeBackend)
 	case "enable":
 		balancer.UpdateStatus(server, true)
-		logging.Info("[ADMIN] Server %s in %s enabled", server, backendName)
+		logging.Info("[ADMIN] Server %s in %s enabled", safeServer, safeBackend)
 	case "disable":
 		balancer.UpdateStatus(server, false)
-		logging.Info("[ADMIN] Server %s in %s disabled", server, backendName)
+		logging.Info("[ADMIN] Server %s in %s disabled", safeServer, safeBackend)
 	default:
 		http.Error(w, "Unknown action", http.StatusBadRequest)
 		return
@@ -468,7 +492,7 @@ func (s *Server) handleBackendAction(w http.ResponseWriter, r *http.Request) {
 // denylistRequest is the POST/DELETE body for /api/v1/denylist.
 type denylistRequest struct {
 	IP         string `json:"ip"`          // IP or CIDR
-	TTLSeconds int    `json:"ttl_seconds"` // <=0 = never expires
+	TTLSeconds int64  `json:"ttl_seconds"` // <=0 = never expires
 }
 
 // handleDenylist manages the runtime IP/CIDR denylist:
@@ -497,6 +521,10 @@ func (s *Server) handleDenylist(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
+		if req.TTLSeconds > MaxDenylistTTLSeconds {
+			http.Error(w, fmt.Sprintf("ttl_seconds exceeds maximum (%d)", MaxDenylistTTLSeconds), http.StatusBadRequest)
+			return
+		}
 		var ttl time.Duration
 		if req.TTLSeconds > 0 {
 			ttl = time.Duration(req.TTLSeconds) * time.Second
@@ -521,7 +549,7 @@ func (s *Server) handleDenylist(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existed := s.dynDeny.Remove(cidr)
-		logging.Info("[ADMIN] denylist remove %s existed=%v (total=%d)", cidr, existed, s.dynDeny.Count())
+		logging.Info("[ADMIN] denylist remove %s existed=%v (total=%d)", logging.SanitizeLogField(cidr), existed, s.dynDeny.Count())
 		json.NewEncoder(w).Encode(map[string]any{"status": "removed", "cidr": cidr, "existed": existed})
 
 	default:

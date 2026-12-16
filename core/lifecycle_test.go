@@ -242,7 +242,7 @@ func TestReconcileBackends_Removed(t *testing.T) {
 	cfg := &config.Config{
 		Backends: []config.Backend{
 			{Name: "be", Balance: "roundrobin", Servers: []string{"10.0.0.1:80"},
-				StickySession: config.StickyConfig{Type: "cookie", TTL: "1m"}},
+				StickySession: config.StickyConfig{Type: "header", HeaderName: "X-Session", TTL: "1m"}},
 		},
 	}
 	engine := NewEngine(cfg)
@@ -294,34 +294,34 @@ func TestReconcileBackends_Added(t *testing.T) {
 
 // TestReconcileBackends_StickyPreservedAcrossReload: a sticky store keyed
 // by a backend name that survives reload must keep the same Store instance,
-// so client cookies issued before the reload still resolve to the same
-// upstream server afterward.
+// so stateful header/ip_hash bindings recorded before the reload still resolve
+// to the same upstream server afterward.
 func TestReconcileBackends_StickyPreservedAcrossReload(t *testing.T) {
 	cfg := &config.Config{
 		Backends: []config.Backend{
 			{Name: "be", Balance: "roundrobin", Servers: []string{"10.0.0.1:80"},
-				StickySession: config.StickyConfig{Type: "cookie", TTL: "1h"}},
+				StickySession: config.StickyConfig{Type: "header", HeaderName: "X-Session", TTL: "1h"}},
 		},
 	}
 	engine := NewEngine(cfg)
 	engine.initBackends()
 	store := engine.StickyStores["be"]
-	// Set a known cookie → server mapping.
-	store.Set("cookie-A", "10.0.0.1:80")
+	// Set a known session → server mapping.
+	store.Set("session-A", "10.0.0.1:80")
 
 	// Reload with a server-list change but same backend name.
 	newCfg := &config.Config{
 		Backends: []config.Backend{
 			{Name: "be", Balance: "roundrobin", Servers: []string{"10.0.0.1:80", "10.0.0.2:80"},
-				StickySession: config.StickyConfig{Type: "cookie", TTL: "1h"}},
+				StickySession: config.StickyConfig{Type: "header", HeaderName: "X-Session", TTL: "1h"}},
 		},
 	}
 	engine.reconcileBackends(newCfg)
 
 	if engine.StickyStores["be"] != store {
-		t.Error("sticky store instance must survive reload; cookies would otherwise be invalidated")
+		t.Error("sticky store instance must survive reload; sessions would otherwise be invalidated")
 	}
-	if got := store.Get("cookie-A"); got != "10.0.0.1:80" {
+	if got := store.Get("session-A"); got != "10.0.0.1:80" {
 		t.Errorf("sticky lookup after reload: got %q, want 10.0.0.1:80", got)
 	}
 }

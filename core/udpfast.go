@@ -170,8 +170,16 @@ func (e *Engine) startUDPFast(plan *udpInterfacePlan, h *ProxyEventHandler) erro
 		if l == nil {
 			return fmt.Errorf("no udp listener for interface address %s", a)
 		}
-		binds = append(binds, relay.UDPBind{Addr: a, Device: plan.deviceOf[a], PerLoop: true, ReusePort: true, Data: l,
-			Destinations: l.proxyTrust.enabled()})
+		perLoop := l.rangeSize < n
+		binds = append(binds, relay.UDPBind{
+			Addr:         a,
+			Device:       plan.deviceOf[a],
+			PerLoop:      perLoop,
+			ReusePort:    true,
+			Loop:         l.rangeIndex % n,
+			Data:         l,
+			Destinations: l.proxyTrust.enabled(),
+		})
 	}
 	// A port shared through SO_REUSEPORT would also be shared with another
 	// nvelox started by the same user, which would then take a part of the
@@ -253,23 +261,20 @@ func (u *udpFast) Opened(s *relay.UDPSession) bool {
 	// arrives anywhere else is an ordinary client.
 	peerTrusted := l.proxyTrust.shared().TrustsIP(ip) && (len(l.proxyInterfaces) == 0 || s.OnDevice())
 
-	// The access policy first, when the peer is the client: a source it
-	// refuses takes nothing from the listener's rate, which is for the
-	// clients the listener serves. (A relay's client is checked when its
-	// header names it.)
+	// The access policy and rate limit first when the peer IS the client:
+	// a source the policy refuses takes nothing from the listener's rate.
+	// For a trusted relay, both are deferred to Arrived() until AFTER PROXY
+	// header / HMAC signature verification so spoofed datagrams claiming a
+	// relay IP cannot exhaust the listener's rate limiter.
 	if !peerTrusted {
 		if ok, status := h.l4Admit(l, ip); !ok {
 			u.refuse(s, l, udpDropOfStatus(status), status)
 			return false
 		}
-	}
-	if rl, ok := e.RateLimiters[l.Name]; ok && !rl.Allow() {
-		if peerTrusted {
-			h.udpDrops.noteIP(udpDropRateLimit, l.Name, from.Addr())
-		} else {
+		if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
 			u.refuse(s, l, udpDropRateLimit, l4StatusRateLimited)
+			return false
 		}
-		return false
 	}
 	if peerTrusted {
 		// Until a valid header names a client the policy admits, the
@@ -387,6 +392,11 @@ func (u *udpFast) Arrived(s *relay.UDPSession, data []byte) ([]byte, bool) {
 		key := addrKey(ip)
 		ok, status := h.l4Admit(l, ip)
 		reason := udpDropOfStatus(status)
+		if ok {
+			if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
+				ok, status, reason = false, l4StatusRateLimited, udpDropRateLimit
+			}
+		}
 		if ok {
 			if reason = h.udpSessions.acquire(key); reason != "" {
 				ok, status = false, l4StatusRateLimited

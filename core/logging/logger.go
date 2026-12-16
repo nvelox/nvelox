@@ -192,9 +192,7 @@ func Init(logLevel string, accessPath, errorPath string) error {
 	if accessPath != "" {
 		f, warn, err := openLogFile(accessPath)
 		if err != nil {
-			if next.errorFile != nil {
-				next.errorFile.f.Close()
-			}
+			next.errorFile.close()
 			return fmt.Errorf("failed to open access log: %w", err)
 		}
 		if warn != "" {
@@ -207,8 +205,13 @@ func Init(logLevel string, accessPath, errorPath string) error {
 	next.accessW = accessWriter
 
 	// Atomic swap: concurrent readers see either the old or the new
-	// state in full — never a torn mix.
-	current.Store(next)
+	// state in full — never a torn mix. Close previously opened log files
+	// (never stdout/stderr) to avoid leaking file descriptors across re-inits.
+	old := current.Swap(next)
+	if old != nil {
+		old.accessFile.close()
+		old.errorFile.close()
+	}
 	for _, w := range warnings {
 		Warn("%s", w)
 	}
@@ -336,13 +339,19 @@ func escapeQuoted(s string) string {
 // fetchSite / fetchDest are the request's Sec-Fetch-Site / Sec-Fetch-Dest
 // headers ("" when absent) and tls whether it arrived over TLS (HTTPS,
 // including HTTP/3).
+// maxPooledLineBufCap bounds the capacity of buffers returned to lineBufs so
+// an occasional huge log line never pins oversized slices in the sync.Pool.
+const maxPooledLineBufCap = 8192
+
 func AccessHTTP(clientIP, host, method, path, proto string, status int, bytes int64, duration float64, backend, userAgent, fetchSite, fetchDest string, tls bool, requestID, site string) {
 	bp := lineBufs.Get().(*[]byte)
 	b := AppendAccessHTTP((*bp)[:0], clientIP, host, method, path, proto, status, bytes, duration, backend, userAgent,
 		fetchSite, fetchDest, tls, requestID, site)
 	WriteAccess(b)
-	*bp = b
-	lineBufs.Put(bp)
+	if cap(b) <= maxPooledLineBufCap {
+		*bp = b
+		lineBufs.Put(bp)
+	}
 }
 
 var lineBufs = sync.Pool{New: func() any { b := make([]byte, 0, 512); return &b }}
@@ -382,7 +391,7 @@ func AppendAccessHTTPHead(b []byte, clientIP, host, method, path, proto string) 
 	}
 	b = appendSanitized(b, clientIP)
 	b = append(b, " - "...)
-	b = appendSanitized(b, host)
+	b = appendSanitizedToken(b, host)
 	b = append(b, ' ', '"')
 	b = appendSanitized(b, method)
 	b = append(b, ' ')
@@ -435,6 +444,41 @@ func AppendAccessHTTPTail(b []byte, userAgent, fetchSite, fetchDest string, tls 
 	b = append(b, " site="...)
 	b = appendSanitized(b, site)
 	return append(b, '\n')
+}
+
+// appendSanitizedToken appends s sanitized for an unquoted space-delimited
+// access-log field (such as Host): spaces become '_' and '"' becomes \x22 in
+// addition to control-character sanitization, so an attacker cannot split the
+// token or forge subsequent CLF fields.
+func appendSanitizedToken(b []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c > 0x20 && c < 0x7f && c != '"':
+			b = append(b, c)
+		case c == ' ':
+			b = append(b, '_')
+		case c == '"':
+			b = append(b, `\x22`...)
+		case c >= 0x80:
+			n, bad := logRuneAt(s, i)
+			if bad {
+				b = append(b, '?')
+			} else {
+				b = append(b, s[i:i+n]...)
+			}
+			i += n - 1
+		case c == '\n':
+			b = append(b, '\\', 'n')
+		case c == '\r':
+			b = append(b, '\\', 'r')
+		case c == '\t':
+			b = append(b, '\\', 't')
+		default:
+			b = append(b, '?')
+		}
+	}
+	return b
 }
 
 // appendSanitized appends SanitizeLogField(s).

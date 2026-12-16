@@ -6,8 +6,28 @@ import (
 	"strings"
 )
 
+var preRenderedPages map[int][]byte
+
+func init() {
+	preRenderedPages = make(map[int][]byte, 64)
+	for code := 400; code < 600; code++ {
+		if http.StatusText(code) != "" {
+			preRenderedPages[code] = renderErrorPage(code)
+		}
+	}
+}
+
 // DefaultErrorPage returns a styled HTML error page for the given status code.
+// Standard 4xx/5xx pages are pre-rendered once at init() to avoid per-error
+// string formatting and allocations.
 func DefaultErrorPage(statusCode int) []byte {
+	if page, ok := preRenderedPages[statusCode]; ok {
+		return page
+	}
+	return renderErrorPage(statusCode)
+}
+
+func renderErrorPage(statusCode int) []byte {
 	title := http.StatusText(statusCode)
 	if title == "" {
 		title = "Error"
@@ -34,11 +54,13 @@ func DefaultErrorPage(statusCode int) []byte {
 
 	description := errorDescription(statusCode)
 
-	html := strings.ReplaceAll(pageTemplate, "{{STATUS}}", fmt.Sprintf("%d", statusCode))
-	html = strings.ReplaceAll(html, "{{TITLE}}", title)
-	html = strings.ReplaceAll(html, "{{COLOR}}", color)
-	html = strings.ReplaceAll(html, "{{ICON}}", icon)
-	html = strings.ReplaceAll(html, "{{DESCRIPTION}}", description)
+	html := strings.NewReplacer(
+		"{{STATUS}}", fmt.Sprintf("%d", statusCode),
+		"{{TITLE}}", title,
+		"{{COLOR}}", color,
+		"{{ICON}}", icon,
+		"{{DESCRIPTION}}", description,
+	).Replace(pageTemplate)
 
 	return []byte(html)
 }

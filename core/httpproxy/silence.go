@@ -3,7 +3,7 @@ package httpproxy
 import (
 	"fmt"
 	"io"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"nvelox/config"
@@ -26,29 +26,63 @@ type silenceBody struct {
 	io.ReadCloser
 	limit  time.Duration
 	server string
+
+	mu     sync.Mutex
+	gen    uint64
+	active bool
+	closed bool
+	fired  bool
 	timer  *time.Timer
-	fired  atomic.Bool
 }
 
 func newSilenceBody(rc io.ReadCloser, limit time.Duration, server string) *silenceBody {
-	b := &silenceBody{ReadCloser: rc, limit: limit, server: server}
-	b.timer = time.AfterFunc(limit, b.expire)
-	b.timer.Stop()
-	return b
+	return &silenceBody{ReadCloser: rc, limit: limit, server: server}
 }
 
 // expire closes the body under the read waiting on it, which ends that read
-// with an error.
-func (b *silenceBody) expire() {
-	b.fired.Store(true)
+// with an error. Guarded by gen + active under mu so a late timer callback
+// from a completed read can never close the body during a subsequent read.
+func (b *silenceBody) expire(gen uint64) {
+	b.mu.Lock()
+	if !b.active || b.closed || b.gen != gen {
+		b.mu.Unlock()
+		return
+	}
+	b.fired = true
+	b.active = false
+	b.timer = nil
+	b.gen++
+	b.mu.Unlock()
 	_ = b.ReadCloser.Close()
 }
 
 func (b *silenceBody) Read(p []byte) (int, error) {
-	b.timer.Reset(b.limit)
+	b.mu.Lock()
+	if !b.closed {
+		b.active = true
+		if b.timer == nil {
+			gen := b.gen
+			b.timer = time.AfterFunc(b.limit, func() { b.expire(gen) })
+		} else {
+			b.timer.Reset(b.limit)
+		}
+	}
+	b.mu.Unlock()
+
 	n, err := b.ReadCloser.Read(p)
-	b.timer.Stop()
-	if err != nil && err != io.EOF && b.fired.Load() {
+
+	b.mu.Lock()
+	b.active = false
+	if b.timer != nil && !b.timer.Stop() {
+		// Timer already fired; advance gen and drop b.timer so the late
+		// callback cannot affect any subsequent Read.
+		b.timer = nil
+		b.gen++
+	}
+	fired := b.fired
+	b.mu.Unlock()
+
+	if err != nil && err != io.EOF && fired {
 		// ReverseProxy logs it ("read error during body copy") and aborts
 		// the response.
 		err = fmt.Errorf("backend server %s sent nothing for %v (its timeouts.read)", b.server, b.limit)
@@ -57,6 +91,14 @@ func (b *silenceBody) Read(p []byte) (int, error) {
 }
 
 func (b *silenceBody) Close() error {
-	b.timer.Stop()
+	b.mu.Lock()
+	b.closed = true
+	b.active = false
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+		b.gen++
+	}
+	b.mu.Unlock()
 	return b.ReadCloser.Close()
 }

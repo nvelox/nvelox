@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -43,11 +44,11 @@ func TestHistogram(t *testing.T) {
 	h.Observe(15)
 	h.Observe(150)
 
-	if h.count != 3 {
-		t.Errorf("expected count 3, got %d", h.count)
+	if h.Count() != 3 {
+		t.Errorf("expected count 3, got %d", h.Count())
 	}
-	if h.sum != 170 {
-		t.Errorf("expected sum 170, got %f", h.sum)
+	if h.Sum() != 170 {
+		t.Errorf("expected sum 170, got %f", h.Sum())
 	}
 }
 
@@ -159,5 +160,105 @@ func TestCardinalityCap_Gauge(t *testing.T) {
 	}
 	if r.DroppedSeries() < 2 {
 		t.Errorf("expected >=2 dropped gauges, got %d", r.DroppedSeries())
+	}
+}
+
+func TestHistogram_CumulativeBucketsNoDoubleSumming(t *testing.T) {
+	r := &Registry{}
+	h := r.GetHistogram("lat")
+	// Default buckets: 1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 10000
+	h.Observe(5)   // fits in le=5, 10, 25, ...
+	h.Observe(15)  // fits in le=25, 50, ...
+	h.Observe(150) // fits in le=250, 500, ...
+
+	w := httptest.NewRecorder()
+	r.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	out := w.Body.String()
+
+	wantLines := []string{
+		`lat_bucket{le="1"} 0`,
+		`lat_bucket{le="5"} 1`,
+		`lat_bucket{le="10"} 1`,
+		`lat_bucket{le="25"} 2`,
+		`lat_bucket{le="50"} 2`,
+		`lat_bucket{le="100"} 2`,
+		`lat_bucket{le="250"} 3`,
+		`lat_bucket{le="10000"} 3`,
+		`lat_bucket{le="+Inf"} 3`,
+		`lat_count 3`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("expected %q in output:\n%s", want, out)
+		}
+	}
+}
+
+func TestHistogram_ConcurrentObserveAndScrape(t *testing.T) {
+	r := &Registry{}
+	h := r.GetHistogram("conc_ms")
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				h.Observe(float64((id*i)%500 + 1))
+			}
+		}(g)
+	}
+	for s := 0; s < 4; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			handler := r.Handler()
+			for i := 0; i < 50; i++ {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+			}
+		}()
+	}
+	wg.Wait()
+
+	if h.Count() != 1600 {
+		t.Errorf("expected 1600 observations, got %d", h.Count())
+	}
+}
+
+func TestLabelValueEscaping(t *testing.T) {
+	r := &Registry{}
+	r.GetCounter("esc_total", map[string]string{
+		"path": "/a\\b\"c\nd",
+	}).Inc()
+
+	w := httptest.NewRecorder()
+	r.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	out := w.Body.String()
+
+	want := "esc_total{path=\"/a\\\\b\\\"c\\nd\"} 1\n"
+	if out != want {
+		t.Errorf("output = %q, want %q", out, want)
+	}
+}
+
+func TestDroppedSeriesExportedOnlyWhenNonZero(t *testing.T) {
+	r := &Registry{}
+	r.GetCounter("ok", map[string]string{"k": "v"}).Inc()
+
+	w := httptest.NewRecorder()
+	r.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if strings.Contains(w.Body.String(), "nvelox_metrics_dropped_series_total") {
+		t.Fatalf("did not expect dropped series metric when 0:\n%s", w.Body.String())
+	}
+
+	// Already registered 1 counter ("ok"), so adding MaxSeriesPerMetricType+2 more drops 3.
+	for i := 0; i < MaxSeriesPerMetricType+2; i++ {
+		r.GetCounter("cap", map[string]string{"i": fmt.Sprintf("%d", i)}).Inc()
+	}
+	w = httptest.NewRecorder()
+	r.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(w.Body.String(), "nvelox_metrics_dropped_series_total 3\n") {
+		t.Errorf("expected nvelox_metrics_dropped_series_total 3 in output")
 	}
 }

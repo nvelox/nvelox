@@ -2,6 +2,7 @@ package lb
 
 import (
 	"errors"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,32 @@ type Balancer interface {
 	Servers() []string
 }
 
+type healthySnapshot struct {
+	healthy []string
+	allOut  bool
+}
+
+type paddedCounter struct {
+	count atomic.Int64
+	_     [56]byte
+}
+
+type leastConnSnapshot struct {
+	healthy []string
+	counts  []*paddedCounter
+	byAddr  map[string]*paddedCounter
+	allOut  bool
+}
+
+func containsStr(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
 // activeServers returns, in configuration order, the servers that are up
 // (status) and not passively ejected at now. When passive ejections would
 // leave none, it returns every server that is up, ejected or not, and
@@ -81,29 +108,53 @@ func ejectedNow(ejected map[string]time.Time, server string) bool {
 	return ok && time.Now().Before(until)
 }
 
-// keepEjections drops the ejections of servers that are no longer in all.
-func keepEjections(ejected map[string]time.Time, all []string) map[string]time.Time {
-	kept := make(map[string]time.Time, len(ejected))
+// pruneEjectionsLocked drops ejections and stops timers for servers that are no
+// longer in all. mu must be held.
+func pruneEjectionsLocked(ejected map[string]time.Time, timers map[string]*time.Timer, all []string) {
+	keep := make(map[string]struct{}, len(all))
 	for _, s := range all {
-		if until, ok := ejected[s]; ok {
-			kept[s] = until
+		keep[s] = struct{}{}
+	}
+	for s := range ejected {
+		if _, ok := keep[s]; !ok {
+			delete(ejected, s)
 		}
 	}
-	return kept
+	for s, t := range timers {
+		if _, ok := keep[s]; !ok {
+			t.Stop()
+			delete(timers, s)
+		}
+	}
 }
 
-// scheduleEjectionEnd rebuilds the healthy list once the ejection of server
-// that ends at until expires. A newer ejection of the same server (another
-// until) is left alone; its own timer ends it.
-func scheduleEjectionEnd(mu *sync.RWMutex, ejected *map[string]time.Time, server string, until time.Time, rebuild func()) {
-	time.AfterFunc(time.Until(until), func() {
+// stopEjectionTimerLocked stops and removes any pending ejection timer for
+// server. mu must be held.
+func stopEjectionTimerLocked(timers map[string]*time.Timer, server string) {
+	if t, ok := timers[server]; ok {
+		t.Stop()
+		delete(timers, server)
+	}
+}
+
+// setEjectionTimerLocked replaces any existing ejection timer for server and
+// schedules rebuild when the ejection expires. mu must be held.
+func setEjectionTimerLocked(mu *sync.RWMutex, ejected map[string]time.Time, timers map[string]*time.Timer, server string, d time.Duration, until time.Time, rebuild func()) {
+	stopEjectionTimerLocked(timers, server)
+	var t *time.Timer
+	t = time.AfterFunc(d, func() {
 		mu.Lock()
 		defer mu.Unlock()
-		if cur, ok := (*ejected)[server]; ok && cur.Equal(until) {
-			delete(*ejected, server)
+		if timers[server] != t {
+			return
+		}
+		delete(timers, server)
+		if cur, ok := ejected[server]; ok && cur.Equal(until) {
+			delete(ejected, server)
 			rebuild()
 		}
 	})
+	timers[server] = t
 }
 
 // NewBalancer creates a new load balancer based on the algorithm name.
@@ -122,46 +173,49 @@ func NewBalancer(algorithm string, servers []string) Balancer {
 
 // RoundRobin implementation.
 type RoundRobin struct {
-	allServers []string             // Immutable configuration
-	status     map[string]bool      // Current status (active checks / admin)
-	ejected    map[string]time.Time // Passive ejections (until)
+	_       [64]byte
+	current atomic.Uint64
+	_       [56]byte
+	snap    atomic.Pointer[healthySnapshot]
 
-	mu      sync.RWMutex
-	healthy []string // Derived active list
-	allOut  bool     // every server that is up is ejected: they are in healthy anyway
-	current uint64
+	mu          sync.RWMutex
+	allServers  []string             // Configured server list
+	status      map[string]bool      // Current status (active checks / admin)
+	ejected     map[string]time.Time // Passive ejections (until)
+	ejectTimers map[string]*time.Timer
+	allOut      bool // every server that is up is ejected: they are in healthy anyway
 }
 
 func NewRoundRobin(servers []string) *RoundRobin {
-	// Deep copy servers
 	all := make([]string, len(servers))
 	copy(all, servers)
 
-	// Initially all UP
-	status := make(map[string]bool)
+	status := make(map[string]bool, len(all))
 	for _, s := range all {
 		status[s] = true
 	}
 
-	return &RoundRobin{
-		allServers: all,
-		status:     status,
-		ejected:    make(map[string]time.Time),
-		healthy:    all, // Initial healthy list is full list
+	healthy := make([]string, len(all))
+	copy(healthy, all)
+
+	b := &RoundRobin{
+		allServers:  all,
+		status:      status,
+		ejected:     make(map[string]time.Time),
+		ejectTimers: make(map[string]*time.Timer),
 	}
+	b.snap.Store(&healthySnapshot{healthy: healthy})
+	return b
 }
 
 func (b *RoundRobin) Next() (string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	if len(b.healthy) == 0 {
-		return "", errors.New("no healthy backends available")
+	snap := b.snap.Load()
+	n := uint64(len(snap.healthy))
+	if n == 0 {
+		return "", ErrNoServers
 	}
-
-	next := atomic.AddUint64(&b.current, 1)
-	idx := (next - 1) % uint64(len(b.healthy))
-	return b.healthy[idx], nil
+	idx := (b.current.Add(1) - 1) % n
+	return snap.healthy[idx], nil
 }
 
 func (b *RoundRobin) UpdateStatus(server string, healthy bool) {
@@ -171,22 +225,31 @@ func (b *RoundRobin) UpdateStatus(server string, healthy bool) {
 	b.status[server] = healthy
 	if healthy {
 		delete(b.ejected, server) // an explicit "up" ends a passive ejection
+		stopEjectionTimerLocked(b.ejectTimers, server)
 	}
 	b.rebuildLocked()
 }
 
-// rebuildLocked recomputes the healthy list, preserving order. b.mu held.
+// rebuildLocked recomputes and publishes the healthy snapshot, preserving order. b.mu held.
 func (b *RoundRobin) rebuildLocked() {
-	b.healthy, b.allOut = activeServers(b.allServers, b.status, b.ejected, time.Now())
+	healthy, allOut := activeServers(b.allServers, b.status, b.ejected, time.Now())
+	b.allOut = allOut
+	b.snap.Store(&healthySnapshot{healthy: healthy, allOut: allOut})
 }
 
 func (b *RoundRobin) Eject(server string, d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if d <= 0 {
+		delete(b.ejected, server)
+		stopEjectionTimerLocked(b.ejectTimers, server)
+		b.rebuildLocked()
+		return
+	}
 	until := time.Now().Add(d)
 	b.ejected[server] = until
 	b.rebuildLocked()
-	scheduleEjectionEnd(&b.mu, &b.ejected, server, until, b.rebuildLocked)
+	setEjectionTimerLocked(&b.mu, b.ejected, b.ejectTimers, server, d, until, b.rebuildLocked)
 }
 
 func (b *RoundRobin) Servers() []string {
@@ -203,9 +266,7 @@ func (b *RoundRobin) MarkDraining(server string) {
 }
 
 func (b *RoundRobin) AllOut() bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.allOut
+	return b.snap.Load().allOut
 }
 
 func (b *RoundRobin) IsHealthy(server string) bool {
@@ -219,70 +280,93 @@ func (b *RoundRobin) UpdateServers(servers []string) {
 	defer b.mu.Unlock()
 	b.allServers = make([]string, len(servers))
 	copy(b.allServers, servers)
-	b.status = make(map[string]bool)
+	newStatus := make(map[string]bool, len(b.allServers))
 	for _, s := range b.allServers {
-		b.status[s] = true
+		if st, ok := b.status[s]; ok {
+			newStatus[s] = st
+		} else {
+			newStatus[s] = true
+		}
 	}
-	b.ejected = keepEjections(b.ejected, b.allServers)
+	b.status = newStatus
+	pruneEjectionsLocked(b.ejected, b.ejectTimers, b.allServers)
 	b.rebuildLocked()
 }
 
 func (b *RoundRobin) NextExcluding(exclude []string) (string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	excl := make(map[string]bool, len(exclude))
-	for _, e := range exclude {
-		excl[e] = true
+	snap := b.snap.Load()
+	healthy := snap.healthy
+	n := uint64(len(healthy))
+	if n == 0 {
+		return "", ErrNoServers
 	}
-	for i := 0; i < len(b.healthy); i++ {
-		next := atomic.AddUint64(&b.current, 1)
-		idx := (next - 1) % uint64(len(b.healthy))
-		s := b.healthy[idx]
-		if !excl[s] {
+	start := b.current.Add(1) - 1
+	if len(exclude) == 0 {
+		return healthy[start%n], nil
+	}
+	if len(exclude) <= 8 {
+		for i := uint64(0); i < n; i++ {
+			s := healthy[(start+i)%n]
+			if !containsStr(exclude, s) {
+				return s, nil
+			}
+		}
+		return "", ErrNoServers
+	}
+	excl := make(map[string]struct{}, len(exclude))
+	for _, e := range exclude {
+		excl[e] = struct{}{}
+	}
+	for i := uint64(0); i < n; i++ {
+		s := healthy[(start+i)%n]
+		if _, ok := excl[s]; !ok {
 			return s, nil
 		}
 	}
 	return "", ErrNoServers
 }
 
-// Random implementation. Selection uses math/rand/v2's top-level
-// functions, which are safe for concurrent use: Next and NextExcluding run
-// under the read lock, so a shared *rand.Rand (not goroutine-safe) raced.
+// Random implementation. Selection uses math/rand/v2's top-level functions,
+// which are safe for concurrent lock-free use against immutable snapshots.
 type Random struct {
-	allServers []string
-	status     map[string]bool
-	ejected    map[string]time.Time
+	snap atomic.Pointer[healthySnapshot]
 
-	mu      sync.RWMutex
-	healthy []string
-	allOut  bool // every server that is up is ejected: they are in healthy anyway
+	mu          sync.RWMutex
+	allServers  []string
+	status      map[string]bool
+	ejected     map[string]time.Time
+	ejectTimers map[string]*time.Timer
+	allOut      bool // every server that is up is ejected: they are in healthy anyway
 }
 
 func NewRandom(servers []string) *Random {
 	all := make([]string, len(servers))
 	copy(all, servers)
 
-	status := make(map[string]bool)
+	status := make(map[string]bool, len(all))
 	for _, s := range all {
 		status[s] = true
 	}
 
-	return &Random{
-		allServers: all,
-		status:     status,
-		ejected:    make(map[string]time.Time),
-		healthy:    all,
+	healthy := make([]string, len(all))
+	copy(healthy, all)
+
+	r := &Random{
+		allServers:  all,
+		status:      status,
+		ejected:     make(map[string]time.Time),
+		ejectTimers: make(map[string]*time.Timer),
 	}
+	r.snap.Store(&healthySnapshot{healthy: healthy})
+	return r
 }
 
 func (b *Random) Next() (string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	if len(b.healthy) == 0 {
-		return "", errors.New("no healthy backends available")
+	snap := b.snap.Load()
+	if len(snap.healthy) == 0 {
+		return "", ErrNoServers
 	}
-	return b.healthy[rand.IntN(len(b.healthy))], nil
+	return snap.healthy[rand.IntN(len(snap.healthy))], nil
 }
 
 func (b *Random) UpdateStatus(server string, healthy bool) {
@@ -292,22 +376,31 @@ func (b *Random) UpdateStatus(server string, healthy bool) {
 	b.status[server] = healthy
 	if healthy {
 		delete(b.ejected, server)
+		stopEjectionTimerLocked(b.ejectTimers, server)
 	}
 	b.rebuildLocked()
 }
 
-// rebuildLocked recomputes the healthy list. b.mu held.
+// rebuildLocked recomputes and publishes the healthy snapshot. b.mu held.
 func (b *Random) rebuildLocked() {
-	b.healthy, b.allOut = activeServers(b.allServers, b.status, b.ejected, time.Now())
+	healthy, allOut := activeServers(b.allServers, b.status, b.ejected, time.Now())
+	b.allOut = allOut
+	b.snap.Store(&healthySnapshot{healthy: healthy, allOut: allOut})
 }
 
 func (b *Random) Eject(server string, d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if d <= 0 {
+		delete(b.ejected, server)
+		stopEjectionTimerLocked(b.ejectTimers, server)
+		b.rebuildLocked()
+		return
+	}
 	until := time.Now().Add(d)
 	b.ejected[server] = until
 	b.rebuildLocked()
-	scheduleEjectionEnd(&b.mu, &b.ejected, server, until, b.rebuildLocked)
+	setEjectionTimerLocked(&b.mu, b.ejected, b.ejectTimers, server, d, until, b.rebuildLocked)
 }
 
 func (b *Random) Servers() []string {
@@ -324,9 +417,7 @@ func (r *Random) MarkDraining(server string) {
 }
 
 func (r *Random) AllOut() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.allOut
+	return r.snap.Load().allOut
 }
 
 func (r *Random) IsHealthy(server string) bool {
@@ -340,90 +431,134 @@ func (r *Random) UpdateServers(servers []string) {
 	defer r.mu.Unlock()
 	r.allServers = make([]string, len(servers))
 	copy(r.allServers, servers)
-	r.status = make(map[string]bool)
+	newStatus := make(map[string]bool, len(r.allServers))
 	for _, s := range r.allServers {
-		r.status[s] = true
+		if st, ok := r.status[s]; ok {
+			newStatus[s] = st
+		} else {
+			newStatus[s] = true
+		}
 	}
-	r.ejected = keepEjections(r.ejected, r.allServers)
+	r.status = newStatus
+	pruneEjectionsLocked(r.ejected, r.ejectTimers, r.allServers)
 	r.rebuildLocked()
 }
 
 func (r *Random) NextExcluding(exclude []string) (string, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	excl := make(map[string]bool, len(exclude))
-	for _, e := range exclude {
-		excl[e] = true
-	}
-	candidates := make([]string, 0, len(r.healthy))
-	for _, s := range r.healthy {
-		if !excl[s] {
-			candidates = append(candidates, s)
-		}
-	}
-	if len(candidates) == 0 {
+	snap := r.snap.Load()
+	healthy := snap.healthy
+	if len(healthy) == 0 {
 		return "", ErrNoServers
 	}
-	return candidates[rand.IntN(len(candidates))], nil
+	if len(exclude) == 0 {
+		return healthy[rand.IntN(len(healthy))], nil
+	}
+	var excl map[string]struct{}
+	if len(exclude) > 8 {
+		excl = make(map[string]struct{}, len(exclude))
+		for _, e := range exclude {
+			excl[e] = struct{}{}
+		}
+	}
+	chosen := ""
+	count := 0
+	for _, s := range healthy {
+		if excl != nil {
+			if _, ok := excl[s]; ok {
+				continue
+			}
+		} else if containsStr(exclude, s) {
+			continue
+		}
+		count++
+		if count == 1 || rand.IntN(count) == 0 {
+			chosen = s
+		}
+	}
+	if count == 0 {
+		return "", ErrNoServers
+	}
+	return chosen, nil
 }
 
-// LeastConn implementation
+// LeastConn implementation.
 type LeastConn struct {
-	allServers []string
-	status     map[string]bool
-	ejected    map[string]time.Time
+	_        [64]byte
+	tieBreak atomic.Uint64
+	_        [56]byte
+	snap     atomic.Pointer[leastConnSnapshot]
 
-	mu      sync.RWMutex
-	healthy []string
-	allOut  bool // every server that is up is ejected: they are in healthy anyway
+	mu          sync.RWMutex
+	allServers  []string
+	status      map[string]bool
+	ejected     map[string]time.Time
+	ejectTimers map[string]*time.Timer
+	allOut      bool // every server that is up is ejected: they are in healthy anyway
 
-	conns map[string]int64 // map[server_addr]count
+	conns  map[string]*paddedCounter // mutable under mu
+	byAddr map[string]*paddedCounter // immutable map shared with snapshots
 }
 
 func NewLeastConn(servers []string) *LeastConn {
 	all := make([]string, len(servers))
 	copy(all, servers)
 
-	status := make(map[string]bool)
-	conns := make(map[string]int64)
+	status := make(map[string]bool, len(all))
+	conns := make(map[string]*paddedCounter, len(all))
 	for _, s := range all {
 		status[s] = true
-		conns[s] = 0
-	}
-
-	return &LeastConn{
-		allServers: all,
-		status:     status,
-		ejected:    make(map[string]time.Time),
-		healthy:    all,
-		conns:      conns,
-	}
-}
-
-func (b *LeastConn) Next() (string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	if len(b.healthy) == 0 {
-		return "", errors.New("no healthy backends available")
-	}
-
-	best := b.healthy[0]
-	min := b.conns[best] // Start with first healthy
-
-	for _, s := range b.healthy[1:] {
-		c := b.conns[s]
-		if c < min {
-			best = s
-			min = c
+		if _, ok := conns[s]; !ok {
+			conns[s] = &paddedCounter{}
 		}
 	}
 
-	// We optimistically increment here to avoid thundering herd if multiple calls happen before Connect?
-	// No, strict implementation waits for OnConnect.
-	// But to avoid race where all pick same "0" server, we could pre-increment?
-	// For now, adhere to interface.
+	b := &LeastConn{
+		allServers:  all,
+		status:      status,
+		ejected:     make(map[string]time.Time),
+		ejectTimers: make(map[string]*time.Timer),
+		conns:       conns,
+	}
+	b.rebuildByAddrLocked()
+	b.rebuildLocked()
+	return b
+}
 
+func (b *LeastConn) rebuildByAddrLocked() {
+	m := make(map[string]*paddedCounter, len(b.conns))
+	for k, v := range b.conns {
+		m[k] = v
+	}
+	b.byAddr = m
+}
+
+func (b *LeastConn) connCount(server string) int64 {
+	if c, ok := b.snap.Load().byAddr[server]; ok {
+		return c.count.Load()
+	}
+	return 0
+}
+
+func (b *LeastConn) Next() (string, error) {
+	snap := b.snap.Load()
+	n := uint64(len(snap.healthy))
+	if n == 0 {
+		return "", ErrNoServers
+	}
+
+	start := b.tieBreak.Add(1) - 1
+	bestIdx := start % n
+	best := snap.healthy[bestIdx]
+	min := snap.counts[bestIdx].count.Load()
+
+	for i := uint64(1); i < n; i++ {
+		idx := (start + i) % n
+		c := snap.counts[idx].count.Load()
+		if c < min {
+			best = snap.healthy[idx]
+			min = c
+		}
+	}
 	return best, nil
 }
 
@@ -434,22 +569,50 @@ func (b *LeastConn) UpdateStatus(server string, healthy bool) {
 	b.status[server] = healthy
 	if healthy {
 		delete(b.ejected, server)
+		stopEjectionTimerLocked(b.ejectTimers, server)
 	}
 	b.rebuildLocked()
 }
 
-// rebuildLocked recomputes the healthy list. b.mu held.
+// rebuildLocked recomputes and publishes the healthy snapshot. b.mu held.
 func (b *LeastConn) rebuildLocked() {
-	b.healthy, b.allOut = activeServers(b.allServers, b.status, b.ejected, time.Now())
+	healthy, allOut := activeServers(b.allServers, b.status, b.ejected, time.Now())
+	counts := make([]*paddedCounter, len(healthy))
+	added := false
+	for i, s := range healthy {
+		c, ok := b.conns[s]
+		if !ok {
+			c = &paddedCounter{}
+			b.conns[s] = c
+			added = true
+		}
+		counts[i] = c
+	}
+	if added {
+		b.rebuildByAddrLocked()
+	}
+	b.allOut = allOut
+	b.snap.Store(&leastConnSnapshot{
+		healthy: healthy,
+		counts:  counts,
+		byAddr:  b.byAddr,
+		allOut:  allOut,
+	})
 }
 
 func (b *LeastConn) Eject(server string, d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if d <= 0 {
+		delete(b.ejected, server)
+		stopEjectionTimerLocked(b.ejectTimers, server)
+		b.rebuildLocked()
+		return
+	}
 	until := time.Now().Add(d)
 	b.ejected[server] = until
 	b.rebuildLocked()
-	scheduleEjectionEnd(&b.mu, &b.ejected, server, until, b.rebuildLocked)
+	setEjectionTimerLocked(&b.mu, b.ejected, b.ejectTimers, server, d, until, b.rebuildLocked)
 }
 
 func (b *LeastConn) Servers() []string {
@@ -459,9 +622,20 @@ func (b *LeastConn) Servers() []string {
 }
 
 func (b *LeastConn) OnConnect(server string) {
+	if c, ok := b.snap.Load().byAddr[server]; ok {
+		c.count.Add(1)
+		return
+	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.conns[server]++
+	c, ok := b.conns[server]
+	if !ok {
+		c = &paddedCounter{}
+		b.conns[server] = c
+		b.rebuildByAddrLocked()
+		b.rebuildLocked()
+	}
+	b.mu.Unlock()
+	c.count.Add(1)
 }
 
 // OnDisconnect decrements the active connection count for server, clamped
@@ -469,10 +643,18 @@ func (b *LeastConn) OnConnect(server string) {
 // used to drive the counter negative — making that server look like
 // "most idle" forever and concentrating all new traffic on it.
 func (b *LeastConn) OnDisconnect(server string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.conns[server] > 0 {
-		b.conns[server]--
+	c, ok := b.snap.Load().byAddr[server]
+	if !ok {
+		return
+	}
+	for {
+		cur := c.count.Load()
+		if cur <= 0 {
+			return
+		}
+		if c.count.CompareAndSwap(cur, cur-1) {
+			return
+		}
 	}
 }
 
@@ -481,9 +663,7 @@ func (b *LeastConn) MarkDraining(server string) {
 }
 
 func (b *LeastConn) AllOut() bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.allOut
+	return b.snap.Load().allOut
 }
 
 func (b *LeastConn) IsHealthy(server string) bool {
@@ -497,31 +677,57 @@ func (b *LeastConn) UpdateServers(servers []string) {
 	defer b.mu.Unlock()
 	b.allServers = make([]string, len(servers))
 	copy(b.allServers, servers)
-	b.status = make(map[string]bool)
-	newConns := make(map[string]int64)
+	newStatus := make(map[string]bool, len(b.allServers))
+	newConns := make(map[string]*paddedCounter, len(b.allServers))
 	for _, s := range b.allServers {
-		b.status[s] = true
-		newConns[s] = b.conns[s] // preserve existing counts
+		if st, ok := b.status[s]; ok {
+			newStatus[s] = st
+		} else {
+			newStatus[s] = true
+		}
+		if c, ok := b.conns[s]; ok {
+			newConns[s] = c // preserve existing atomic counter
+		} else {
+			newConns[s] = &paddedCounter{}
+		}
 	}
+	b.status = newStatus
 	b.conns = newConns
-	b.ejected = keepEjections(b.ejected, b.allServers)
+	pruneEjectionsLocked(b.ejected, b.ejectTimers, b.allServers)
+	b.rebuildByAddrLocked()
 	b.rebuildLocked()
 }
 
 func (b *LeastConn) NextExcluding(exclude []string) (string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	excl := make(map[string]bool, len(exclude))
-	for _, e := range exclude {
-		excl[e] = true
+	snap := b.snap.Load()
+	n := uint64(len(snap.healthy))
+	if n == 0 {
+		return "", ErrNoServers
+	}
+	if len(exclude) == 0 {
+		return b.Next()
+	}
+	start := b.tieBreak.Add(1) - 1
+	var excl map[string]struct{}
+	if len(exclude) > 8 {
+		excl = make(map[string]struct{}, len(exclude))
+		for _, e := range exclude {
+			excl[e] = struct{}{}
+		}
 	}
 	best := ""
-	min := int64(1<<63 - 1)
-	for _, s := range b.healthy {
-		if excl[s] {
+	min := int64(math.MaxInt64)
+	for i := uint64(0); i < n; i++ {
+		idx := (start + i) % n
+		s := snap.healthy[idx]
+		if excl != nil {
+			if _, ok := excl[s]; ok {
+				continue
+			}
+		} else if containsStr(exclude, s) {
 			continue
 		}
-		c := b.conns[s]
+		c := snap.counts[idx].count.Load()
 		if c < min {
 			best = s
 			min = c

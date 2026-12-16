@@ -1,8 +1,12 @@
 package sticky
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -91,24 +95,17 @@ func TestKeyFromIPHash(t *testing.T) {
 	}
 }
 
-// TestEvictOldestLocked_PrefersOldest ensures eviction removes the entries
-// with the smallest lastSeen rather than random map-iteration order.
-// Without this, an attacker filling the table with fresh sessions could
-// DoS legitimate users by evicting their still-active sessions at random.
+// TestEvictOldestLocked_PrefersOldest ensures eviction removes the oldest
+// entries (by insertion/access order) rather than random map-iteration order,
+// and that sessions actively refreshed via Get survive eviction (second-chance).
 func TestEvictOldestLocked_PrefersOldest(t *testing.T) {
 	s := NewStore(1 * time.Hour)
 	defer s.Stop()
 
-	// Insert 5 sessions with monotonically advancing lastSeen.
-	// We manipulate lastSeen directly to avoid sleeping.
-	s.mu.Lock()
-	base := time.Now()
-	for i, k := range []string{"a", "b", "c", "d", "e"} {
-		s.sessions[k] = &session{
-			server:   "srv-" + k,
-			lastSeen: base.Add(time.Duration(i) * time.Second),
-		}
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		s.Set(k, "srv-"+k)
 	}
+	s.mu.Lock()
 	s.evictOldestLocked(2)
 	s.mu.Unlock()
 
@@ -118,6 +115,35 @@ func TestEvictOldestLocked_PrefersOldest(t *testing.T) {
 	}
 	if s.Get("c") == "" || s.Get("d") == "" || s.Get("e") == "" {
 		t.Error("expected newer entries (c,d,e) to survive eviction")
+	}
+}
+
+func TestEvictOldestLocked_RefreshedSessionSurvives(t *testing.T) {
+	s := NewStore(1 * time.Hour)
+	defer s.Stop()
+
+	for _, k := range []string{"a", "b", "c", "d", "e"} {
+		s.Set(k, "srv-"+k)
+	}
+	// Ensure monotonic timestamp advances before refreshing "a" via Get.
+	time.Sleep(2 * time.Millisecond)
+	if got := s.Get("a"); got != "srv-a" {
+		t.Fatalf("expected srv-a, got %q", got)
+	}
+
+	s.mu.Lock()
+	s.evictOldestLocked(2)
+	s.mu.Unlock()
+
+	// "a" was refreshed so "b" and "c" must be evicted instead.
+	if s.Get("a") != "srv-a" {
+		t.Error("expected recently-accessed entry 'a' to survive eviction")
+	}
+	if s.Get("b") != "" || s.Get("c") != "" {
+		t.Error("expected unrefreshed oldest entries (b,c) to be evicted")
+	}
+	if s.Get("d") == "" || s.Get("e") == "" {
+		t.Error("expected newer entries (d,e) to survive eviction")
 	}
 }
 
@@ -160,4 +186,76 @@ func TestServerToToken(t *testing.T) {
 	if len(t1) != 16 {
 		t.Errorf("expected 16 char token, got %d", len(t1))
 	}
+	// Must be keyed HMAC-SHA256, NOT bare SHA-256 of the server address.
+	bare := sha256.Sum256([]byte("10.0.0.1:80"))
+	if t1 == hex.EncodeToString(bare[:8]) {
+		t.Error("ServerToToken must use keyed HMAC-SHA256, not bare SHA-256")
+	}
+}
+
+func TestSetTokenKey(t *testing.T) {
+	orig := *tokenKey.Load()
+	defer SetTokenKey(orig)
+
+	SetTokenKey([]byte("cluster-shared-secret-key-123456"))
+	tokA := ServerToToken("10.0.0.1:80")
+	SetTokenKey([]byte("different-secret-key-65432109876"))
+	tokB := ServerToToken("10.0.0.1:80")
+
+	if tokA == tokB {
+		t.Error("different HMAC keys should produce different tokens")
+	}
+}
+
+func TestKeyFromIP(t *testing.T) {
+	if KeyFromIP("") != "" {
+		t.Error("expected empty key for empty IP")
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "203.0.113.5:54321"
+	if KeyFromIP("203.0.113.5") != KeyFromIPHash(r) {
+		t.Error("KeyFromIP should match KeyFromIPHash for the same IP")
+	}
+}
+
+func TestNewCookieWithTTL(t *testing.T) {
+	c := NewCookieWithTTL("SRV", "10.0.0.1:80", true, 30*time.Minute)
+	if c.MaxAge != 1800 {
+		t.Errorf("expected MaxAge=1800, got %d", c.MaxAge)
+	}
+	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+		t.Errorf("unexpected cookie attributes: %+v", c)
+	}
+	// Non-positive TTL stays session cookie (MaxAge 0).
+	if c0 := NewCookieWithTTL("SRV", "10.0.0.1:80", false, 0); c0.MaxAge != 0 {
+		t.Errorf("expected MaxAge=0 for zero TTL, got %d", c0.MaxAge)
+	}
+}
+
+func TestStore_ConcurrentRaceFree(t *testing.T) {
+	s := NewStore(15 * time.Millisecond)
+	defer func() {
+		s.Stop()
+		s.Stop() // double Stop must not panic
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				key := fmt.Sprintf("k-%d", i%20)
+				if i%3 == 0 {
+					s.Set(key, fmt.Sprintf("srv-%d", (id+i)%4))
+				} else {
+					_ = s.Get(key)
+				}
+				if i%50 == 0 {
+					s.evict()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

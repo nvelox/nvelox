@@ -63,3 +63,69 @@ func TestACL_CanonicalPathAndParams(t *testing.T) {
 		}
 	}
 }
+
+// TestACL_InvalidPathRegexFailsClosed: a rule with a malformed path_regex must
+// never silently drop the regex condition and match everything (especially
+// catastrophic for an "allow" rule above a catch-all "deny").
+func TestACL_InvalidPathRegexFailsClosed(t *testing.T) {
+	e := NewEngine([]config.ACLRule{
+		{Match: config.ACLMatch{PathRegex: "[unclosed"}, Action: "allow"},
+		{Match: config.ACLMatch{}, Action: "deny"},
+	})
+	r := httptest.NewRequest("GET", "/secret", nil)
+	if a, _ := e.DecideClientIP(r, net.ParseIP("203.0.113.1")); a != "deny" {
+		t.Fatalf("bad regex allow rule -> %q, want deny (fail-closed)", a)
+	}
+}
+
+// TestACL_MultiHeaderValues: a deny rule must inspect all values of a header
+// so prepending a benign header cannot bypass it, and an allow rule must not
+// match an ambiguous multi-valued header.
+func TestACL_MultiHeaderValues(t *testing.T) {
+	deny := NewEngine([]config.ACLRule{
+		{Match: config.ACLMatch{Headers: map[string]string{"X-Bad": "1"}}, Action: "deny"},
+	})
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Add("X-Bad", "0")
+	r.Header.Add("X-Bad", "1")
+	if a := deny.Check(r); a != "deny" {
+		t.Fatalf("multi-header deny bypass: got %q, want deny", a)
+	}
+
+	allow := NewEngine([]config.ACLRule{
+		{Match: config.ACLMatch{Headers: map[string]string{"X-Token": "secret"}}, Action: "allow"},
+		{Match: config.ACLMatch{}, Action: "deny"},
+	})
+	r2 := httptest.NewRequest("GET", "/", nil)
+	r2.Header.Add("X-Token", "secret")
+	r2.Header.Add("X-Token", "spoof")
+	if a := allow.Check(r2); a != "deny" {
+		t.Fatalf("ambiguous multi-header allow: got %q, want deny", a)
+	}
+
+	r3 := httptest.NewRequest("GET", "/", nil)
+	r3.Header.Set("X-Token", "secret")
+	if a := allow.Check(r3); a != "allow" {
+		t.Fatalf("single clean header allow: got %q, want allow", a)
+	}
+}
+
+// TestACL_HostHeaderFallbackToRequestHost: Go's net/http moves the Host header
+// into r.Host; ACL rules matching "Host" (any case) must see r.Host when
+// r.Header does not hold it.
+func TestACL_HostHeaderFallbackToRequestHost(t *testing.T) {
+	e := NewEngine([]config.ACLRule{
+		{Match: config.ACLMatch{Headers: map[string]string{"Host": "admin.internal"}}, Action: "deny"},
+	})
+	r := httptest.NewRequest("GET", "http://admin.internal/panel", nil)
+	r.Header.Del("Host") // net/http incoming requests have r.Host set, r.Header["Host"] empty
+	if a := e.Check(r); a != "deny" {
+		t.Fatalf("Host match via r.Host: got %q, want deny", a)
+	}
+
+	r2 := httptest.NewRequest("GET", "http://public.example/panel", nil)
+	r2.Header.Del("Host")
+	if a := e.Check(r2); a != "" {
+		t.Fatalf("non-matching r.Host: got %q, want empty", a)
+	}
+}

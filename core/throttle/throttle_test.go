@@ -162,3 +162,73 @@ func (s *shortReader) Read(p []byte) (int, error) {
 	s.pos += n
 	return n, nil
 }
+
+func TestParseRate_EdgeCases(t *testing.T) {
+	tests := []struct {
+		input string
+		want  int64
+	}{
+		{"", 0},
+		{"1", 0},
+		{"/", 0},
+		{"/s", 0},
+		{"10MB", 0},             // missing "/s"
+		{"100", 0},              // missing "/s"
+		{"abc/s", 0},            // non-numeric
+		{"10x2MB/s", 0},         // malformed digits
+		{"-5MB/s", 0},           // negative
+		{"999999999999GB/s", 0}, // int64 overflow
+		{"100B/s", 100},
+		{"10mb/s", 10 * 1024 * 1024},
+		{" 2KB/s ", 2048},
+	}
+	for _, tt := range tests {
+		if got := ParseRate(tt.input); got != tt.want {
+			t.Errorf("ParseRate(%q) = %d, want %d", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestThrottledReader_NeverReturnsZeroNilWhenDepleted(t *testing.T) {
+	// 50 bytes/sec => 1 token takes 20ms.
+	r := NewReader(infiniteXReader{}, 50)
+
+	// Drain initial 50-byte burst completely.
+	buf := make([]byte, 50)
+	n, err := r.Read(buf)
+	if err != nil || n != 50 {
+		t.Fatalf("initial burst read: n=%d err=%v, want 50, nil", n, err)
+	}
+
+	// Next Read must NOT return (0, nil); it must wait for >= 1 token (~20ms)
+	// and return n >= 1.
+	start := time.Now()
+	n2, err := r.Read(buf)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("post-burst Read err: %v", err)
+	}
+	if n2 == 0 {
+		t.Fatal("Read returned (0, nil) on non-empty buffer when depleted")
+	}
+	if elapsed < 10*time.Millisecond {
+		t.Errorf("Read returned too early (%v), expected ~20ms deficit sleep", elapsed)
+	}
+}
+
+func TestThrottledWriter_DeficitSleep(t *testing.T) {
+	var out bytes.Buffer
+	// 50 bytes/sec; writing 52 bytes consumes 50-byte burst + waits ~40ms for remaining 2 bytes.
+	w := NewWriter(&out, 50)
+	data := bytes.Repeat([]byte("z"), 52)
+
+	start := time.Now()
+	n, err := w.Write(data)
+	elapsed := time.Since(start)
+	if err != nil || n != 52 || out.Len() != 52 {
+		t.Fatalf("Write: n=%d len=%d err=%v", n, out.Len(), err)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Errorf("Write completed too fast (%v), expected deficit sleep", elapsed)
+	}
+}

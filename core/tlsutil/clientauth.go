@@ -49,7 +49,11 @@ func LoadClientAuth(cfg config.TLSConfig) (*ClientAuth, error) {
 		}
 		ca.Mode = tls.RequireAndVerifyClientCert
 	case "request":
-		ca.Mode = tls.RequestClientCert
+		if cfg.ClientCA != "" {
+			ca.Mode = tls.VerifyClientCertIfGiven
+		} else {
+			ca.Mode = tls.RequestClientCert
+		}
 	default:
 		return nil, fmt.Errorf("invalid client_auth value: %q (must be require, request, or none)", cfg.ClientAuth)
 	}
@@ -86,13 +90,9 @@ func ClientAuthMode(mode string) tls.ClientAuthType {
 }
 
 // ParseTLSVersion turns a "1.2" / "1.3" config string into the tls.Version
-// constant. Empty/unknown returns 0 so the caller can apply a default.
+// constant. Empty, deprecated ("1.0", "1.1"), or unknown strings return 0.
 func ParseTLSVersion(s string) uint16 {
 	switch strings.TrimSpace(s) {
-	case "1.0":
-		return tls.VersionTLS10
-	case "1.1":
-		return tls.VersionTLS11
 	case "1.2":
 		return tls.VersionTLS12
 	case "1.3":
@@ -131,15 +131,22 @@ func ResolveCipherSuites(names []string) ([]uint16, error) {
 // ApplyTLSVersionAndCiphers sets MinVersion/MaxVersion/CipherSuites on the
 // given tls.Config from the user-supplied config. Defaults: MinVersion
 // TLS 1.2, MaxVersion TLS 1.3, Go's default cipher list. Returns an error
-// if MinVersion > MaxVersion or a cipher name is unknown.
+// if a version string is deprecated/unknown, MinVersion > MaxVersion, or a
+// cipher name is unknown.
 func ApplyTLSVersionAndCiphers(tlsCfg *tls.Config, cfg config.TLSConfig) error {
-	minV := ParseTLSVersion(cfg.MinVersion)
-	if minV == 0 {
-		minV = tls.VersionTLS12
+	minV := uint16(tls.VersionTLS12)
+	if strings.TrimSpace(cfg.MinVersion) != "" {
+		minV = ParseTLSVersion(cfg.MinVersion)
+		if minV == 0 {
+			return fmt.Errorf("invalid or unsupported tls min_version %q (must be \"1.2\" or \"1.3\")", cfg.MinVersion)
+		}
 	}
-	maxV := ParseTLSVersion(cfg.MaxVersion)
-	if maxV == 0 {
-		maxV = tls.VersionTLS13
+	maxV := uint16(tls.VersionTLS13)
+	if strings.TrimSpace(cfg.MaxVersion) != "" {
+		maxV = ParseTLSVersion(cfg.MaxVersion)
+		if maxV == 0 {
+			return fmt.Errorf("invalid or unsupported tls max_version %q (must be \"1.2\" or \"1.3\")", cfg.MaxVersion)
+		}
 	}
 	if minV > maxV {
 		return fmt.Errorf("tls min_version (%q) is higher than max_version (%q)", cfg.MinVersion, cfg.MaxVersion)

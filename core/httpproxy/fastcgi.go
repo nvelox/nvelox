@@ -2,6 +2,7 @@ package httpproxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -36,6 +37,10 @@ import (
 // serveError writes the error responses nvelox generates itself; nil uses
 // the built-in error pages.
 func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, serveError func(http.ResponseWriter, int)) {
+	serveFastCGI(w, r, cfg, nil, peerHost(r.RemoteAddr), serveError)
+}
+
+func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, splitRe *regexp.Regexp, clientIP string, serveError func(http.ResponseWriter, int)) {
 	if serveError == nil {
 		serveError = builtinErrorPage
 	}
@@ -66,15 +71,19 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		scriptName = cfg.ScriptName
 	}
 
-	// Split path info
+	// Split path info using pre-compiled regex from Router when available.
 	pathInfo := ""
 	if cfg.SplitPathInfo != "" {
-		re, err := regexp.Compile(cfg.SplitPathInfo)
-		if err != nil {
-			// Config validation compiles it; fail closed if it got here anyway.
-			logging.Error("[FCGI] invalid split_path_info %q: %v", cfg.SplitPathInfo, err)
-			serveError(w, http.StatusInternalServerError)
-			return
+		re := splitRe
+		if re == nil {
+			var cerr error
+			re, cerr = regexp.Compile(cfg.SplitPathInfo)
+			if cerr != nil {
+				// Config validation compiles it; fail closed if it got here anyway.
+				logging.Error("[FCGI] invalid split_path_info %q: %v", cfg.SplitPathInfo, cerr)
+				serveError(w, http.StatusInternalServerError)
+				return
+			}
 		}
 		matches := re.FindStringSubmatch(r.URL.Path)
 		if len(matches) >= 2 {
@@ -134,11 +143,21 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		mapFCGIHeaders,
 		func(inner gofast.SessionHandler) gofast.SessionHandler {
 			return func(client gofast.Client, req *gofast.Request) (*gofast.ResponsePipe, error) {
+				if clientIP != "" {
+					req.Params["REMOTE_ADDR"] = clientIP
+				}
+				if req.Params["REQUEST_SCHEME"] == "" {
+					if r.TLS != nil {
+						req.Params["REQUEST_SCHEME"] = "https"
+					} else {
+						req.Params["REQUEST_SCHEME"] = "http"
+					}
+				}
 				// Custom params first: the script variables below are set
 				// last, so no param can replace the checked script (the
 				// config load also refuses them).
 				for k, v := range cfg.Params {
-					req.Params[k] = expandFCGIVar(v, r)
+					req.Params[k] = expandFCGIVar(v, r, docRoot, clientIP)
 				}
 				req.Params["SCRIPT_FILENAME"] = scriptFilename
 				req.Params["SCRIPT_NAME"] = scriptName
@@ -155,7 +174,7 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		},
 	)
 
-	logging.Info("[FCGI] %s %s -> %s:%s (script: %s)",
+	logging.Debug("[FCGI] %s %s -> %s:%s (script: %s)",
 		logging.SanitizeLogField(r.Method), logging.SanitizeLogField(r.URL.Path),
 		network, address, logging.SanitizeLogField(scriptFilename))
 
@@ -181,6 +200,7 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 	defer stopWithRequest()
 	fw = &fcgiResponseWriter{ResponseWriter: w, base: w.Header().Clone(), serveError: serveError}
 	req := gofast.NewRequest(r)
+	var onBodySent func()
 	if d := cfg.Timeouts.ResolveResponseHeader(defaultBackendResponseHeader); d > 0 {
 		// The upstream gets d to start answering once it has the request,
 		// as an HTTP backend does: the timer starts when the request body
@@ -188,7 +208,7 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		// head stops it. When it fires first, the upstream's connection is
 		// closed, which ends the exchange, and the client gets a 504.
 		var timer atomic.Pointer[time.Timer]
-		start := func() {
+		onBodySent = func() {
 			timer.Store(time.AfterFunc(d, func() {
 				if fw.headTimeout() {
 					logging.Warn("[FCGI] %s %s: no response head within %v, answering 504",
@@ -203,9 +223,18 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 			}
 		}()
 		if req.Stdin == nil {
-			start()
-		} else {
-			req.Stdin = &fcgiBody{ReadCloser: req.Stdin, sent: start}
+			onBodySent()
+		}
+	}
+	if req.Stdin != nil {
+		req.Stdin = &fcgiBody{
+			ReadCloser: req.Stdin,
+			sent:       onBodySent,
+			tooLarge: func() {
+				if fw.bodyTooLarge() {
+					upstream.Close()
+				}
+			},
 		}
 	}
 	resp, err := chain(gofast.BasicSession)(client, req)
@@ -216,8 +245,11 @@ func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		return
 	}
 	if err := resp.WriteTo(fw, fcgiStderr{r}); err != nil {
-		logging.Warn("[FCGI] %s %s: %s", logging.SanitizeLogField(r.Method),
-			logging.SanitizeLogField(r.URL.Path), logging.SanitizeLogField(err.Error()))
+		var mbe *http.MaxBytesError
+		if !errors.As(err, &mbe) {
+			logging.Warn("[FCGI] %s %s: %s", logging.SanitizeLogField(r.Method),
+				logging.SanitizeLogField(r.URL.Path), logging.SanitizeLogField(err.Error()))
+		}
 	}
 }
 
@@ -234,10 +266,14 @@ func (e fcgiStderr) Write(p []byte) (int, error) {
 }
 
 // fastCGIScript reports whether scriptFilename may be handed to the FastCGI
-// upstream: it ends in .php and, symlinks resolved, is a regular file inside
-// the resolved document root.
+// upstream: it ends in .php (case-insensitively), has no dotfile segment before
+// or after symlink resolution, and symlinks resolved is a regular .php file
+// inside the resolved document root.
 func fastCGIScript(root, scriptFilename string) bool {
-	if filepath.Ext(scriptFilename) != ".php" {
+	if !strings.EqualFold(filepath.Ext(scriptFilename), ".php") {
+		return false
+	}
+	if rel, err := filepath.Rel(root, scriptFilename); err != nil || hasDotfileSegment(filepath.ToSlash(rel)) {
 		return false
 	}
 	realRoot, err := filepath.EvalSymlinks(root)
@@ -246,6 +282,12 @@ func fastCGIScript(root, scriptFilename string) bool {
 	}
 	realScript, err := filepath.EvalSymlinks(scriptFilename)
 	if err != nil || !withinRoot(realRoot, realScript) {
+		return false
+	}
+	if hasResolvedDotfile(realRoot, realScript) {
+		return false
+	}
+	if !strings.EqualFold(filepath.Ext(realScript), ".php") {
 		return false
 	}
 	fi, err := os.Stat(realScript)
@@ -323,6 +365,7 @@ const (
 	headWaiting int32 = iota
 	headCame
 	headTimedOut
+	headTooLarge
 )
 
 // headTimeout is called by the response-head timer: it reports whether the
@@ -332,13 +375,23 @@ func (f *fcgiResponseWriter) headTimeout() bool {
 	return f.head.CompareAndSwap(headWaiting, headTimedOut)
 }
 
+// bodyTooLarge marks that the request body exceeded max_body_size before the
+// upstream started answering; from then on the client is answered 413.
+func (f *fcgiResponseWriter) bodyTooLarge() bool {
+	return f.head.CompareAndSwap(headWaiting, headTooLarge)
+}
+
 func (f *fcgiResponseWriter) WriteHeader(code int) {
 	if f.wroteHeader {
 		return
 	}
 	f.wroteHeader = true
 	if !f.head.CompareAndSwap(headWaiting, headCame) {
-		f.replace(http.StatusGatewayTimeout)
+		if f.head.Load() == headTooLarge {
+			f.replace(http.StatusRequestEntityTooLarge)
+		} else {
+			f.replace(http.StatusGatewayTimeout)
+		}
 		return
 	}
 	if code >= 200 && code <= 599 {
@@ -385,20 +438,28 @@ func (f *fcgiResponseWriter) Write(b []byte) (int, error) {
 }
 
 // fcgiBody is the request body as gofast reads it for the upstream: sent
-// is called once, when gofast has read the last of it (a read that ends or
-// fails, or one that gives nothing, which gofast takes as the end). Only
-// gofast's request writer reads it.
+// is called once when gofast finishes reading it (on EOF or non-MaxBytes
+// error), and tooLarge is called immediately when *http.MaxBytesError fires.
+// Only gofast's request writer reads it.
 type fcgiBody struct {
 	io.ReadCloser
-	sent func()
-	done bool
+	sent     func()
+	tooLarge func()
+	done     bool
 }
 
 func (b *fcgiBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if (err != nil || n == 0) && !b.done {
+	if err != nil && !b.done {
 		b.done = true
-		b.sent()
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			if b.tooLarge != nil {
+				b.tooLarge()
+			}
+		} else if b.sent != nil {
+			b.sent()
+		}
 	}
 	return n, err
 }
@@ -456,22 +517,29 @@ func builtinErrorPage(w http.ResponseWriter, code int) {
 }
 
 // expandFCGIVar expands nginx-style variables in FastCGI param values.
-func expandFCGIVar(value string, r *http.Request) string {
+func expandFCGIVar(value string, r *http.Request, docRoot, clientIP string) string {
 	if !strings.Contains(value, "$") {
 		return value
 	}
 
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if clientIP == "" {
+		clientIP = peerHost(r.RemoteAddr)
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
 
 	replacer := strings.NewReplacer(
 		"$request_uri", r.RequestURI,
-		"$document_root", "",
+		"$document_root", docRoot,
 		"$http_x_real_ip", r.Header.Get("X-Real-IP"),
 		"$http_x_forwarded_port", r.Header.Get("X-Forwarded-Port"),
-		"$remote_addr", host,
+		"$remote_addr", clientIP,
 		"$server_name", r.Host,
 		"$request_method", r.Method,
 		"$query_string", r.URL.RawQuery,
+		"$scheme", scheme,
 	)
 	return replacer.Replace(value)
 }

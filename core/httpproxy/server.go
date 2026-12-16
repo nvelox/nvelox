@@ -16,6 +16,8 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,7 +104,9 @@ type HTTPServer struct {
 	CircuitBreakers  map[string]CircuitBreakerI
 	MaxBodySize      int64 // 0 = unlimited
 	Compression      config.CompressionConfig
-	ErrorPages       map[int][]byte // status code -> pre-loaded HTML content
+	compressTypes    map[string]bool  // pre-computed lowercase MIME types from Compression.Types
+	compiledHdrs     *compiledHeaders // pre-sanitized listener header rules
+	ErrorPages       map[int][]byte   // status code -> pre-loaded HTML content
 	ResponseCache    *Cache
 	BufferPool       *BufferPool
 	backendTransport *http.Transport // transport of a backend without a config entry
@@ -198,6 +202,8 @@ func NewHTTPServer(l *ListenerConfig, balancers map[string]lb.Balancer, backends
 	}
 
 	s.Compression = l.Compression
+	s.compressTypes = buildCompressTypes(l.Compression)
+	s.compiledHdrs = compileHeaders(l.Headers)
 
 	// Initialize buffer pool
 	if l.Buffering.ResponseBuffer != "" {
@@ -369,32 +375,58 @@ func parseByteSize(s string) int64 {
 	return n * multiplier
 }
 
+func (s *HTTPServer) newCompressWriter(w http.ResponseWriter) *compressWriter {
+	return newCompressWriterWithTypes(w, s.Compression, s.compressTypes, gzipDefaultLevel)
+}
+
+func (s *HTTPServer) listenerHeaders() *compiledHeaders {
+	if s.compiledHdrs != nil {
+		return s.compiledHdrs
+	}
+	if s.Listener != nil {
+		return compileHeaders(s.Listener.Headers)
+	}
+	return nil
+}
+
+// isHTTPSRequest reports whether r arrived over TLS directly or through a
+// configured trusted proxy asserting X-Forwarded-Proto: https.
+func (s *HTTPServer) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if s.ipTrusted(net.ParseIP(peerHost(r.RemoteAddr))) {
+		return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	}
+	return false
+}
+
 // tryFilesFallback points r at a try_files fallback target: the target is
 // split at its first '?' into path and query (a target without '?' keeps the
 // request's query) and the new path goes through the listener ACL again. The
 // caller serves it from the same route or routes it again. A target path
 // with a "." or ".." segment, a backslash or a NUL is refused with 400.
 // Returns false when the request has been answered.
-func (s *HTTPServer) tryFilesFallback(w http.ResponseWriter, r *http.Request, target, clientIP string) bool {
+func (s *HTTPServer) tryFilesFallback(w http.ResponseWriter, r *http.Request, target, clientIP string, routeHdrs *compiledHeaders) bool {
 	p, query, hasQuery := strings.Cut(target, "?")
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
 	if unsafeTargetPath(p) {
 		logging.Warn("[HTTP] Refusing try_files target %q", logging.SanitizeLogField(target))
-		s.serveError(w, http.StatusBadRequest)
+		s.serveRouteError(w, http.StatusBadRequest, routeHdrs)
 		return false
 	}
 	if hasQuery {
 		r.URL.RawQuery = query
 	}
-	return s.rewriteRequestPath(w, r, p, clientIP)
+	return s.rewriteRequestPath(w, r, p, clientIP, routeHdrs)
 }
 
 // rewriteRequestPath points r at a new path chosen inside nvelox (a
 // try_files target, a directory index script) and runs the listener ACL on
 // it, as on the original path. Returns false when a deny rule answered.
-func (s *HTTPServer) rewriteRequestPath(w http.ResponseWriter, r *http.Request, p, clientIP string) bool {
+func (s *HTTPServer) rewriteRequestPath(w http.ResponseWriter, r *http.Request, p, clientIP string, routeHdrs *compiledHeaders) bool {
 	r.URL.Path, r.URL.RawPath = p, ""
 	if s.ACLEngine == nil {
 		return true
@@ -406,7 +438,7 @@ func (s *HTTPServer) rewriteRequestPath(w http.ResponseWriter, r *http.Request, 
 	if status == 0 {
 		status = http.StatusForbidden
 	}
-	s.serveError(w, status)
+	s.serveRouteError(w, status, routeHdrs)
 	return false
 }
 
@@ -690,6 +722,7 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	matched := routeResult // what a reload compares a tunnel's route with
 	var backendName string
 	var routeHeaders *config.HeadersConfig
+	var routeCompiledHdrs *compiledHeaders
 	// A try_files fallback the route cannot serve itself is an internal
 	// redirect (nginx semantics): the ACL and the router run again on the
 	// new path and dispatch restarts here, once — the route it lands on
@@ -700,18 +733,20 @@ dispatch:
 	if routeResult != nil {
 		backendName = routeResult.Backend
 		routeHeaders = routeResult.Headers
+		routeCompiledHdrs = routeResult.compiledHeaders
+		if routeCompiledHdrs == nil && routeHeaders != nil {
+			routeCompiledHdrs = compileHeaders(*routeHeaders)
+		}
 
-		// Handle redirect with variable substitution
+		// Handle redirect with single-pass variable + regex capture substitution
 		if routeResult.Redirect.URL != "" {
 			code := routeResult.Redirect.Code
 			if code == 0 {
 				code = 302
 			}
-			redirectURL := expandRedirectVars(routeResult.Redirect.URL, r)
-			if len(routeResult.RegexMatches) > 0 {
-				redirectURL = ApplyRewrite(redirectURL, routeResult.RegexMatches)
-			}
-			http.Redirect(w, r, redirectURL, code)
+			redirectURL := expandRedirectTarget(routeResult.Redirect.URL, r, routeResult.RegexMatches)
+			out := newResponseHeadersWriter(w, s.listenerHeaders(), routeCompiledHdrs)
+			http.Redirect(out, r, redirectURL, code)
 			return
 		}
 
@@ -725,16 +760,16 @@ dispatch:
 			// fallback is an internal redirect (e.g. /index.php reaches the
 			// FastCGI route).
 			if len(routeResult.TryFiles.Files) > 0 && !tryFilesRedirected {
-				target, isFallback := TryFiles(routeResult.Static.Root, r, routeResult.TryFiles.Files, routeResult.TryFiles.Fallback)
+				target, isFallback := tryFilesWithIndex(routeResult.Static.Root, routeResult.Static.Index, routeResult.FastCGI.Pass != "", r, routeResult.TryFiles.Files, routeResult.TryFiles.Fallback)
 				switch {
 				case isFallback && strings.HasPrefix(target, "="):
 					// Status fallback (e.g. "=404")
 					code := 404
 					fmt.Sscanf(target[1:], "%d", &code)
-					s.serveError(w, code)
+					s.serveRouteError(w, code, routeCompiledHdrs)
 					return
 				case isFallback:
-					if !s.tryFilesFallback(w, r, target, clientIP) {
+					if !s.tryFilesFallback(w, r, target, clientIP, routeCompiledHdrs) {
 						return
 					}
 					rerouted = true
@@ -744,7 +779,7 @@ dispatch:
 						goto dispatch
 					}
 				case target != "" && target != r.URL.Path:
-					if !s.rewriteRequestPath(w, r, target, clientIP) {
+					if !s.rewriteRequestPath(w, r, target, clientIP, routeCompiledHdrs) {
 						return
 					}
 					rerouted = true
@@ -758,16 +793,24 @@ dispatch:
 			f, found := handler.Resolve(r.URL.Path, routeResult.FastCGI.Pass != "")
 			switch {
 			case found && !f.script:
-				handler.Serve(newExpiresWriter(w, routeResult.Expires), r, f)
+				out := w
+				if shouldCompress(r, s.Compression) {
+					cw := s.newCompressWriter(out)
+					defer cw.Close()
+					out = cw
+				}
+				out = newResponseHeadersWriter(out, s.listenerHeaders(), routeCompiledHdrs)
+				out = newExpiresWriter(out, routeResult.Expires)
+				handler.Serve(out, r, f)
 				return
 			case found:
-				if f.urlPath != r.URL.Path && !s.rewriteRequestPath(w, r, f.urlPath, clientIP) {
+				if f.urlPath != r.URL.Path && !s.rewriteRequestPath(w, r, f.urlPath, clientIP, routeCompiledHdrs) {
 					return
 				}
 				// Falls through to the FastCGI block below.
 			case backendName == "" && routeResult.FastCGI.Pass == "":
 				// File not found — no backend or FastCGI to fall through to.
-				s.serveError(w, http.StatusNotFound)
+				s.serveRouteError(w, http.StatusNotFound, routeCompiledHdrs)
 				return
 			}
 		}
@@ -783,16 +826,22 @@ dispatch:
 		// apply exactly as they do to proxied requests.
 		if routeResult.FastCGI.Pass != "" {
 			s.setForwardedHeaders(r)
-			applyRequestHeaders(r, &s.Listener.Headers)
-			if routeHeaders != nil {
-				applyRequestHeaders(r, routeHeaders)
-			}
+			s.listenerHeaders().applyRequest(r.Header)
+			routeCompiledHdrs.applyRequest(r.Header)
 			fcgi := routeResult.FastCGI
 			if fcgi.Timeouts.Connect == "" {
 				// As for an HTTP backend: the route's, else the listener's.
 				fcgi.Timeouts.Connect = s.Listener.Timeouts.Connect
 			}
-			ServeFastCGI(newExpiresWriter(w, routeResult.Expires), r, fcgi, s.serveError)
+			out := w
+			if shouldCompress(r, s.Compression) {
+				cw := s.newCompressWriter(out)
+				defer cw.Close()
+				out = cw
+			}
+			out = newResponseHeadersWriter(out, s.listenerHeaders(), routeCompiledHdrs)
+			out = newExpiresWriter(out, routeResult.Expires)
+			serveFastCGI(out, r, fcgi, routeResult.splitPathInfoRe, clientIP, s.writeErrorPage)
 			return
 		}
 
@@ -802,7 +851,7 @@ dispatch:
 			if len(routeResult.RegexMatches) > 0 {
 				newPath = ApplyRewrite(newPath, routeResult.RegexMatches)
 			}
-			r.URL.Path = newPath
+			r.URL.Path, r.URL.RawPath = newPath, ""
 		}
 
 		// The route's expires lands on the backend's response once its
@@ -811,16 +860,18 @@ dispatch:
 		w = newExpiresWriter(w, routeResult.Expires)
 	} else {
 		backendName = s.router.defaultBackend
+		routeHeaders = nil
+		routeCompiledHdrs = nil
 	}
 
 	if backendName == "" {
-		s.serveError(w, http.StatusServiceUnavailable)
+		s.serveRouteError(w, http.StatusServiceUnavailable, routeCompiledHdrs)
 		return
 	}
 
 	balancer, ok := s.Balancers[backendName]
 	if !ok {
-		s.serveError(w, http.StatusBadGateway)
+		s.serveRouteError(w, http.StatusBadGateway, routeCompiledHdrs)
 		return
 	}
 
@@ -829,7 +880,7 @@ dispatch:
 	// Connection limit check
 	if cl, ok := s.ConnLimiters[backendName]; ok {
 		if !cl.Acquire() {
-			s.serveError(w, http.StatusServiceUnavailable)
+			s.serveRouteError(w, http.StatusServiceUnavailable, routeCompiledHdrs)
 			return
 		}
 		defer cl.Release()
@@ -839,20 +890,22 @@ dispatch:
 	// transport could not be built is answered 502, never proxied in
 	// plaintext (HTTP and WebSocket alike).
 	if !s.backendTLSReady(backendName, backend) {
-		s.serveError(w, http.StatusBadGateway)
+		s.serveRouteError(w, http.StatusBadGateway, routeCompiledHdrs)
 		return
 	}
 
 	u := &upstreamRequest{
-		backendName:  backendName,
-		backend:      backend,
-		balancer:     balancer,
-		route:        routeResult,
-		routeHeaders: routeHeaders,
-		reqID:        reqID,
-		reqIDOn:      reqIDOn,
-		cacheKey:     cacheKey,
-		upgrade:      upgrade,
+		backendName:       backendName,
+		backend:           backend,
+		balancer:          balancer,
+		route:             routeResult,
+		routeHeaders:      routeHeaders,
+		routeCompiledHdrs: routeCompiledHdrs,
+		reqID:             reqID,
+		reqIDOn:           reqIDOn,
+		cacheKey:          cacheKey,
+		upgrade:           upgrade,
+		clientIPStr:       clientIP,
 	}
 	if upgrade {
 		u.admission = &tunnelAdmission{req: admitted, route: matched, backend: backendName,
@@ -872,7 +925,7 @@ func (s *HTTPServer) clientStatus(clientIP string) int {
 	if len(s.IPDenylist) > 0 && acl.CheckIPList(clientIP, s.IPDenylist) {
 		return http.StatusForbidden
 	}
-	if s.DynDenylist != nil {
+	if s.DynDenylist != nil && !s.DynDenylist.Empty() {
 		if ip := net.ParseIP(clientIP); ip != nil && s.DynDenylist.Blocked(ip) {
 			return http.StatusForbidden
 		}
@@ -915,7 +968,7 @@ func (s *HTTPServer) tunnelRefusal(a *tunnelAdmission) (string, net.IP) {
 		return "the ACL refuses its request", nil
 	}
 	route := s.router.MatchFull(a.req.Host, a.req.URL.Path)
-	if !reflect.DeepEqual(route, a.route) {
+	if !routesEqual(route, a.route) {
 		return "its route changed", nil
 	}
 	backendName := s.router.defaultBackend
@@ -1077,13 +1130,13 @@ func (r *statusRecorder) bytesForLog() int64 {
 func isWebSocketUpgrade(r *http.Request) bool {
 	return r.Method == http.MethodGet &&
 		strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+		headerHasToken(r.Header, "Connection", "upgrade")
 }
 
 // switchesToWebSocket reports whether a 101 response switches to WebSocket.
 func switchesToWebSocket(h http.Header) bool {
 	return strings.EqualFold(h.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(strings.Join(h.Values("Connection"), ",")), "upgrade")
+		headerHasToken(h, "Connection", "upgrade")
 }
 
 // untrustedForwardingHeaders claim something about the client or the
@@ -1318,57 +1371,284 @@ func (s *HTTPServer) ipTrusted(ip net.IP) bool {
 // applyRequestHeaders applies header add/set/remove to the request.
 // expandRedirectVars substitutes variables in redirect URLs.
 // Supported: ${host}, ${path}, ${query}, ${scheme}, ${uri}, ${port}
-// serveError writes an HTML error page. Uses custom error page if configured,
-// otherwise falls back to the built-in styled template.
+// serveError writes an HTML error page with configured listener response
+// headers applied. Uses custom error page if configured, otherwise falls back
+// to the built-in styled template.
 func (s *HTTPServer) serveError(w http.ResponseWriter, statusCode int) {
+	s.serveRouteError(w, statusCode, nil)
+}
+
+// serveRouteError writes an HTML error page with listener + route response
+// headers applied.
+func (s *HTTPServer) serveRouteError(w http.ResponseWriter, statusCode int, routeHdrs *compiledHeaders) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	s.listenerHeaders().applyResponse(h)
+	routeHdrs.applyResponse(h)
+	oneNosniff(h)
+	s.writeErrorPageBody(w, statusCode)
+}
+
+// writeErrorPage writes an HTML error page without applying response header
+// rules directly (used when w is already wrapped by responseHeadersWriter).
+func (s *HTTPServer) writeErrorPage(w http.ResponseWriter, statusCode int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.writeErrorPageBody(w, statusCode)
+}
 
+func (s *HTTPServer) writeErrorPageBody(w http.ResponseWriter, statusCode int) {
 	// Check for custom error page
 	if s.ErrorPages != nil {
 		if page, ok := s.ErrorPages[statusCode]; ok {
 			w.WriteHeader(statusCode)
-			w.Write(page)
+			_, _ = w.Write(page)
 			return
 		}
 	}
 
 	// Default styled error page
 	w.WriteHeader(statusCode)
-	w.Write(errorhtml.DefaultErrorPage(statusCode))
+	_, _ = w.Write(errorhtml.DefaultErrorPage(statusCode))
 }
 
-func expandRedirectVars(url string, r *http.Request) string {
-	if !strings.Contains(url, "${") {
-		return url
-	}
-
-	host := r.Host
-	// Strip port from host for ${host}
-	hostOnly := host
-	port := ""
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		hostOnly = h
-		port = p
-	}
-
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-
-	uri := r.URL.RequestURI()
-
-	replacer := strings.NewReplacer(
-		"${host}", hostOnly,
-		"${path}", r.URL.Path,
-		"${query}", r.URL.RawQuery,
-		"${scheme}", scheme,
-		"${uri}", uri,
-		"${port}", port,
-	)
-	return replacer.Replace(url)
+func expandRedirectVars(rawURL string, r *http.Request) string {
+	return expandRedirectTarget(rawURL, r, nil)
 }
+
+// expandRedirectTarget expands ${var} placeholders and $N regex captures in a
+// single left-to-right pass so attacker-controlled "$1" in host/path/query
+// cannot be expanded in a second pass. Re-brackets IPv6 hosts stripped by
+// net.SplitHostPort and prevents unintended protocol-relative "//" open
+// redirects when the configured template was a relative path.
+func expandRedirectTarget(rawURL string, r *http.Request, matches []string) string {
+	hasVars := strings.Contains(rawURL, "${")
+	hasCaptures := len(matches) > 1 && strings.Contains(rawURL, "$")
+
+	result := rawURL
+	if hasVars || hasCaptures {
+		pairs := make([]string, 0, 12+max(0, len(matches)-1)*2)
+		if hasVars {
+			hostOnly := r.Host
+			port := ""
+			if h, p, err := net.SplitHostPort(r.Host); err == nil {
+				hostOnly = h
+				port = p
+			}
+			if strings.Contains(hostOnly, ":") && !strings.HasPrefix(hostOnly, "[") {
+				hostOnly = "[" + hostOnly + "]"
+			}
+
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+
+			pairs = append(pairs,
+				"${host}", hostOnly,
+				"${path}", r.URL.Path,
+				"${query}", r.URL.RawQuery,
+				"${scheme}", scheme,
+				"${uri}", r.URL.RequestURI(),
+				"${port}", port,
+			)
+		}
+		if hasCaptures {
+			for i := len(matches) - 1; i >= 1; i-- {
+				pairs = append(pairs, "$"+strconv.Itoa(i), matches[i])
+			}
+		}
+		result = strings.NewReplacer(pairs...).Replace(rawURL)
+	}
+
+	// Guard against unintended protocol-relative open redirects ("//evil.com"
+	// or "/\evil.com") on relative redirect templates.
+	if !strings.Contains(rawURL, "://") && !strings.HasPrefix(rawURL, "//") {
+		if strings.HasPrefix(result, "//") || strings.HasPrefix(result, "/\\") || strings.HasPrefix(result, "\\") {
+			result = "/" + strings.TrimLeft(result, "/\\")
+		}
+	}
+	return result
+}
+
+// routesEqual reports whether two RouteResults represent the same matched
+// route configuration, ignoring internal pre-compiled caches/regex pointers.
+func routesEqual(a, b *RouteResult) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Backend == b.Backend &&
+		reflect.DeepEqual(a.Headers, b.Headers) &&
+		a.Rewrite == b.Rewrite &&
+		a.Redirect == b.Redirect &&
+		reflect.DeepEqual(a.Static, b.Static) &&
+		reflect.DeepEqual(a.TryFiles, b.TryFiles) &&
+		a.Expires == b.Expires &&
+		reflect.DeepEqual(a.FastCGI, b.FastCGI) &&
+		slices.Equal(a.RegexMatches, b.RegexMatches)
+}
+
+// headerKV holds a pre-sanitized, canonicalized header name and sanitized value.
+type headerKV struct {
+	key   string
+	value string
+}
+
+// compiledHeaders holds pre-sanitized and pre-canonicalized request and
+// response header rules built once at server/route construction.
+type compiledHeaders struct {
+	reqAdd     []headerKV
+	reqSet     []headerKV
+	reqRemove  []string
+	respAdd    []headerKV
+	respSet    []headerKV
+	respRemove []string
+}
+
+func compileHeaders(cfg config.HeadersConfig) *compiledHeaders {
+	if len(cfg.RequestAdd) == 0 && len(cfg.RequestSet) == 0 && len(cfg.RequestRemove) == 0 &&
+		len(cfg.ResponseAdd) == 0 && len(cfg.ResponseSet) == 0 && len(cfg.ResponseRemove) == 0 {
+		return nil
+	}
+	ch := &compiledHeaders{
+		reqAdd:     compileHeaderMap(cfg.RequestAdd),
+		reqSet:     compileHeaderMap(cfg.RequestSet),
+		reqRemove:  compileHeaderNames(cfg.RequestRemove),
+		respAdd:    compileHeaderMap(cfg.ResponseAdd),
+		respSet:    compileHeaderMap(cfg.ResponseSet),
+		respRemove: compileHeaderNames(cfg.ResponseRemove),
+	}
+	return ch
+}
+
+func compileHeaderMap(m map[string]string) []headerKV {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]headerKV, 0, len(m))
+	for k, v := range m {
+		out = append(out, headerKV{
+			key:   http.CanonicalHeaderKey(sanitizeHeaderValue(k)),
+			value: sanitizeHeaderValue(v),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].key != out[j].key {
+			return out[i].key < out[j].key
+		}
+		return out[i].value < out[j].value
+	})
+	return out
+}
+
+func compileHeaderNames(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for _, k := range names {
+		out = append(out, http.CanonicalHeaderKey(k))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (c *compiledHeaders) hasResponse() bool {
+	return c != nil && (len(c.respAdd) > 0 || len(c.respSet) > 0 || len(c.respRemove) > 0)
+}
+
+func (c *compiledHeaders) applyRequest(h http.Header) {
+	if c == nil {
+		return
+	}
+	for _, kv := range c.reqAdd {
+		h[kv.key] = append(h[kv.key], kv.value)
+	}
+	for _, kv := range c.reqSet {
+		h[kv.key] = []string{kv.value}
+	}
+	for _, k := range c.reqRemove {
+		delete(h, k)
+	}
+}
+
+func (c *compiledHeaders) applyResponse(h http.Header) {
+	if c == nil {
+		return
+	}
+	for _, kv := range c.respAdd {
+		h[kv.key] = append(h[kv.key], kv.value)
+	}
+	for _, kv := range c.respSet {
+		h[kv.key] = []string{kv.value}
+	}
+	for _, k := range c.respRemove {
+		delete(h, k)
+	}
+}
+
+// responseHeadersWriter applies listener and route response header rules when
+// the final response status is written (used for static, autoindex, FastCGI,
+// and redirect responses so response_add/set/remove take effect uniformly).
+type responseHeadersWriter struct {
+	http.ResponseWriter
+	listener    *compiledHeaders
+	route       *compiledHeaders
+	wroteHeader bool
+}
+
+func newResponseHeadersWriter(w http.ResponseWriter, listener, route *compiledHeaders) http.ResponseWriter {
+	if !listener.hasResponse() && !route.hasResponse() {
+		return w
+	}
+	return &responseHeadersWriter{ResponseWriter: w, listener: listener, route: route}
+}
+
+func (rw *responseHeadersWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		rw.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !rw.wroteHeader {
+		rw.wroteHeader = true
+		h := rw.ResponseWriter.Header()
+		rw.listener.applyResponse(h)
+		rw.route.applyResponse(h)
+		oneNosniff(h)
+	}
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *responseHeadersWriter) Write(b []byte) (int, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	return rw.ResponseWriter.Write(b)
+}
+
+func (rw *responseHeadersWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := rw.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	return io.Copy(struct{ io.Writer }{rw.ResponseWriter}, src)
+}
+
+func (rw *responseHeadersWriter) Flush() {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(rw.ResponseWriter).Flush()
+}
+
+func (rw *responseHeadersWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(rw.ResponseWriter).Hijack()
+}
+
+func (rw *responseHeadersWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
 
 // sanitizeHeaderValue removes CR/LF/tab to prevent header injection.
 func sanitizeHeaderValue(v string) string {

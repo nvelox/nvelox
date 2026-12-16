@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/x509"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -1249,7 +1250,7 @@ type PassiveHealthCheck struct {
 
 // Load reads the configuration from a file.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadNamedFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
@@ -1421,6 +1422,13 @@ func validate(cfg *Config) error {
 	if err := rejectUnimplementedServerKeys(cfg); err != nil {
 		return err
 	}
+	if cfg.Logging.Level != "" {
+		switch strings.ToLower(cfg.Logging.Level) {
+		case "debug", "info", "warning", "error":
+		default:
+			return fmt.Errorf("logging.level %q is invalid (must be debug, info, warning, or error)", cfg.Logging.Level)
+		}
+	}
 
 	backendNames := make(map[string]bool)
 	backendTLS := make(map[string]bool)        // backend name -> backend_tls enabled
@@ -1466,14 +1474,39 @@ func validate(cfg *Config) error {
 		}
 
 		if b.HealthCheck.Active.Interval != "" {
-			if _, err := time.ParseDuration(b.HealthCheck.Active.Interval); err != nil {
+			d, err := time.ParseDuration(b.HealthCheck.Active.Interval)
+			if err != nil {
 				return fmt.Errorf("backend %s has invalid health check interval %q: %v", b.Name, b.HealthCheck.Active.Interval, err)
+			}
+			if d <= 0 {
+				return fmt.Errorf("backend %s: health_check.active.interval %q must be greater than 0", b.Name, b.HealthCheck.Active.Interval)
 			}
 		}
 		if b.HealthCheck.Active.Timeout != "" {
-			if _, err := time.ParseDuration(b.HealthCheck.Active.Timeout); err != nil {
+			d, err := time.ParseDuration(b.HealthCheck.Active.Timeout)
+			if err != nil {
 				return fmt.Errorf("backend %s has invalid health check timeout %q: %v", b.Name, b.HealthCheck.Active.Timeout, err)
 			}
+			if d <= 0 {
+				return fmt.Errorf("backend %s: health_check.active.timeout %q must be greater than 0", b.Name, b.HealthCheck.Active.Timeout)
+			}
+		}
+		switch strings.ToLower(b.HealthCheck.Active.Type) {
+		case "", "tcp", "http":
+		default:
+			return fmt.Errorf("backend %s: invalid health_check.active.type %q (must be tcp or http)", b.Name, b.HealthCheck.Active.Type)
+		}
+		if b.ResolveInterval != "" {
+			d, err := time.ParseDuration(b.ResolveInterval)
+			if err != nil {
+				return fmt.Errorf("backend %s has invalid resolve_interval %q: %v", b.Name, b.ResolveInterval, err)
+			}
+			if d <= 0 {
+				return fmt.Errorf("backend %s: resolve_interval %q must be greater than 0", b.Name, b.ResolveInterval)
+			}
+		}
+		if b.MaxConnections < 0 {
+			return fmt.Errorf("backend %s: max_connections (%d) must not be negative", b.Name, b.MaxConnections)
 		}
 
 		if err := validateBackendTimeouts(b); err != nil {
@@ -1482,15 +1515,37 @@ func validate(cfg *Config) error {
 		backendHTTPOnly[b.Name] = httpOnlyBackendTimeout(b)
 	}
 
+	listenerNames := make(map[string]bool, len(cfg.Listeners))
 	for _, l := range cfg.Listeners {
 		if l.Name == "" {
 			return fmt.Errorf("listener must have a name")
 		}
+		if listenerNames[l.Name] {
+			return fmt.Errorf("duplicate listener name: %s", l.Name)
+		}
+		listenerNames[l.Name] = true
 		if l.Bind == "" {
 			return fmt.Errorf("listener %s must have a bind address", l.Name)
 		}
 		if l.Backend != "" && !backendNames[l.Backend] {
 			return fmt.Errorf("listener %s references unknown backend: %s", l.Name, l.Backend)
+		}
+		switch l.Protocol {
+		case "", "tcp", "udp", "http", "https":
+		default:
+			return fmt.Errorf("listener %s: unsupported protocol %q (must be tcp, udp, http, or https)", l.Name, l.Protocol)
+		}
+		if l.RateLimit.ConnectionsPerSecond < 0 || math.IsNaN(l.RateLimit.ConnectionsPerSecond) || math.IsInf(l.RateLimit.ConnectionsPerSecond, 0) {
+			return fmt.Errorf("listener %s: rate_limit.connections_per_second must be non-negative and finite", l.Name)
+		}
+		if l.RateLimit.Burst < 0 {
+			return fmt.Errorf("listener %s: rate_limit.burst (%d) must not be negative", l.Name, l.RateLimit.Burst)
+		}
+		if l.IPRateLimit.RequestsPerSecond < 0 || math.IsNaN(l.IPRateLimit.RequestsPerSecond) || math.IsInf(l.IPRateLimit.RequestsPerSecond, 0) {
+			return fmt.Errorf("listener %s: ip_rate_limit.requests_per_second must be non-negative and finite", l.Name)
+		}
+		if l.IPRateLimit.Burst < 0 {
+			return fmt.Errorf("listener %s: ip_rate_limit.burst (%d) must not be negative", l.Name, l.IPRateLimit.Burst)
 		}
 		// Load defaults an empty protocol to tcp; validate() is also called
 		// on hand-built configs, so normalise here too.
@@ -1576,6 +1631,9 @@ func validate(cfg *Config) error {
 			if proto == "udp" {
 				return fmt.Errorf("listener %s: tls is not supported on udp listeners", l.Name)
 			}
+			if proto == "http" {
+				return fmt.Errorf("listener %s: tls is not supported on http listeners (use protocol: https)", l.Name)
+			}
 		}
 		if err := validateClientAuth(l.TLS); err != nil {
 			return fmt.Errorf("listener %s: %v", l.Name, err)
@@ -1654,6 +1712,13 @@ func validate(cfg *Config) error {
 				if hasFastCGI {
 					if err := validateFastCGI(r.FastCGI); err != nil {
 						return fmt.Errorf("listener %s: route %d: fastcgi: %v", l.Name, i, err)
+					}
+				}
+				if r.Redirect.Code != 0 {
+					switch r.Redirect.Code {
+					case 301, 302, 303, 307, 308:
+					default:
+						return fmt.Errorf("listener %s: route %d: redirect.code %d must be 301, 302, 303, 307, or 308", l.Name, i, r.Redirect.Code)
 					}
 				}
 			}
@@ -1943,6 +2008,11 @@ func StartupWarnings(cfg *Config) []string {
 			}
 		}
 	}
+	for _, b := range cfg.Backends {
+		if b.BackendTLS.Enabled && b.BackendTLS.Insecure {
+			out = append(out, fmt.Sprintf("backend %s: backend_tls.insecure is true: backend TLS certificates are not verified (disable outside testing)", b.Name))
+		}
+	}
 	if cfg.Metrics.Enabled && everyAddress(cfg.Metrics.Bind) {
 		out = append(out, fmt.Sprintf("metrics.bind %q listens on every address, and the metrics endpoint has no authentication: bind a specific address or restrict the port with a firewall", cfg.Metrics.Bind))
 	}
@@ -2054,12 +2124,13 @@ func validateBindGroups(listeners []Listener) error {
 		}
 	}
 
-	// Group by (family, bind).
+	// Group by (family, normalized bind) so equivalent unspecified forms
+	// (":443", "0.0.0.0:443", "[::]:443") are checked together.
 	type groupKey struct{ family, bind string }
 	groups := make(map[groupKey][]*Listener)
 	for i := range listeners {
 		l := &listeners[i]
-		k := groupKey{family: protocolFamily(l.Protocol), bind: l.Bind}
+		k := groupKey{family: protocolFamily(l.Protocol), bind: normalizeBindAddr(l.Bind)}
 		groups[k] = append(groups[k], l)
 	}
 
@@ -2078,6 +2149,10 @@ func validateBindGroups(listeners []Listener) error {
 			if s.Protocol != proto {
 				return fmt.Errorf("bind %s: listeners %s (%s) and %s (%s) share a port but use different protocols",
 					bind, sites[0].Name, proto, s.Name, s.Protocol)
+			}
+			if s.Bind != sites[0].Bind {
+				return fmt.Errorf("bind %s: listeners %s (%s) and %s (%s) bind equivalent addresses; use the same bind address on both",
+					bind, sites[0].Name, sites[0].Bind, s.Name, s.Bind)
 			}
 		}
 
@@ -2197,19 +2272,46 @@ func validateUDPPorts(listeners []Listener) error {
 	return nil
 }
 
+// normalizeBindAddr canonicalizes a bind address so equivalent socket binds
+// (such as ":443", "0.0.0.0:443", and "[::]:443") map to the same key.
+func normalizeBindAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" {
+		return ":" + port
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() {
+			return ":" + port
+		}
+		return net.JoinHostPort(ip.String(), port)
+	}
+	return net.JoinHostPort(strings.ToLower(host), port)
+}
+
 func validateBindAddress(addr string) error {
 	_, _, err := bindPortRange(addr)
 	return err
 }
 
-// bindPortRange returns the port of a bind address, or the first and last
-// port of a range ("10.0.0.1:7000", ":17000-17100").
+// bindPortRange validates host and returns the port of a bind address, or the
+// first and last port of a range ("10.0.0.1:7000", ":17000-17100").
 func bindPortRange(addr string) (first, last int, err error) {
-	lastColon := strings.LastIndex(addr, ":")
-	if lastColon == -1 {
-		return 0, 0, fmt.Errorf("missing port")
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, 0, err
 	}
-	portStr := addr[lastColon+1:]
+	if host != "" && net.ParseIP(host) == nil {
+		if strings.ContainsAny(host, " \t/\\:[]") {
+			return 0, 0, fmt.Errorf("invalid host %q", host)
+		}
+		// Reject malformed numeric-only hosts such as "999.0.0.1" or "1.2.3.4.5".
+		if strings.Trim(host, "0123456789.") == "" {
+			return 0, 0, fmt.Errorf("invalid IP address %q", host)
+		}
+	}
 
 	if strings.Contains(portStr, "-") {
 		parts := strings.Split(portStr, "-")
@@ -2243,10 +2345,18 @@ func bindPortRange(addr string) (first, last int, err error) {
 	return port, port, nil
 }
 
+func pathWithinDir(baseDir, target string) bool {
+	rel, err := filepath.Rel(baseDir, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
 // resolveIncludeGlob expands an `include:` pattern and enforces that every
-// match stays under the main config file's directory. Patterns may be
-// relative (resolved against the main-config dir) or absolute, but any
-// match that doesn't live under the main-config dir — or any pattern
+// match stays under the main config file's directory (after resolving symlinks).
+// Patterns may be relative (resolved against the main-config dir) or absolute,
+// but any match that doesn't live under the main-config dir — or any pattern
 // containing ".." traversal — is rejected.
 //
 // This prevents a templated / externally-authored config from pulling in
@@ -2257,6 +2367,10 @@ func resolveIncludeGlob(pattern, mainConfigPath string) ([]string, error) {
 		return nil, nil
 	}
 	baseDir, err := filepath.Abs(filepath.Dir(mainConfigPath))
+	if err != nil {
+		return nil, fmt.Errorf("resolve include base dir: %w", err)
+	}
+	realBase, err := filepath.EvalSymlinks(baseDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve include base dir: %w", err)
 	}
@@ -2281,17 +2395,21 @@ func resolveIncludeGlob(pattern, mainConfigPath string) ([]string, error) {
 		return nil, fmt.Errorf("bad include glob pattern: %w", err)
 	}
 
-	// Verify each resolved match actually lives under baseDir.
+	// Verify each resolved match (following symlinks) actually lives under realBase.
 	clean := make([]string, 0, len(matches))
 	for _, m := range matches {
 		abs, err := filepath.Abs(m)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("resolve include match %q: %w", m, err)
 		}
-		if abs != baseDir && !strings.HasPrefix(abs, baseDir+string(filepath.Separator)) {
+		realMatch, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, fmt.Errorf("resolve include match %q: %w", abs, err)
+		}
+		if !pathWithinDir(realBase, realMatch) {
 			return nil, fmt.Errorf("include match %q escapes config dir %q", abs, baseDir)
 		}
-		clean = append(clean, abs)
+		clean = append(clean, realMatch)
 	}
 	return clean, nil
 }

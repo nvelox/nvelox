@@ -10,30 +10,34 @@ import (
 )
 
 type compiledRoute struct {
-	host       string
-	pathPrefix string
-	pathRegex  *regexp.Regexp
-	backend    string
-	headers    config.HeadersConfig
-	rewrite    config.RewriteConfig
-	redirect   config.RedirectConfig
-	static     config.StaticConfig
-	tryFiles   config.TryFilesConfig
-	expires    string
-	fastcgi    config.FastCGIConfig
+	host            string
+	pathPrefix      string
+	pathRegex       *regexp.Regexp
+	backend         string
+	headers         config.HeadersConfig
+	compiledHeaders *compiledHeaders
+	rewrite         config.RewriteConfig
+	redirect        config.RedirectConfig
+	static          config.StaticConfig
+	tryFiles        config.TryFilesConfig
+	expires         string
+	fastcgi         config.FastCGIConfig
+	splitPathInfoRe *regexp.Regexp
 }
 
 // RouteResult contains the result of a route match.
 type RouteResult struct {
-	Backend      string
-	Headers      *config.HeadersConfig
-	Rewrite      config.RewriteConfig
-	Redirect     config.RedirectConfig
-	Static       config.StaticConfig
-	TryFiles     config.TryFilesConfig
-	Expires      string
-	FastCGI      config.FastCGIConfig
-	RegexMatches []string // capture groups from regex match
+	Backend         string
+	Headers         *config.HeadersConfig
+	compiledHeaders *compiledHeaders
+	Rewrite         config.RewriteConfig
+	Redirect        config.RedirectConfig
+	Static          config.StaticConfig
+	TryFiles        config.TryFilesConfig
+	Expires         string
+	FastCGI         config.FastCGIConfig
+	splitPathInfoRe *regexp.Regexp
+	RegexMatches    []string // capture groups from regex match
 }
 
 // Router matches HTTP requests to backends using ordered first-match-wins semantics.
@@ -52,16 +56,17 @@ func NewRouter(routes []config.RouteConfig, defaultBackend string) *Router {
 	compiled := make([]compiledRoute, 0, len(routes))
 	for i, r := range routes {
 		cr := compiledRoute{
-			host:       strings.ToLower(r.Match.Host),
-			pathPrefix: r.Match.PathPrefix,
-			backend:    r.Backend,
-			headers:    r.Headers,
-			rewrite:    r.Rewrite,
-			redirect:   r.Redirect,
-			static:     r.Static,
-			tryFiles:   r.TryFiles,
-			expires:    r.Expires,
-			fastcgi:    r.FastCGI,
+			host:            strings.ToLower(r.Match.Host),
+			pathPrefix:      r.Match.PathPrefix,
+			backend:         r.Backend,
+			headers:         r.Headers,
+			compiledHeaders: compileHeaders(r.Headers),
+			rewrite:         r.Rewrite,
+			redirect:        r.Redirect,
+			static:          r.Static,
+			tryFiles:        r.TryFiles,
+			expires:         r.Expires,
+			fastcgi:         r.FastCGI,
 		}
 		if r.Match.PathRegex != "" {
 			if len(r.Match.PathRegex) > config.MaxPathRegexLen {
@@ -74,6 +79,11 @@ func NewRouter(routes []config.RouteConfig, defaultBackend string) *Router {
 				continue
 			}
 			cr.pathRegex = re
+		}
+		if r.FastCGI.SplitPathInfo != "" {
+			if re, err := regexp.Compile(r.FastCGI.SplitPathInfo); err == nil {
+				cr.splitPathInfoRe = re
+			}
 		}
 		compiled = append(compiled, cr)
 	}
@@ -93,16 +103,34 @@ func (r *Router) Match(host, path string) (string, *config.HeadersConfig) {
 	return result.Backend, result.Headers
 }
 
+// stripHostPort strips an optional :port suffix from a Host header value
+// without corrupting portless bracketed IPv6 literals like "[::1]".
+func stripHostPort(host string) string {
+	if strings.HasPrefix(host, "[") {
+		if end := strings.IndexByte(host, ']'); end != -1 {
+			return host[:end+1]
+		}
+		return host
+	}
+	if idx := strings.LastIndexByte(host, ':'); idx != -1 {
+		if strings.IndexByte(host, ':') == idx {
+			return host[:idx]
+		}
+	}
+	return host
+}
+
 // MatchFull returns the full route result including rewrite/redirect info.
 func (r *Router) MatchFull(host, path string) *RouteResult {
-	host = strings.ToLower(host)
-	if idx := strings.LastIndex(host, ":"); idx != -1 {
-		host = host[:idx]
+	host = stripHostPort(strings.ToLower(host))
+	hostUnbracketed := host
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		hostUnbracketed = host[1 : len(host)-1]
 	}
 
 	for i := range r.routes {
 		route := &r.routes[i]
-		hostMatch := route.host == "" || route.host == host
+		hostMatch := route.host == "" || route.host == host || route.host == hostUnbracketed
 
 		if !hostMatch {
 			continue
@@ -123,15 +151,17 @@ func (r *Router) MatchFull(host, path string) *RouteResult {
 		}
 
 		return &RouteResult{
-			Backend:      route.backend,
-			Headers:      &route.headers,
-			Rewrite:      route.rewrite,
-			Redirect:     route.redirect,
-			Static:       route.static,
-			TryFiles:     route.tryFiles,
-			Expires:      route.expires,
-			FastCGI:      route.fastcgi,
-			RegexMatches: regexMatches,
+			Backend:         route.backend,
+			Headers:         &route.headers,
+			compiledHeaders: route.compiledHeaders,
+			Rewrite:         route.rewrite,
+			Redirect:        route.redirect,
+			Static:          route.static,
+			TryFiles:        route.tryFiles,
+			Expires:         route.expires,
+			FastCGI:         route.fastcgi,
+			splitPathInfoRe: route.splitPathInfoRe,
+			RegexMatches:    regexMatches,
 		}
 	}
 	return nil

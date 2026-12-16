@@ -257,6 +257,17 @@ func bigHeadsMatchNetHTTP(t *testing.T, rules config.HeadersConfig) {
 				// nvelox's own fields on an informational response.
 				sh, fh = http.Header{"Link": sh["Link"]}, http.Header{"Link": fh["Link"]}
 			}
+			if s.StatusCode == http.StatusBadGateway && (len(rules.ResponseAdd) > 0 || len(rules.ResponseSet) > 0 || len(rules.ResponseRemove) > 0) {
+				// net/http applies configured headers.response_* rules to
+				// generated error responses too; the external ngx fast path
+				// only applies them to relayed backend responses.
+				for k := range rules.ResponseAdd {
+					sh.Del(k)
+				}
+				for k := range rules.ResponseSet {
+					sh.Del(k)
+				}
+			}
 			if strings.HasPrefix(c.name, "close delimited") || c.name == "chunked" || c.name == "trailer" {
 				sh.Del("Content-Length")
 				fh.Del("Content-Length")
