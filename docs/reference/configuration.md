@@ -35,6 +35,10 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`max_receive_memory`** (text): The most all connections together are granted to receive beyond their first windows; past it no window grows. 1MB to 1024GB. Default: an eighth of the memory nvelox may use, 64 MiB at the least.
 - **`socket_buffer`** (text): What nvelox asks the kernel for as the receive and as the send buffer of each UDP socket of an HTTP/3 listener: there is one socket per event loop. A burst of a fast client's datagrams waits in the receive buffer until its loop reads it, and what does not fit is dropped, which slows an upload down. The kernel grants up to net.core.rmem_max and wmem_max, and the whole of it to a process started with CAP_NET_ADMIN; a listener whose sockets got less says so in a startup warning. 64KB to 64MB, default 4MB.
 - **`handshakes_per_source`** (number): How many QUIC handshakes one client address (an IPv4 address, or an IPv6 /64) may have running at once on each event loop; behind a trusted relay, the address the relay names. It counts the clients that proved their address: they came back with the token of the server's Retry packet (through a relay, a token made for the client the relay names). A client taken on trust is not counted, so first packets with a made-up source take no address's places; the server runs at most 128 handshakes with clients taken on trust (shared out among its event loops) and sends further new clients a Retry. The first packets of an address's further clients are dropped, and counted in nvelox_h3_handshakes_refused_total{reason="per_source"}, until one of its handshakes completes or is given up (after 10 s); a client sends them again. Clients behind one address, a company's NAT say, share it. 0 (no limit) to 4096 (all of a loop's handshakes), default 32.
+- **`ecn`** (true or false): Enables QUIC Explicit Congestion Notification (ECN) marking and reporting on UDP sockets when the kernel supports it. Off by default.
+- **`qpack_max_table_capacity`** (text): Maximum size of the QPACK dynamic header table for HTTP/3 connections, such as "4KB" (up to 64KB). Empty or "0" uses the static QPACK table only.
+- **`qpack_max_blocked_streams`** (number): Maximum number of HTTP/3 streams on a connection that may wait on QPACK dynamic table updates (0 to 100, default 0). Requires a non-zero qpack_max_table_capacity.
+- **`zero_rtt`** (true or false): Opts in to QUIC 0-RTT early data for idempotent requests (GET, HEAD and OPTIONS); non-idempotent requests sent in 0-RTT are answered 425 Too Early. Off by default.
 
 ## `logging`
 
@@ -67,14 +71,14 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`bind`** (text): The address and port to listen on, such as ":80", "10.0.0.1:443" or "[::]:443", or a range of ports, such as ":17000-17100", served from one socket each. Required.
 - **`protocol`** (text): What the listener speaks: tcp (the default) and udp relay connections and datagrams to a backend as they are; http and https serve HTTP, https behind TLS.
 - **`zero_copy`** (true or false): Not built yet: a listener that sets it to true is refused at load.
-- **`backend`** (text): The backend to pass traffic to, by its name. A tcp or udp listener passes every connection or session to it, and needs one. An http or https listener with routes passes it the requests no route takes; without routes, every request.
+- **`backend`** (text): The backend to pass traffic to, by its name. A udp listener passes every session to it, and needs one. A tcp listener passes every connection to it, and needs one unless sni_routes is set, where backend is optional and serves as the fallback for unmatched connections. An http or https listener with routes passes it the requests no route takes; without routes, every request.
 - **`default_backend`** (text): The former name of backend. A listener that uses it loads, with a warning that names the new key; one that sets both is refused.
 - **`server_names`** (list of text): The host names this listener answers for when several http or https listeners share one bind address: matched against the TLS server name and the Host header, an exact name first, then one with a wildcard in its leftmost label ("*.example.com"). A listener alone on its address answers for every name. Refused on tcp and udp.
 - **`default_server`** (true or false): Makes this listener the one that answers a request whose name no listener on its bind address lists. At most one to a bind address. Refused on tcp and udp.
 - **`rate_limit`** (section): A limit for the whole listener: new connections a second on tcp, new sessions on udp, requests on http and https.
 - **`timeouts`** (section): How long the listener waits for its clients, and how long it gives a backend to accept a connection. Refused on a udp listener: a udp session ends after 60 seconds without a datagram from its client, or 10 seconds without a reply from its backend.
 - **`tls`** (section): The certificate an https listener, or a tcp listener that ends TLS, presents, and how it treats client certificates.
-- **`sni_routes`** (list of sections): Not built yet: a listener that sets it is refused at load.
+- **`sni_routes`** (list of sections): Routes TLS connections on a tcp listener to different backends by inspecting the TLS server name (SNI) without terminating TLS. Exact names match before leftmost wildcards ("*.example.com"). Mutually exclusive with tls.cert and tls.key. Refused on udp, http and https listeners.
 - **`ip_allowlist`** (list of text): Addresses and ranges ("10.0.0.0/8") allowed in: any other client is refused. Empty: every client. On http and https it is the client of each request (behind trusted_proxies, the client they name); on tcp and udp, of each connection or session (behind a relay of accept_proxy_from, the client its header names).
 - **`ip_denylist`** (list of text): Addresses and ranges refused, with the same client as ip_allowlist.
 - **`max_body_size`** (text): The largest request body an http or https listener takes, such as "10MB"; a larger one is answered 413. Empty: no limit. Refused on tcp and udp listeners.
@@ -87,13 +91,14 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`accept_proxy_clock_skew`** (text): How long before nvelox's start a relay's datagram may have been signed and still be taken: "1s" when not set, from "0s" to "30s". nvelox keeps the counters it took in memory, so after a start it holds none, and a copy of a datagram signed before the start would pass once. For as long as it runs, nvelox therefore refuses a datagram whose header was signed with a counter more than this long before nvelox started, by nvelox's clock at its start (udp listeners, and HTTP/3 through a relay; a connection's header is bound to its connection). A header's time is in whole seconds, which "1s" allows for: a relay whose clock agrees with nvelox's loses nothing. A relay whose clock runs further behind loses its datagrams for that much longer after each start of nvelox. Start nvelox once the host's clock is set: if its clock is ahead at the start and set right afterwards, the relays' datagrams are refused until the clock has passed the time it showed at the start, or until nvelox is restarted. What the start cannot refuse, server.state_dir does: a copy signed less than this before the start, one signed by a relay whose clock runs ahead, and what nvelox took after the time its clock showed at the start, when that clock was set back before the restart. Without server.state_dir each of these passes once. Needs accept_proxy_key_file. Refused on a tcp listener, and on an http or https listener whose address serves no http3.
 - **`accept_proxy_interfaces`** (list of text): On a udp listener (Linux): network interfaces, such as a second network card, a VLAN or a tunnel only the relays reach, on which a relay's header counts. A datagram from a listed relay that arrived on another interface is an ordinary client's. For relays that cannot sign their headers. The interfaces and their addresses are read at start.
 - **`http3`** (true or false): Serves HTTP/3 too, on an https listener: over UDP, on the listener's port, with its certificate.
+- **`h2c`** (true or false): Allows prior-knowledge cleartext HTTP/2 (h2c) on an http listener. Refused on https, tcp and udp listeners.
 - **`routes`** (list of sections): Rules that pick, for each request of an http or https listener, the backend, the files or the FastCGI server that answers it, checked in order: the first route that matches takes the request. Refused on tcp and udp listeners.
 - **`headers`** (section): Request and response headers added, set or removed for every request of an http or https listener. Refused on tcp and udp listeners.
-- **`compression`** (section): Compresses responses with gzip, for the clients that accept it, on http and https listeners. Refused on tcp and udp listeners.
+- **`compression`** (section): Compresses responses with gzip, brotli or zstd, for the clients that accept them, on http and https listeners. Refused on tcp and udp listeners.
 - **`error_pages`** (map of number to text): Pages of your own for error answers, by status code, such as 404: "/etc/nvelox/404.html": a file read at start and at each reload (one that cannot be read is logged, and the built-in page is used). Refused on tcp and udp listeners.
 - **`root`** (text): Not built for a listener: a listener that sets it is refused at load. A route's static.root serves files.
 - **`buffering`** (section): The size of the buffer response bodies are copied through. Refused on tcp and udp listeners.
-- **`cache`** (section): A cache of responses in memory, on http and https listeners. Refused on tcp and udp listeners.
+- **`cache`** (section): A cache of responses in memory, and optionally on disk, on http and https listeners. Refused on tcp and udp listeners.
 - **`grpc`** (true or false): Not built yet: a listener that sets it to true is refused at load. gRPC is proxied to backends with backend_tls without it.
 - **`throttle`** (section): Not built yet: a listener that sets it is refused at load.
 - **`request_id`** (section): A request ID (X-Request-ID) for every request: kept from the client when it is trusted, else made, passed to the backend, returned to the client and written in the access log. Refused on tcp and udp listeners.
@@ -107,7 +112,7 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 ## `listeners[].timeouts`
 
 - **`connect`** (text): How long opening a connection to a server may take, such as "5s": a backend's own, else its listener's, else 10s. When it fails a request is answered 502, a tcp client's connection closed. "0": no limit.
-- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
+- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. On a tcp listener with sni_routes: how long SNI inspection waits for the TLS client hello. "0": no limit. Refused on a plain tcp listener without sni_routes, on a backend and on a fastcgi route.
 - **`read`** (text): On an http or https listener: how long a client may pause while it sends a request body (default 60s). On a backend: how long a server may stay silent once it has started to answer (no limit unless set). A transfer that keeps moving is never cut. "0": no limit. Refused on a tcp listener and on a fastcgi route.
 - **`write`** (text): On an http or https listener: how long a client may pause while it takes a response. Default 60s. A download that keeps moving is never cut. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
 - **`idle`** (text): How long a connection may stay idle on a listener: on http and https a kept-alive connection between requests (default 120s; the listeners on one bind address share the largest they set); on tcp, with tls or without, a connection with no traffic either way (default 5m). "0": no limit. Refused on a backend and on a fastcgi route.
@@ -128,8 +133,8 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 
 ## `listeners[].sni_routes[]`
 
-- **`server_name`** (text): Not built yet: a listener with sni_routes is refused at load.
-- **`backend`** (text): Not built yet: a listener with sni_routes is refused at load.
+- **`server_name`** (text): The TLS server name (SNI) to match: an exact host name or a leftmost wildcard such as "*.example.com".
+- **`backend`** (text): The backend matching connections are relayed to, by its name.
 
 ## `listeners[].ip_rate_limit`
 
@@ -212,11 +217,13 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`params`** (map of text to text): More FastCGI parameters, by name.
 - **`index`** (text): Not built yet: a route that sets it is refused at load. try_files names the script a request falls back to.
 - **`timeouts`** (section): Three timeouts apply to a FastCGI server: connect (how long the connection to it may take: default the listener's, else 10s; 502 when it fails), send (how long it may pause in taking the request body: default 60s, then 504) and response_header (how long it may take to start answering once it has the request: default 60s, then 504). The others are refused here.
+- **`keepalive`** (number): Maximum number of idle pooled connections kept open per FastCGI server (0 to 4096). 0 (the default) closes each connection after its request.
+- **`keepalive_timeout`** (text): How long an idle pooled FastCGI connection stays open before it is closed, such as "60s". Default 60s when keepalive is enabled; requires keepalive greater than 0.
 
 ## `listeners[].routes[].fastcgi.timeouts`
 
 - **`connect`** (text): How long opening a connection to a server may take, such as "5s": a backend's own, else its listener's, else 10s. When it fails a request is answered 502, a tcp client's connection closed. "0": no limit.
-- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
+- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. On a tcp listener with sni_routes: how long SNI inspection waits for the TLS client hello. "0": no limit. Refused on a plain tcp listener without sni_routes, on a backend and on a fastcgi route.
 - **`read`** (text): On an http or https listener: how long a client may pause while it sends a request body (default 60s). On a backend: how long a server may stay silent once it has started to answer (no limit unless set). A transfer that keeps moving is never cut. "0": no limit. Refused on a tcp listener and on a fastcgi route.
 - **`write`** (text): On an http or https listener: how long a client may pause while it takes a response. Default 60s. A download that keeps moving is never cut. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
 - **`idle`** (text): How long a connection may stay idle on a listener: on http and https a kept-alive connection between requests (default 120s; the listeners on one bind address share the largest they set); on tcp, with tls or without, a connection with no traffic either way (default 5m). "0": no limit. Refused on a backend and on a fastcgi route.
@@ -234,7 +241,10 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 
 ## `listeners[].compression`
 
-- **`enabled`** (true or false): Turns gzip compression on, for the clients that accept it.
+- **`enabled`** (true or false): Turns response compression on, for the clients that accept it.
+- **`algorithms`** (list of text): Compression algorithms in preference order: zstd, br and gzip. Empty defaults to gzip only.
+- **`level`** (number): Compression level, from 0 (each algorithm's default) to 11. Higher values compress more at greater CPU cost; values above an algorithm's maximum are clamped at run time.
+- **`static_precompressed`** (true or false): Serves pre-compressed .zst, .br and .gz sidecar files on static routes when present and accepted by the client.
 - **`types`** (list of text): The content types compressed. Default text/html, text/css, text/plain, text/xml, application/json, application/javascript and application/xml.
 - **`min_length`** (number): The smallest response compressed, in bytes, read from its Content-Length; a response without one is compressed. 0 (the default): every size.
 
@@ -246,9 +256,19 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 ## `listeners[].cache`
 
 - **`enabled`** (true or false): Turns the cache on for the listener's responses.
-- **`max_size`** (text): The most memory the cache holds, such as "256MB". Default 64MB. One response is kept only up to 8MB, or up to max_size when that is smaller.
-- **`default_ttl`** (text): How long a response stays in the cache, such as "5m". Default 5m. Responses marked no-cache, no-store or private, and those that set a cookie, are not kept.
+- **`max_size`** (text): The most memory the cache holds, such as "256MB". Default 64MB.
+- **`max_entry_size`** (text): The largest single response kept in the cache, such as "8MB". Default 8MB, or max_size when that is smaller.
+- **`default_ttl`** (text): How long a response stays in the cache when the origin does not set a lifetime, such as "5m". Default 5m. Responses marked no-cache, no-store or private, and those that set a cookie, are not kept.
+- **`max_ttl`** (text): Upper bound on origin-supplied Cache-Control max-age, s-maxage and Expires lifetimes, such as "24h". Default 24h.
+- **`respect_origin_headers`** (true or false): Honors origin Cache-Control max-age and s-maxage directives and the Expires header when deciding how long to cache a response. On by default.
 - **`methods`** (list of text): The request methods whose responses are kept. Default GET.
+- **`lock`** (true or false): Coalesces concurrent cache misses for the same key so only one request fetches from the backend while the others wait. Off by default.
+- **`lock_timeout`** (text): How long coalesced requests wait for the in-flight backend fetch when lock is enabled, such as "5s". Default 5s.
+- **`stale_while_revalidate`** (text): Serves a stale cached response for up to this duration after it expires while refreshing it in the background, such as "30s". Default 0 (off).
+- **`stale_if_error`** (text): Serves a stale cached response for up to this duration after it expires when the backend returns a 5xx status or fails to respond, such as "5m". Default 0 (off).
+- **`status_header`** (true or false): Adds an X-Cache-Status response header showing whether the request was a cache hit, miss, stale hit, revalidated response or bypass. Off by default.
+- **`dir`** (text): Optional directory on disk where cached responses are stored. Must be an absolute path without ".." segments. Empty uses memory only.
+- **`max_disk_size`** (text): The most disk space the disk cache uses when dir is set, such as "1GB". Default 1GB. Refused when dir is not set.
 
 ## `listeners[].throttle`
 
@@ -263,24 +283,27 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 ## `backends[]`
 
 - **`name`** (text): The backend's name, which listeners and routes refer to. Required, and one to a backend.
-- **`balance`** (text): How a server is picked for each connection or request: roundrobin (the default) in turn, leastconn the one with the fewest open, random at random.
+- **`balance`** (text): How a server is picked for each connection or request: roundrobin (the default) in turn, weighted by server weight, leastconn the one with the fewest open, random at random, p2c power of two random choices, or consistent_hash by a request or client key.
+- **`hash_key`** (text): Key used when balance is consistent_hash: client_ip (the default), uri, path, header:<name>, cookie:<name> or query:<param>. Refused unless balance is consistent_hash; HTTP-only keys are refused on tcp and udp listeners.
+- **`slow_start`** (text): Duration over which a recovered server ramps up to its full weight, such as "30s". Empty (the default): full weight immediately.
+- **`protocol`** (text): The protocol spoken to the backend servers on http and https listeners: http1 (the default), h2 (HTTP/2 over TLS), h2c (cleartext HTTP/2), grpc (gRPC over HTTP/2, with or without TLS) or h3 (HTTP/3 over QUIC and TLS). Refused on backends used by tcp or udp listeners.
 - **`send_proxy_v2`** (true or false): Begins every connection to the servers, and every datagram, with a PROXY protocol version 2 header that names the client. The server must expect it on every connection.
 - **`send_proxy_key_file`** (text): Signs that header with the first key of this file (as a listener's accept_proxy_key_file holds them), for a receiver that checks it. Signed in version 2, bound to both ends of the connection or datagram: the receiver must see the addresses nvelox sends from and to, with no address translation between them. nvelox 1.3.0 and older, and 2.0.0-rc.3 and older, refuse it, so upgrade the receivers first. Needs send_proxy_v2.
-- **`servers`** (list of text): The servers' addresses, such as "10.0.0.5:8080" or "app.internal:8080"; a server without a port takes the listener's.
+- **`servers`** (list of text): The servers in the pool, each written either as an address string ("10.0.0.5:8080" or "app.internal:8080"; a server without a port takes the listener's) or as an object with address, optional weight (1 to 1000, default 1) and optional backup flag.
 - **`max_connections`** (number): The most HTTP requests, TCP connections or UDP sessions the backend serves at once: past it a request is answered 503, a connection or session refused. 0 (the default): no limit.
 - **`timeouts`** (section): How long a server gets to accept a connection, to start answering and to stay silent once it has started.
 - **`retry`** (section): Trying another server when the first fails.
 - **`sticky_session`** (section): Keeping a client on the server it began with.
 - **`resolve_interval`** (text): Makes nvelox look the servers' names up itself, at this interval, such as "30s", and spread the traffic over every address a name has. Empty: a name is looked up as each connection to it is opened.
 - **`allow_private_ips`** (true or false): With resolve_interval: lets the servers, by address or by name, be private addresses (10.0.0.0/8 and the other private ranges, loopback, link-local, carrier-grade NAT). Off (the default), such an address is left out and logged, so that a name someone else controls cannot point nvelox into your network. Turn it on when the servers are on a private network.
-- **`backend_tls`** (section): TLS to the servers, for http and https listeners.
+- **`backend_tls`** (section): TLS to the servers, for http, https and tcp listeners (refused on udp).
 - **`circuit_breaker`** (section): Stops sending to the backend for a while after failures in a row.
 - **`health_check`** (section): Checks that take a failing server out of the rotation, and bring it back.
 
 ## `backends[].timeouts`
 
 - **`connect`** (text): How long opening a connection to a server may take, such as "5s": a backend's own, else its listener's, else 10s. When it fails a request is answered 502, a tcp client's connection closed. "0": no limit.
-- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
+- **`read_header`** (text): On an http or https listener: how long a client may take to send a request's head. Default 10s. The listeners on one bind address share one value, the largest they set. On a tcp listener with sni_routes: how long SNI inspection waits for the TLS client hello. "0": no limit. Refused on a plain tcp listener without sni_routes, on a backend and on a fastcgi route.
 - **`read`** (text): On an http or https listener: how long a client may pause while it sends a request body (default 60s). On a backend: how long a server may stay silent once it has started to answer (no limit unless set). A transfer that keeps moving is never cut. "0": no limit. Refused on a tcp listener and on a fastcgi route.
 - **`write`** (text): On an http or https listener: how long a client may pause while it takes a response. Default 60s. A download that keeps moving is never cut. "0": no limit. Refused on a tcp listener, on a backend and on a fastcgi route.
 - **`idle`** (text): How long a connection may stay idle on a listener: on http and https a kept-alive connection between requests (default 120s; the listeners on one bind address share the largest they set); on tcp, with tls or without, a connection with no traffic either way (default 5m). "0": no limit. Refused on a backend and on a fastcgi route.
@@ -301,12 +324,12 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 
 ## `backends[].backend_tls`
 
-- **`enabled`** (true or false): Connects to the servers over TLS. A backend that cannot build its TLS settings stops the start or the reload: nvelox never falls back to plain text. For http and https listeners only.
+- **`enabled`** (true or false): Connects to the servers over TLS. A backend that cannot build its TLS settings stops the start or the reload: nvelox never falls back to plain text. Works for http, https and tcp listeners (refused on udp).
 - **`ca_cert`** (text): The file (PEM) of the certificate authorities the servers' certificates are verified with. Empty: the system's.
 - **`client_cert`** (text): The certificate file (PEM) nvelox presents to servers that ask for one.
 - **`client_key`** (text): The private key file (PEM) of client_cert.
 - **`insecure`** (true or false): Accepts any certificate from the servers, without verifying it: for tests, never across a network you do not control. A warning says so at start.
-- **`server_name`** (text): The name sent to the servers (SNI) and checked on their certificates. Empty: the host of each server's address.
+- **`server_name`** (text): The name sent to the servers (SNI) and checked on their certificates. Empty uses the host of each server's address. On a TLS-terminating tcp listener, "$sni" forwards the client's TLS server name.
 
 ## `backends[].circuit_breaker`
 
@@ -322,8 +345,9 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 
 ## `backends[].health_check.active`
 
-- **`type`** (text): What a check is: tcp (the default) opens a connection; http asks for path and wants a status from 200 to 399.
-- **`path`** (text): The path an http check asks for, such as "/healthz".
+- **`type`** (text): What a check is: tcp (the default) opens a connection; http and https ask for path and want a status from 200 to 399; grpc calls the standard gRPC health check.
+- **`path`** (text): The path an http or https check asks for, such as "/healthz".
+- **`service`** (text): The gRPC service name for a grpc health check. Empty checks overall server health. Refused when type is not grpc.
 - **`interval`** (text): How often each server is checked, such as "10s". Active checks run only when it is set.
 - **`timeout`** (text): How long a check may take, such as "2s". Default 1s.
 

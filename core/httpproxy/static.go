@@ -20,9 +20,10 @@ import (
 
 // StaticHandler serves static files from a document root.
 type StaticHandler struct {
-	root      string
-	index     []string
-	autoindex bool
+	root        string
+	index       []string
+	autoindex   bool
+	compression config.CompressionConfig
 }
 
 // NewStaticHandler creates a static file handler.
@@ -36,6 +37,23 @@ func NewStaticHandler(cfg config.StaticConfig) *StaticHandler {
 		index:     idx,
 		autoindex: cfg.Autoindex,
 	}
+}
+
+// NewStaticHandlerWithCompression creates a static file handler configured with
+// listener compression settings (enabling pre-compressed .zst/.br/.gz sidecars
+// when comp.Enabled && comp.StaticPrecompressed).
+func NewStaticHandlerWithCompression(cfg config.StaticConfig, comp config.CompressionConfig) *StaticHandler {
+	h := NewStaticHandler(cfg)
+	h.compression = comp
+	return h
+}
+
+// WithCompression returns a shallow copy of h using comp for pre-compressed
+// static sidecar lookup.
+func (h *StaticHandler) WithCompression(comp config.CompressionConfig) *StaticHandler {
+	cp := *h
+	cp.compression = comp
+	return &cp
 }
 
 // staticFile is a request path resolved to a file under a static root.
@@ -131,10 +149,31 @@ func (h *StaticHandler) Resolve(urlPath string, scripts bool) (staticFile, bool)
 // requests ending in "/index.html" (direct or via SPA try_files fallback) are
 // served as 200 OK without net/http's hardcoded 301 "./" redirect.
 func (h *StaticHandler) Serve(w http.ResponseWriter, r *http.Request, f staticFile) {
+	h.ServeWithCompression(w, r, f, h.compression)
+}
+
+// ServeWithCompression writes the resolved file, serving a pre-compressed
+// .zst, .br, or .gz sidecar when comp.Enabled && comp.StaticPrecompressed and
+// a matching safe sidecar exists for the request's negotiated encodings.
+func (h *StaticHandler) ServeWithCompression(w http.ResponseWriter, r *http.Request, f staticFile, comp config.CompressionConfig) {
 	if f.dir {
 		h.serveListing(w, r, f)
 		return
 	}
+	ctype := mime.TypeByExtension(filepath.Ext(f.path))
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+
+	if comp.Enabled && comp.StaticPrecompressed &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		w.Header().Get("Content-Encoding") == "" &&
+		!hasCacheControlDirective(w.Header(), "no-transform") {
+		if h.tryServePrecompressed(w, r, f, ctype, comp) {
+			return
+		}
+	}
+
 	file, err := os.Open(f.path)
 	if err != nil {
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
@@ -146,12 +185,91 @@ func (h *StaticHandler) Serve(w http.ResponseWriter, r *http.Request, f staticFi
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
-	ctype := mime.TypeByExtension(filepath.Ext(f.path))
-	if ctype == "" {
-		ctype = "application/octet-stream"
-	}
 	w.Header().Set("Content-Type", ctype)
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+}
+
+func precompressedSidecarExt(encoding string) string {
+	switch encoding {
+	case "zstd":
+		return ".zst"
+	case "br":
+		return ".br"
+	case "gzip":
+		return ".gz"
+	default:
+		return ""
+	}
+}
+
+func isPrecompressedExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".zst", ".br", ".gz":
+		return true
+	default:
+		return false
+	}
+}
+
+// tryServePrecompressed checks negotiated encodings in preference order for a
+// pre-compressed sidecar next to f.path (.zst, .br, .gz), enforcing the same
+// symlink-containment, non-dotfile, non-script, and regular-file guards as
+// Resolve. Returns true if a sidecar was served.
+func (h *StaticHandler) tryServePrecompressed(w http.ResponseWriter, r *http.Request, f staticFile, origContentType string, comp config.CompressionConfig) bool {
+	if isPrecompressedExt(filepath.Ext(f.path)) {
+		return false
+	}
+	encs := negotiateEncodings(r, comp)
+	if len(encs) == 0 {
+		return false
+	}
+
+	cleanRoot := filepath.Clean(h.root)
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		realRoot = cleanRoot
+	}
+
+	for _, enc := range encs {
+		ext := precompressedSidecarExt(enc)
+		if ext == "" {
+			continue
+		}
+		sidecarPath := f.path + ext
+		if !withinRoot(realRoot, sidecarPath) {
+			continue
+		}
+		realSidecar, err := filepath.EvalSymlinks(sidecarPath)
+		if err != nil || !withinRoot(realRoot, realSidecar) || hasResolvedDotfile(realRoot, realSidecar) {
+			continue
+		}
+		if isScriptFile(sidecarPath) || isScriptFile(realSidecar) {
+			continue
+		}
+		sf, err := os.Open(realSidecar)
+		if err != nil {
+			continue
+		}
+		si, err := sf.Stat()
+		if err != nil || !si.Mode().IsRegular() {
+			_ = sf.Close()
+			continue
+		}
+		defer sf.Close()
+
+		hdr := w.Header()
+		hdr.Set("Content-Type", origContentType)
+		hdr.Set("Content-Encoding", enc)
+		if !headerHasToken(hdr, "Vary", "accept-encoding") {
+			hdr.Add("Vary", "Accept-Encoding")
+		}
+		if hdr.Get("ETag") == "" {
+			hdr.Set("ETag", fmt.Sprintf(`"%x-%x-%s"`, si.ModTime().UnixNano(), si.Size(), enc))
+		}
+		http.ServeContent(w, r, filepath.Base(f.path), si.ModTime(), sf)
+		return true
+	}
+	return false
 }
 
 // ServeFile tries to serve a static file. Returns true if served, false if not

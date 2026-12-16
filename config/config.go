@@ -303,10 +303,12 @@ type Listener struct {
 	// kernel splice does not exist.
 	ZeroCopy bool `yaml:"zero_copy"`
 
-	// The backend to pass traffic to, by its name. A tcp or udp listener
-	// passes every connection or session to it, and needs one. An http or
-	// https listener with routes passes it the requests no route takes;
-	// without routes, every request.
+	// The backend to pass traffic to, by its name. A udp listener passes
+	// every session to it, and needs one. A tcp listener passes every
+	// connection to it, and needs one unless sni_routes is set, where
+	// backend is optional and serves as the fallback for unmatched
+	// connections. An http or https listener with routes passes it the
+	// requests no route takes; without routes, every request.
 	Backend string `yaml:"backend,omitempty"`
 
 	// The former name of backend. A listener that uses it loads, with a
@@ -340,9 +342,11 @@ type Listener struct {
 	// presents, and how it treats client certificates.
 	TLS TLSConfig `yaml:"tls,omitempty"`
 
-	// Not built yet: a listener that sets it is refused at load.
-	//
-	// SNI routing (TLS passthrough without termination).
+	// Routes TLS connections on a tcp listener to different backends by
+	// inspecting the TLS server name (SNI) without terminating TLS. Exact
+	// names match before leftmost wildcards ("*.example.com"). Mutually
+	// exclusive with tls.cert and tls.key. Refused on udp, http and https
+	// listeners.
 	SNIRoutes []SNIRoute `yaml:"sni_routes,omitempty"`
 
 	// Addresses and ranges ("10.0.0.0/8") allowed in: any other client is
@@ -505,6 +509,9 @@ type Listener struct {
 	// Serves HTTP/3 too, on an https listener: over UDP, on the listener's
 	// port, with its certificate.
 	HTTP3 bool `yaml:"http3,omitempty"`
+	// Allows prior-knowledge cleartext HTTP/2 (h2c) on an http listener.
+	// Refused on https, tcp and udp listeners.
+	H2C bool `yaml:"h2c,omitempty"`
 	// Rules that pick, for each request of an http or https listener, the
 	// backend, the files or the FastCGI server that answers it, checked in
 	// order: the first route that matches takes the request. Refused on tcp
@@ -513,8 +520,9 @@ type Listener struct {
 	// Request and response headers added, set or removed for every request
 	// of an http or https listener. Refused on tcp and udp listeners.
 	Headers HeadersConfig `yaml:"headers,omitempty"`
-	// Compresses responses with gzip, for the clients that accept it, on
-	// http and https listeners. Refused on tcp and udp listeners.
+	// Compresses responses with gzip, brotli or zstd, for the clients that
+	// accept them, on http and https listeners. Refused on tcp and udp
+	// listeners.
 	Compression CompressionConfig `yaml:"compression,omitempty"`
 	// Pages of your own for error answers, by status code, such as
 	// 404: "/etc/nvelox/404.html": a file read at start and at each reload
@@ -527,8 +535,8 @@ type Listener struct {
 	// The size of the buffer response bodies are copied through. Refused
 	// on tcp and udp listeners.
 	Buffering BufferingConfig `yaml:"buffering,omitempty"`
-	// A cache of responses in memory, on http and https listeners. Refused
-	// on tcp and udp listeners.
+	// A cache of responses in memory, and optionally on disk, on http and
+	// https listeners. Refused on tcp and udp listeners.
 	Cache CacheConfig `yaml:"cache,omitempty"`
 	// Not built yet: a listener that sets it to true is refused at load.
 	// gRPC is proxied to backends with backend_tls without it.
@@ -564,26 +572,175 @@ type BufferingConfig struct {
 	ResponseBuffer string `yaml:"response_buffer,omitempty"`
 }
 
+// Default values for response caching.
+const (
+	DefaultCacheMaxSize      = 64 << 20
+	DefaultCacheMaxEntrySize = 8 << 20
+	DefaultCacheDefaultTTL   = 5 * time.Minute
+	DefaultCacheMaxTTL       = 24 * time.Hour
+	DefaultCacheLockTimeout  = 5 * time.Second
+	DefaultCacheMaxDiskSize  = 1 << 30
+)
+
 // CacheConfig defines response caching settings.
 type CacheConfig struct {
 	// Turns the cache on for the listener's responses.
 	Enabled bool `yaml:"enabled"`
-	// The most memory the cache holds, such as "256MB". Default 64MB. One
-	// response is kept only up to 8MB, or up to max_size when that is
-	// smaller.
+	// The most memory the cache holds, such as "256MB". Default 64MB.
 	MaxSize string `yaml:"max_size,omitempty"`
-	// How long a response stays in the cache, such as "5m". Default 5m.
-	// Responses marked no-cache, no-store or private, and those that set a
-	// cookie, are not kept.
+	// The largest single response kept in the cache, such as "8MB". Default
+	// 8MB, or max_size when that is smaller.
+	MaxEntrySize string `yaml:"max_entry_size,omitempty"`
+	// How long a response stays in the cache when the origin does not set a
+	// lifetime, such as "5m". Default 5m. Responses marked no-cache,
+	// no-store or private, and those that set a cookie, are not kept.
 	DefaultTTL string `yaml:"default_ttl,omitempty"`
+	// Upper bound on origin-supplied Cache-Control max-age, s-maxage and
+	// Expires lifetimes, such as "24h". Default 24h.
+	MaxTTL string `yaml:"max_ttl,omitempty"`
+	// Honors origin Cache-Control max-age and s-maxage directives and the
+	// Expires header when deciding how long to cache a response. On by
+	// default.
+	RespectOriginHeaders *bool `yaml:"respect_origin_headers,omitempty"`
 	// The request methods whose responses are kept. Default GET.
 	Methods []string `yaml:"methods,omitempty"`
+	// Coalesces concurrent cache misses for the same key so only one
+	// request fetches from the backend while the others wait. Off by
+	// default.
+	Lock bool `yaml:"lock,omitempty"`
+	// How long coalesced requests wait for the in-flight backend fetch when
+	// lock is enabled, such as "5s". Default 5s.
+	LockTimeout string `yaml:"lock_timeout,omitempty"`
+	// Serves a stale cached response for up to this duration after it
+	// expires while refreshing it in the background, such as "30s". Default
+	// 0 (off).
+	StaleWhileRevalidate string `yaml:"stale_while_revalidate,omitempty"`
+	// Serves a stale cached response for up to this duration after it
+	// expires when the backend returns a 5xx status or fails to respond,
+	// such as "5m". Default 0 (off).
+	StaleIfError string `yaml:"stale_if_error,omitempty"`
+	// Adds an X-Cache-Status response header showing whether the request
+	// was a cache hit, miss, stale hit, revalidated response or bypass. Off
+	// by default.
+	StatusHeader bool `yaml:"status_header,omitempty"`
+	// Optional directory on disk where cached responses are stored. Must be
+	// an absolute path without ".." segments. Empty uses memory only.
+	Dir string `yaml:"dir,omitempty"`
+	// The most disk space the disk cache uses when dir is set, such as
+	// "1GB". Default 1GB. Refused when dir is not set.
+	MaxDiskSize string `yaml:"max_disk_size,omitempty"`
+}
+
+// RespectsOriginHeaders reports whether the cache honors origin Cache-Control
+// max-age / s-maxage and Expires headers (default true).
+func (c CacheConfig) RespectsOriginHeaders() bool {
+	return c.RespectOriginHeaders == nil || *c.RespectOriginHeaders
+}
+
+// ResolveMaxSize returns MaxSize in bytes, defaulting to DefaultCacheMaxSize.
+func (c CacheConfig) ResolveMaxSize() int64 {
+	if c.MaxSize != "" {
+		if n, err := parseSize(c.MaxSize); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultCacheMaxSize
+}
+
+// ResolveMaxEntrySize returns MaxEntrySize in bytes, defaulting to
+// DefaultCacheMaxEntrySize.
+func (c CacheConfig) ResolveMaxEntrySize() int64 {
+	if c.MaxEntrySize != "" {
+		if n, err := parseSize(c.MaxEntrySize); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultCacheMaxEntrySize
+}
+
+// ResolveDefaultTTL returns DefaultTTL, defaulting to DefaultCacheDefaultTTL.
+func (c CacheConfig) ResolveDefaultTTL() time.Duration {
+	if c.DefaultTTL != "" {
+		if d, err := time.ParseDuration(c.DefaultTTL); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultCacheDefaultTTL
+}
+
+// ResolveMaxTTL returns MaxTTL, defaulting to DefaultCacheMaxTTL.
+func (c CacheConfig) ResolveMaxTTL() time.Duration {
+	if c.MaxTTL != "" {
+		if d, err := time.ParseDuration(c.MaxTTL); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultCacheMaxTTL
+}
+
+// ResolveLockTimeout returns LockTimeout, defaulting to
+// DefaultCacheLockTimeout.
+func (c CacheConfig) ResolveLockTimeout() time.Duration {
+	if c.LockTimeout != "" {
+		if d, err := time.ParseDuration(c.LockTimeout); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultCacheLockTimeout
+}
+
+// ResolveStaleWhileRevalidate returns StaleWhileRevalidate, defaulting to 0.
+func (c CacheConfig) ResolveStaleWhileRevalidate() time.Duration {
+	if c.StaleWhileRevalidate != "" {
+		if d, err := time.ParseDuration(c.StaleWhileRevalidate); err == nil && d >= 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// ResolveStaleIfError returns StaleIfError, defaulting to 0.
+func (c CacheConfig) ResolveStaleIfError() time.Duration {
+	if c.StaleIfError != "" {
+		if d, err := time.ParseDuration(c.StaleIfError); err == nil && d >= 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// ResolveMaxDiskSize returns MaxDiskSize in bytes, defaulting to
+// DefaultCacheMaxDiskSize.
+func (c CacheConfig) ResolveMaxDiskSize() int64 {
+	if c.MaxDiskSize != "" {
+		if n, err := parseSize(c.MaxDiskSize); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultCacheMaxDiskSize
+}
+
+func (c CacheConfig) isSet() bool {
+	return c.Enabled || c.MaxSize != "" || c.MaxEntrySize != "" || c.DefaultTTL != "" ||
+		c.MaxTTL != "" || c.RespectOriginHeaders != nil || len(c.Methods) > 0 ||
+		c.Lock || c.LockTimeout != "" || c.StaleWhileRevalidate != "" ||
+		c.StaleIfError != "" || c.StatusHeader || c.Dir != "" || c.MaxDiskSize != ""
 }
 
 // CompressionConfig defines response compression settings.
 type CompressionConfig struct {
-	// Turns gzip compression on, for the clients that accept it.
+	// Turns response compression on, for the clients that accept it.
 	Enabled bool `yaml:"enabled"`
+	// Compression algorithms in preference order: zstd, br and gzip. Empty
+	// defaults to gzip only.
+	Algorithms []string `yaml:"algorithms,omitempty"`
+	// Compression level, from 0 (each algorithm's default) to 11. Higher
+	// values compress more at greater CPU cost; values above an algorithm's
+	// maximum are clamped at run time.
+	Level int `yaml:"level,omitempty"`
+	// Serves pre-compressed .zst, .br and .gz sidecar files on static
+	// routes when present and accepted by the client.
+	StaticPrecompressed bool `yaml:"static_precompressed,omitempty"`
 	// The content types compressed. Default text/html, text/css,
 	// text/plain, text/xml, application/json, application/javascript and
 	// application/xml.
@@ -592,6 +749,24 @@ type CompressionConfig struct {
 	// Content-Length; a response without one is compressed. 0 (the
 	// default): every size.
 	MinLength int `yaml:"min_length,omitempty"`
+}
+
+// ResolvedAlgorithms returns the configured compression algorithms normalized
+// to lowercase, defaulting to ["gzip"] when unset.
+func (c CompressionConfig) ResolvedAlgorithms() []string {
+	if len(c.Algorithms) == 0 {
+		return []string{"gzip"}
+	}
+	out := make([]string, len(c.Algorithms))
+	for i, a := range c.Algorithms {
+		out[i] = strings.ToLower(strings.TrimSpace(a))
+	}
+	return out
+}
+
+func (c CompressionConfig) isSet() bool {
+	return c.Enabled || len(c.Types) > 0 || c.MinLength != 0 ||
+		len(c.Algorithms) > 0 || c.Level != 0 || c.StaticPrecompressed
 }
 
 // IPRateLimitConfig defines per-IP rate limiting.
@@ -720,6 +895,12 @@ type RouteConfig struct {
 	FastCGI FastCGIConfig `yaml:"fastcgi,omitempty"`
 }
 
+// FastCGIConfig defaults and bounds.
+const (
+	DefaultFastCGIKeepaliveTimeout = 60 * time.Second
+	MaxFastCGIKeepalive            = 4096
+)
+
 // FastCGIConfig defines FastCGI upstream (e.g., PHP-FPM) settings.
 type FastCGIConfig struct {
 	// The FastCGI server's address: "127.0.0.1:9000", or a socket file as
@@ -747,6 +928,25 @@ type FastCGIConfig struct {
 	// start answering once it has the request: default 60s, then 504). The
 	// others are refused here.
 	Timeouts TimeoutConfig `yaml:"timeouts,omitempty"`
+	// Maximum number of idle pooled connections kept open per FastCGI
+	// server (0 to 4096). 0 (the default) closes each connection after its
+	// request.
+	Keepalive int `yaml:"keepalive,omitempty"`
+	// How long an idle pooled FastCGI connection stays open before it is
+	// closed, such as "60s". Default 60s when keepalive is enabled;
+	// requires keepalive greater than 0.
+	KeepaliveTimeout string `yaml:"keepalive_timeout,omitempty"`
+}
+
+// ResolveKeepaliveTimeout returns KeepaliveTimeout, defaulting to
+// DefaultFastCGIKeepaliveTimeout when empty or invalid.
+func (f FastCGIConfig) ResolveKeepaliveTimeout() time.Duration {
+	if f.KeepaliveTimeout != "" {
+		if d, err := time.ParseDuration(f.KeepaliveTimeout); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultFastCGIKeepaliveTimeout
 }
 
 // StaticConfig defines static file serving.
@@ -811,12 +1011,13 @@ type RedirectConfig struct {
 	Code int `yaml:"code,omitempty"`
 }
 
-// SNIRoute defines TLS passthrough routing based on server name. NOT
-// IMPLEMENTED: listeners[].sni_routes is rejected at load.
+// SNIRoute defines TLS passthrough routing based on server name on a tcp
+// listener.
 type SNIRoute struct {
-	// Not built yet: a listener with sni_routes is refused at load.
+	// The TLS server name (SNI) to match: an exact host name or a leftmost
+	// wildcard such as "*.example.com".
 	ServerName string `yaml:"server_name"`
-	// Not built yet: a listener with sni_routes is refused at load.
+	// The backend matching connections are relayed to, by its name.
 	Backend string `yaml:"backend"`
 }
 
@@ -847,8 +1048,10 @@ type TimeoutConfig struct {
 	Connect string `yaml:"connect,omitempty"`
 	// On an http or https listener: how long a client may take to send a
 	// request's head. Default 10s. The listeners on one bind address share
-	// one value, the largest they set. "0": no limit. Refused on a tcp
-	// listener, on a backend and on a fastcgi route.
+	// one value, the largest they set. On a tcp listener with sni_routes:
+	// how long SNI inspection waits for the TLS client hello. "0": no
+	// limit. Refused on a plain tcp listener without sni_routes, on a
+	// backend and on a fastcgi route.
 	ReadHeader string `yaml:"read_header,omitempty"`
 	// On an http or https listener: how long a client may pause while it
 	// sends a request body (default 60s). On a backend: how long a server
@@ -1092,15 +1295,42 @@ type HeadersConfig struct {
 	ResponseRemove []string `yaml:"response_remove,omitempty"`
 }
 
+// ServerEntry describes one backend server with optional weight and backup
+// flag.
+type ServerEntry struct {
+	// The server's address, such as "10.0.0.5:8080" or "app.internal:8080";
+	// a server without a port takes the listener's.
+	Address string `yaml:"address"`
+	// Relative share of traffic sent to this server (1 to 1000). Default 1.
+	Weight int `yaml:"weight,omitempty"`
+	// Marks this server as a standby used only when every primary server is
+	// unhealthy or excluded.
+	Backup bool `yaml:"backup,omitempty"`
+}
+
 // Backend defines a server pool.
 type Backend struct {
 	// The backend's name, which listeners and routes refer to. Required,
 	// and one to a backend.
 	Name string `yaml:"name"`
 	// How a server is picked for each connection or request: roundrobin
-	// (the default) in turn, leastconn the one with the fewest open,
-	// random at random.
+	// (the default) in turn, weighted by server weight, leastconn the one
+	// with the fewest open, random at random, p2c power of two random
+	// choices, or consistent_hash by a request or client key.
 	Balance string `yaml:"balance"`
+	// Key used when balance is consistent_hash: client_ip (the default),
+	// uri, path, header:<name>, cookie:<name> or query:<param>. Refused
+	// unless balance is consistent_hash; HTTP-only keys are refused on tcp
+	// and udp listeners.
+	HashKey string `yaml:"hash_key,omitempty"`
+	// Duration over which a recovered server ramps up to its full weight,
+	// such as "30s". Empty (the default): full weight immediately.
+	SlowStart string `yaml:"slow_start,omitempty"`
+	// The protocol spoken to the backend servers on http and https
+	// listeners: http1 (the default), h2 (HTTP/2 over TLS), h2c (cleartext
+	// HTTP/2), grpc (gRPC over HTTP/2, with or without TLS) or h3 (HTTP/3
+	// over QUIC and TLS). Refused on backends used by tcp or udp listeners.
+	Protocol string `yaml:"protocol,omitempty"`
 	// Begins every connection to the servers, and every datagram, with a
 	// PROXY protocol version 2 header that names the client. The server
 	// must expect it on every connection.
@@ -1115,9 +1345,14 @@ type Backend struct {
 	SendProxyKeyFile string `yaml:"send_proxy_key_file,omitempty"`
 	// SendProxyKey is loaded from SendProxyKeyFile by Load.
 	SendProxyKey []byte `yaml:"-"`
-	// The servers' addresses, such as "10.0.0.5:8080" or
-	// "app.internal:8080"; a server without a port takes the listener's.
+	// The servers in the pool, each written either as an address string
+	// ("10.0.0.5:8080" or "app.internal:8080"; a server without a port
+	// takes the listener's) or as an object with address, optional weight
+	// (1 to 1000, default 1) and optional backup flag.
 	Servers []string `yaml:"servers"`
+	// ServerEntries holds the full parsed server list (including weight and
+	// backup flags) populated by UnmarshalYAML.
+	ServerEntries []ServerEntry `yaml:"-"`
 	// The most HTTP requests, TCP connections or UDP sessions the backend
 	// serves at once: past it a request is answered 503, a connection or
 	// session refused. 0 (the default): no limit.
@@ -1141,13 +1376,150 @@ type Backend struct {
 	// cannot point nvelox into your network. Turn it on when the servers
 	// are on a private network.
 	AllowPrivateIPs bool `yaml:"allow_private_ips,omitempty"`
-	// TLS to the servers, for http and https listeners.
+	// TLS to the servers, for http, https and tcp listeners (refused on
+	// udp).
 	BackendTLS BackendTLSConfig `yaml:"backend_tls,omitempty"`
 	// Stops sending to the backend for a while after failures in a row.
 	CircuitBreaker CBConfig `yaml:"circuit_breaker,omitempty"`
 	// Checks that take a failing server out of the rotation, and bring it
 	// back.
 	HealthCheck HealthCheckConfig `yaml:"health_check,omitempty"`
+}
+
+// rawBackend mirrors Backend's YAML fields while decoding servers as raw YAML
+// nodes so each element can be either a string or a ServerEntry mapping.
+type rawBackend struct {
+	Name             string            `yaml:"name"`
+	Balance          string            `yaml:"balance"`
+	HashKey          string            `yaml:"hash_key,omitempty"`
+	SlowStart        string            `yaml:"slow_start,omitempty"`
+	Protocol         string            `yaml:"protocol,omitempty"`
+	SendProxyV2      bool              `yaml:"send_proxy_v2"`
+	SendProxyKeyFile string            `yaml:"send_proxy_key_file,omitempty"`
+	Servers          []yaml.Node       `yaml:"servers"`
+	MaxConnections   int               `yaml:"max_connections"`
+	Timeouts         TimeoutConfig     `yaml:"timeouts,omitempty"`
+	Retry            RetryConfig       `yaml:"retry,omitempty"`
+	StickySession    StickyConfig      `yaml:"sticky_session,omitempty"`
+	ResolveInterval  string            `yaml:"resolve_interval,omitempty"`
+	AllowPrivateIPs  bool              `yaml:"allow_private_ips,omitempty"`
+	BackendTLS       BackendTLSConfig  `yaml:"backend_tls,omitempty"`
+	CircuitBreaker   CBConfig          `yaml:"circuit_breaker,omitempty"`
+	HealthCheck      HealthCheckConfig `yaml:"health_check,omitempty"`
+}
+
+// UnmarshalYAML decodes a Backend, accepting each servers[] element as either
+// a scalar address string or a {address, weight, backup} mapping. Both
+// b.ServerEntries and b.Servers are populated.
+func (b *Backend) UnmarshalYAML(value *yaml.Node) error {
+	var raw rawBackend
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	b.Name = raw.Name
+	b.Balance = raw.Balance
+	b.HashKey = raw.HashKey
+	b.SlowStart = raw.SlowStart
+	b.Protocol = raw.Protocol
+	b.SendProxyV2 = raw.SendProxyV2
+	b.SendProxyKeyFile = raw.SendProxyKeyFile
+	b.MaxConnections = raw.MaxConnections
+	b.Timeouts = raw.Timeouts
+	b.Retry = raw.Retry
+	b.StickySession = raw.StickySession
+	b.ResolveInterval = raw.ResolveInterval
+	b.AllowPrivateIPs = raw.AllowPrivateIPs
+	b.BackendTLS = raw.BackendTLS
+	b.CircuitBreaker = raw.CircuitBreaker
+	b.HealthCheck = raw.HealthCheck
+	b.Servers = nil
+	b.ServerEntries = nil
+
+	if len(raw.Servers) == 0 {
+		return nil
+	}
+
+	entries := make([]ServerEntry, 0, len(raw.Servers))
+	addrs := make([]string, 0, len(raw.Servers))
+	for i := range raw.Servers {
+		node := &raw.Servers[i]
+		for depth := 0; node.Kind == yaml.AliasNode && node.Alias != nil && depth < 32; depth++ {
+			node = node.Alias
+		}
+		switch node.Kind {
+		case yaml.ScalarNode:
+			var addr string
+			if err := node.Decode(&addr); err != nil {
+				return err
+			}
+			entries = append(entries, ServerEntry{Address: addr, Weight: 1})
+			addrs = append(addrs, addr)
+		case yaml.MappingNode:
+			var item struct {
+				Address string `yaml:"address"`
+				Weight  *int   `yaml:"weight,omitempty"`
+				Backup  bool   `yaml:"backup,omitempty"`
+			}
+			if err := node.Decode(&item); err != nil {
+				return err
+			}
+			w := 1
+			if item.Weight != nil {
+				w = *item.Weight
+			}
+			entries = append(entries, ServerEntry{
+				Address: item.Address,
+				Weight:  w,
+				Backup:  item.Backup,
+			})
+			addrs = append(addrs, item.Address)
+		default:
+			return fmt.Errorf("line %d: server entry must be an address string or mapping", node.Line)
+		}
+	}
+	b.ServerEntries = entries
+	b.Servers = addrs
+	return nil
+}
+
+// ResolvedServers returns the backend's servers with their weights and backup
+// flags. If ServerEntries is non-empty a copy of it is returned; otherwise
+// each address in Servers is wrapped with Weight 1.
+func (b Backend) ResolvedServers() []ServerEntry {
+	if len(b.ServerEntries) > 0 {
+		out := make([]ServerEntry, len(b.ServerEntries))
+		copy(out, b.ServerEntries)
+		return out
+	}
+	if len(b.Servers) == 0 {
+		return nil
+	}
+	out := make([]ServerEntry, len(b.Servers))
+	for i, addr := range b.Servers {
+		out[i] = ServerEntry{Address: addr, Weight: 1}
+	}
+	return out
+}
+
+// ResolveSlowStart parses SlowStart and returns 0 when empty or invalid.
+func (b Backend) ResolveSlowStart() time.Duration {
+	if b.SlowStart == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(b.SlowStart)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// ResolvedProtocol returns the backend's upstream HTTP protocol, defaulting to
+// "http1" when empty.
+func (b Backend) ResolvedProtocol() string {
+	if b.Protocol == "" {
+		return "http1"
+	}
+	return b.Protocol
 }
 
 // CBConfig defines circuit breaker settings per backend.
@@ -1166,14 +1538,15 @@ type CBConfig struct {
 }
 
 // BackendTLSConfig defines TLS settings for connecting to backend servers.
-// Implemented for http/https listeners only: a backend with backend_tls
-// enabled cannot serve a tcp or udp listener (rejected at load). The CA and
-// client key pair are checked at load, and a backend whose TLS config cannot
-// be built fails startup / the reload — nvelox never falls back to plaintext.
+// Implemented for http, https and tcp listeners; a backend with backend_tls
+// enabled cannot serve a udp listener (rejected at load). The CA and client
+// key pair are checked at load, and a backend whose TLS config cannot be built
+// fails startup / the reload — nvelox never falls back to plaintext.
 type BackendTLSConfig struct {
 	// Connects to the servers over TLS. A backend that cannot build its
 	// TLS settings stops the start or the reload: nvelox never falls back
-	// to plain text. For http and https listeners only.
+	// to plain text. Works for http, https and tcp listeners (refused on
+	// udp).
 	Enabled bool `yaml:"enabled"`
 	// The file (PEM) of the certificate authorities the servers'
 	// certificates are verified with. Empty: the system's.
@@ -1188,7 +1561,8 @@ type BackendTLSConfig struct {
 	// at start.
 	Insecure bool `yaml:"insecure,omitempty"`
 	// The name sent to the servers (SNI) and checked on their certificates.
-	// Empty: the host of each server's address.
+	// Empty uses the host of each server's address. On a TLS-terminating
+	// tcp listener, "$sni" forwards the client's TLS server name.
 	ServerName string `yaml:"server_name,omitempty"`
 }
 
@@ -1228,11 +1602,17 @@ type HealthCheckConfig struct {
 }
 
 type ActiveHealthCheck struct {
-	// What a check is: tcp (the default) opens a connection; http asks for
-	// path and wants a status from 200 to 399.
+	// What a check is: tcp (the default) opens a connection; http and https
+	// ask for path and want a status from 200 to 399; grpc calls the
+	// standard gRPC health check.
 	Type string `yaml:"type"`
-	// The path an http check asks for, such as "/healthz".
+	// The path an http or https check asks for, such as "/healthz".
 	Path string `yaml:"path"`
+	// The gRPC service name for a grpc health check. Empty checks overall
+	// server health. Refused when type is not grpc.
+	//
+	// Used with grpc.health.v1.Health/Check.
+	Service string `yaml:"service,omitempty"`
 	// How often each server is checked, such as "10s". Active checks run
 	// only when it is set.
 	Interval string `yaml:"interval"`
@@ -1431,9 +1811,15 @@ func validate(cfg *Config) error {
 	}
 
 	backendNames := make(map[string]bool)
-	backendTLS := make(map[string]bool)        // backend name -> backend_tls enabled
-	backendHTTPOnly := make(map[string]string) // backend name -> an HTTP-only timeouts field it sets
-	validAlgorithms := map[string]bool{"": true, "roundrobin": true, "leastconn": true, "random": true}
+	backendTLS := make(map[string]bool)               // backend name -> backend_tls enabled
+	backendTLSSNI := make(map[string]bool)            // backend name -> backend_tls enabled with server_name: "$sni"
+	backendHTTPOnly := make(map[string]string)        // backend name -> an HTTP-only timeouts field it sets
+	backendProtocol := make(map[string]string)        // backend name -> explicit upstream HTTP protocol
+	backendHTTPOnlyHashKey := make(map[string]string) // backend name -> HTTP-only consistent_hash key
+	validAlgorithms := map[string]bool{
+		"": true, "roundrobin": true, "weighted": true,
+		"leastconn": true, "random": true, "p2c": true, "consistent_hash": true,
+	}
 
 	for _, b := range cfg.Backends {
 		if b.Name == "" {
@@ -1444,33 +1830,85 @@ func validate(cfg *Config) error {
 		}
 		backendNames[b.Name] = true
 		backendTLS[b.Name] = b.BackendTLS.Enabled
+		backendTLSSNI[b.Name] = b.BackendTLS.Enabled && b.BackendTLS.ServerName == "$sni"
 
 		if err := validateBackendTLS(b.BackendTLS); err != nil {
 			return fmt.Errorf("backend %s: backend_tls: %v", b.Name, err)
 		}
 
-		if len(b.Servers) == 0 {
+		entries := b.ResolvedServers()
+		if len(entries) == 0 {
 			return fmt.Errorf("backend %s must have at least one server", b.Name)
 		}
 
 		if !validAlgorithms[b.Balance] {
-			return fmt.Errorf("backend %s has invalid balance algorithm: %q (must be roundrobin, leastconn, or random)", b.Name, b.Balance)
+			return fmt.Errorf("backend %s has invalid balance algorithm: %q (must be roundrobin, weighted, leastconn, random, p2c, or consistent_hash)", b.Name, b.Balance)
 		}
 
-		for _, s := range b.Servers {
+		if b.HashKey != "" {
+			if b.Balance != "consistent_hash" {
+				return fmt.Errorf("backend %s: hash_key requires balance: consistent_hash", b.Name)
+			}
+			if err := validateHashKey(b.HashKey); err != nil {
+				return fmt.Errorf("backend %s: %v", b.Name, err)
+			}
+			if isHTTPOnlyHashKey(b.HashKey) {
+				backendHTTPOnlyHashKey[b.Name] = b.HashKey
+			}
+		}
+
+		if b.SlowStart != "" {
+			d, err := time.ParseDuration(b.SlowStart)
+			if err != nil {
+				return fmt.Errorf("backend %s has invalid slow_start %q: %v", b.Name, b.SlowStart, err)
+			}
+			if d <= 0 {
+				return fmt.Errorf("backend %s: slow_start %q must be greater than 0", b.Name, b.SlowStart)
+			}
+		}
+
+		switch b.Protocol {
+		case "", "http1":
+		case "h2", "h3":
+			if !b.BackendTLS.Enabled {
+				return fmt.Errorf("backend %s: protocol %q requires backend_tls.enabled: true", b.Name, b.Protocol)
+			}
+		case "h2c":
+			if b.BackendTLS.Enabled {
+				return fmt.Errorf("backend %s: protocol \"h2c\" cannot be combined with backend_tls.enabled: true (use protocol \"h2\" for TLS)", b.Name)
+			}
+		case "grpc":
+		default:
+			return fmt.Errorf("backend %s: invalid protocol %q (must be http1, h2, h2c, grpc, or h3)", b.Name, b.Protocol)
+		}
+		if b.Protocol != "" {
+			backendProtocol[b.Name] = b.Protocol
+		}
+
+		primaries := 0
+		for i, e := range entries {
+			s := e.Address
 			if s == "" {
 				return fmt.Errorf("backend %s has empty server address", b.Name)
 			}
 			if _, _, err := net.SplitHostPort(s); err != nil {
 				// Allow bare IP/hostname without port (1:1 port mapping for port ranges)
-				if net.ParseIP(s) != nil {
-					continue // valid bare IP
-				}
-				// Not a bare IP — reject if it has invalid chars, allow hostnames
-				if strings.ContainsAny(s, ":/ ") {
-					return fmt.Errorf("backend %s has invalid server address %q: %v", b.Name, s, err)
+				if net.ParseIP(s) == nil {
+					// Not a bare IP — reject if it has invalid chars, allow hostnames
+					if strings.ContainsAny(s, ":/ ") {
+						return fmt.Errorf("backend %s has invalid server address %q: %v", b.Name, s, err)
+					}
 				}
 			}
+			if e.Weight < 1 || e.Weight > 1000 {
+				return fmt.Errorf("backend %s: server %d (%q) has invalid weight %d (must be 1 to 1000)", b.Name, i, s, e.Weight)
+			}
+			if !e.Backup {
+				primaries++
+			}
+		}
+		if primaries == 0 {
+			return fmt.Errorf("backend %s must have at least one primary (non-backup) server", b.Name)
 		}
 
 		if b.HealthCheck.Active.Interval != "" {
@@ -1491,10 +1929,14 @@ func validate(cfg *Config) error {
 				return fmt.Errorf("backend %s: health_check.active.timeout %q must be greater than 0", b.Name, b.HealthCheck.Active.Timeout)
 			}
 		}
-		switch strings.ToLower(b.HealthCheck.Active.Type) {
-		case "", "tcp", "http":
+		hcType := strings.ToLower(b.HealthCheck.Active.Type)
+		switch hcType {
+		case "", "tcp", "http", "https", "grpc":
 		default:
-			return fmt.Errorf("backend %s: invalid health_check.active.type %q (must be tcp or http)", b.Name, b.HealthCheck.Active.Type)
+			return fmt.Errorf("backend %s: invalid health_check.active.type %q (must be tcp, http, https, or grpc)", b.Name, b.HealthCheck.Active.Type)
+		}
+		if b.HealthCheck.Active.Service != "" && hcType != "grpc" {
+			return fmt.Errorf("backend %s: health_check.active.service requires health_check.active.type: grpc", b.Name)
 		}
 		if b.ResolveInterval != "" {
 			d, err := time.ParseDuration(b.ResolveInterval)
@@ -1645,19 +2087,68 @@ func validate(cfg *Config) error {
 			return fmt.Errorf("listener %s: %v", l.Name, err)
 		}
 
-		// L4 (tcp/udp) listeners forward every connection to one pool, and
-		// only plaintext: backend_tls is implemented on the HTTP path alone.
+		// Validate sni_routes (L4 TLS passthrough on tcp listeners only).
+		if len(l.SNIRoutes) > 0 {
+			if proto != "tcp" {
+				return fmt.Errorf("listener %s: sni_routes is only supported on tcp listeners (not %s)", l.Name, proto)
+			}
+			if l.TLS.Cert != "" || l.TLS.Key != "" {
+				return fmt.Errorf("listener %s: sni_routes (TLS passthrough) cannot be combined with tls.cert/tls.key (TLS termination)", l.Name)
+			}
+			seenSNI := make(map[string]bool, len(l.SNIRoutes))
+			for i, r := range l.SNIRoutes {
+				if err := validateSNIServerName(r.ServerName); err != nil {
+					return fmt.Errorf("listener %s: sni_routes[%d].server_name %q: %v", l.Name, i, r.ServerName, err)
+				}
+				norm := strings.ToLower(strings.TrimSuffix(r.ServerName, "."))
+				if seenSNI[norm] {
+					return fmt.Errorf("listener %s: duplicate sni_routes server_name %q", l.Name, r.ServerName)
+				}
+				seenSNI[norm] = true
+				if r.Backend == "" {
+					return fmt.Errorf("listener %s: sni_routes[%d] must have a backend", l.Name, i)
+				}
+				if !backendNames[r.Backend] {
+					return fmt.Errorf("listener %s: sni_routes[%d] references unknown backend: %s", l.Name, i, r.Backend)
+				}
+			}
+		}
+
+		// L4 (tcp/udp) listeners forward connections/sessions to backend pools.
+		// On tcp with sni_routes, listener.backend is optional (fallback).
+		// backend_tls is supported on tcp (and http/https), refused on udp.
 		if l4 {
-			if l.Backend == "" {
+			if l.Backend == "" && !(proto == "tcp" && len(l.SNIRoutes) > 0) {
 				return fmt.Errorf("listener %s: %s listener requires 'backend'", l.Name, proto)
 			}
-			if backendTLS[l.Backend] {
-				return fmt.Errorf("listener %s: backend %s has backend_tls enabled, which is not implemented for %s listeners (only http/https listeners connect to backends over TLS)",
-					l.Name, l.Backend, proto)
+			l4Backends := make([]string, 0, 1+len(l.SNIRoutes))
+			if l.Backend != "" {
+				l4Backends = append(l4Backends, l.Backend)
 			}
-			if f := backendHTTPOnly[l.Backend]; f != "" {
-				return fmt.Errorf("listener %s: backend %s sets timeouts.%s, which only http/https listeners use; give this %s listener a backend without it",
-					l.Name, l.Backend, f, proto)
+			for _, r := range l.SNIRoutes {
+				l4Backends = append(l4Backends, r.Backend)
+			}
+			for _, be := range l4Backends {
+				if proto == "udp" && backendTLS[be] {
+					return fmt.Errorf("listener %s: backend %s has backend_tls enabled, which is not implemented for udp listeners (only http, https, and tcp listeners connect to backends over TLS)",
+						l.Name, be)
+				}
+				if proto == "tcp" && backendTLSSNI[be] && l.TLS.Cert == "" {
+					return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which requires a TLS-terminating tcp listener (tls.cert and tls.key)",
+						l.Name, be)
+				}
+				if f := backendHTTPOnly[be]; f != "" {
+					return fmt.Errorf("listener %s: backend %s sets timeouts.%s, which only http/https listeners use; give this %s listener a backend without it",
+						l.Name, be, f, proto)
+				}
+				if p := backendProtocol[be]; p != "" {
+					return fmt.Errorf("listener %s: backend %s sets protocol %q, which only http/https listeners use; give this %s listener a backend without protocol",
+						l.Name, be, p, proto)
+				}
+				if hk := backendHTTPOnlyHashKey[be]; hk != "" {
+					return fmt.Errorf("listener %s: backend %s uses hash_key %q, which requires HTTP requests and cannot be used with a %s listener (use client_ip)",
+						l.Name, be, hk, proto)
+				}
 			}
 			if err := rejectHTTPOnlyKeys(l, proto); err != nil {
 				return err
@@ -1688,6 +2179,15 @@ func validate(cfg *Config) error {
 			if l.Protocol == "https" && l.TLS.Cert == "" {
 				return fmt.Errorf("listener %s: HTTPS listener requires TLS cert/key", l.Name)
 			}
+			if l.Backend != "" && backendTLSSNI[l.Backend] {
+				return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which is only supported on TLS-terminating tcp listeners", l.Name, l.Backend)
+			}
+			if err := validateCompression(l.Compression); err != nil {
+				return fmt.Errorf("listener %s: compression: %v", l.Name, err)
+			}
+			if err := validateCache(l.Cache); err != nil {
+				return fmt.Errorf("listener %s: cache: %v", l.Name, err)
+			}
 			for i, r := range l.Routes {
 				hasRedirect := r.Redirect.URL != ""
 				hasFastCGI := r.FastCGI.Pass != ""
@@ -1698,6 +2198,9 @@ func validate(cfg *Config) error {
 				}
 				if r.Backend != "" && !backendNames[r.Backend] {
 					return fmt.Errorf("listener %s: route %d references unknown backend: %s", l.Name, i, r.Backend)
+				}
+				if r.Backend != "" && backendTLSSNI[r.Backend] {
+					return fmt.Errorf("listener %s: route %d: backend %s uses backend_tls.server_name \"$sni\", which is only supported on TLS-terminating tcp listeners", l.Name, i, r.Backend)
 				}
 				if r.Match.Host == "" && r.Match.PathPrefix == "" && r.Match.PathRegex == "" {
 					return fmt.Errorf("listener %s: route %d must have at least host, path_prefix, or path_regex", l.Name, i)
@@ -1722,6 +2225,11 @@ func validate(cfg *Config) error {
 					}
 				}
 			}
+		}
+
+		// Validate H2C requires HTTP (cleartext)
+		if l.H2C && proto != "http" {
+			return fmt.Errorf("listener %s: h2c requires protocol 'http'", l.Name)
 		}
 
 		// Validate HTTP3 requires HTTPS
@@ -1803,8 +2311,8 @@ func rejectHTTPOnlyKeys(l Listener, proto string) error {
 	}{
 		{"routes", len(l.Routes) > 0},
 		{"headers", len(h.RequestAdd)+len(h.RequestSet)+len(h.RequestRemove)+len(h.ResponseAdd)+len(h.ResponseSet)+len(h.ResponseRemove) > 0},
-		{"compression", l.Compression.Enabled || len(l.Compression.Types) > 0 || l.Compression.MinLength != 0},
-		{"cache", l.Cache.Enabled || l.Cache.MaxSize != "" || l.Cache.DefaultTTL != "" || len(l.Cache.Methods) > 0},
+		{"compression", l.Compression.isSet()},
+		{"cache", l.Cache.isSet()},
 		{"error_pages", len(l.ErrorPages) > 0},
 		{"buffering", l.Buffering.ResponseBuffer != ""},
 		{"max_body_size", l.MaxBodySize != ""},
@@ -1829,6 +2337,9 @@ func rejectHTTPOnlyKeys(l Listener, proto string) error {
 		for _, f := range []struct{ name, val string }{
 			{"read_header", l.Timeouts.ReadHeader}, {"read", l.Timeouts.Read}, {"write", l.Timeouts.Write},
 		} {
+			if f.name == "read_header" && len(l.SNIRoutes) > 0 {
+				continue
+			}
 			if f.val != "" {
 				set = append(set, "timeouts."+f.name)
 			}
@@ -1841,10 +2352,10 @@ func rejectHTTPOnlyKeys(l Listener, proto string) error {
 }
 
 // rejectUnimplementedListenerKeys refuses listener keys that are parsed but
-// have no implementation (sni_routes, throttle, tls.ocsp_stapling,
-// tls.auto_cert, zero_copy, grpc, buffering.request_body_buffer,
-// routes[].scripts, routes[].fastcgi.index, root). Each would otherwise be
-// a control that silently does nothing.
+// have no implementation (throttle, tls.ocsp_stapling, tls.auto_cert,
+// zero_copy, grpc, buffering.request_body_buffer, routes[].scripts,
+// routes[].fastcgi.index, root). Each would otherwise be a control that
+// silently does nothing.
 func rejectUnimplementedListenerKeys(l Listener) error {
 	if l.Root != "" {
 		return fmt.Errorf("listener %s: root is not implemented for a listener (nothing reads it); remove it, and serve files from a route with static.root", l.Name)
@@ -1860,9 +2371,6 @@ func rejectUnimplementedListenerKeys(l Listener) error {
 	}
 	if l.Buffering.RequestBodyBuffer != "" {
 		return fmt.Errorf("listener %s: buffering.request_body_buffer is not implemented (nothing reads it); remove it", l.Name)
-	}
-	if len(l.SNIRoutes) > 0 {
-		return fmt.Errorf("listener %s: sni_routes is not implemented (no TLS passthrough routing by SNI would happen); remove it", l.Name)
 	}
 	if l.Throttle.ReadRate != "" || l.Throttle.WriteRate != "" {
 		return fmt.Errorf("listener %s: throttle is not implemented (no bandwidth limit would be applied); remove it", l.Name)
@@ -2461,6 +2969,21 @@ func validateFastCGI(f FastCGIConfig) error {
 	if err := validateFastCGITimeouts(f.Timeouts); err != nil {
 		return err
 	}
+	if f.Keepalive < 0 || f.Keepalive > MaxFastCGIKeepalive {
+		return fmt.Errorf("keepalive %d is outside 0 to %d", f.Keepalive, MaxFastCGIKeepalive)
+	}
+	if f.KeepaliveTimeout != "" {
+		if f.Keepalive == 0 {
+			return fmt.Errorf("keepalive_timeout requires keepalive > 0")
+		}
+		d, err := time.ParseDuration(f.KeepaliveTimeout)
+		if err != nil {
+			return fmt.Errorf("keepalive_timeout %q: %v", f.KeepaliveTimeout, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("keepalive_timeout %q must be greater than 0", f.KeepaliveTimeout)
+		}
+	}
 	if f.ScriptName != "" {
 		if strings.ContainsAny(f.ScriptName, "\\\x00") {
 			return fmt.Errorf("script_name %q: backslash or NUL", f.ScriptName)
@@ -2469,6 +2992,173 @@ func validateFastCGI(f FastCGIConfig) error {
 			if seg == "." || seg == ".." {
 				return fmt.Errorf("script_name %q: '.' or '..' segment", f.ScriptName)
 			}
+		}
+	}
+	return nil
+}
+
+// validateHashKey checks backend.hash_key for balance: consistent_hash.
+func validateHashKey(hk string) error {
+	switch hk {
+	case "", "client_ip", "uri", "path":
+		return nil
+	}
+	for _, prefix := range []string{"header:", "cookie:", "query:"} {
+		if strings.HasPrefix(hk, prefix) {
+			name := strings.TrimPrefix(hk, prefix)
+			if strings.TrimSpace(name) == "" {
+				return fmt.Errorf("hash_key %q must specify a non-empty name after %q", hk, prefix)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid hash_key %q (must be client_ip, uri, path, header:<name>, cookie:<name>, or query:<param>)", hk)
+}
+
+func isHTTPOnlyHashKey(hk string) bool {
+	return hk != "" && hk != "client_ip"
+}
+
+// validateSNIServerName checks an sni_routes[].server_name entry: exact
+// hostname or leftmost wildcard ("*.example.com"), optional single trailing
+// dot, and no empty DNS labels.
+func validateSNIServerName(s string) error {
+	if err := validateServerName(s); err != nil {
+		return err
+	}
+	if strings.ContainsAny(s, "\t\r\n") {
+		return fmt.Errorf("server name must not contain whitespace")
+	}
+	host := strings.TrimSuffix(s, ".")
+	if host == "" {
+		return fmt.Errorf("empty server name")
+	}
+	if strings.HasPrefix(host, "*.") {
+		host = host[2:]
+		if host == "" {
+			return fmt.Errorf("wildcard must be followed by a hostname")
+		}
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return fmt.Errorf("server name must not contain empty labels")
+		}
+	}
+	return nil
+}
+
+// validateCompression checks an HTTP/HTTPS listener's compression settings.
+func validateCompression(c CompressionConfig) error {
+	if c.MinLength < 0 {
+		return fmt.Errorf("min_length (%d) must not be negative", c.MinLength)
+	}
+	if c.Level < 0 || c.Level > 11 {
+		return fmt.Errorf("level %d is outside 0 to 11", c.Level)
+	}
+	seen := make(map[string]bool, len(c.Algorithms))
+	for _, raw := range c.Algorithms {
+		alg := strings.ToLower(strings.TrimSpace(raw))
+		switch alg {
+		case "zstd", "br", "gzip":
+		default:
+			return fmt.Errorf("unknown algorithm %q (must be zstd, br, or gzip)", raw)
+		}
+		if seen[alg] {
+			return fmt.Errorf("duplicate algorithm %q", raw)
+		}
+		seen[alg] = true
+	}
+	return nil
+}
+
+// validateCache checks an HTTP/HTTPS listener's response cache settings.
+func validateCache(c CacheConfig) error {
+	if c.MaxSize != "" {
+		n, err := parseSize(c.MaxSize)
+		if err != nil {
+			return fmt.Errorf("max_size: %v", err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("max_size %q must be greater than 0", c.MaxSize)
+		}
+	}
+	if c.MaxEntrySize != "" {
+		n, err := parseSize(c.MaxEntrySize)
+		if err != nil {
+			return fmt.Errorf("max_entry_size: %v", err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("max_entry_size %q must be greater than 0", c.MaxEntrySize)
+		}
+	}
+	if c.DefaultTTL != "" {
+		d, err := time.ParseDuration(c.DefaultTTL)
+		if err != nil {
+			return fmt.Errorf("default_ttl %q: %v", c.DefaultTTL, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("default_ttl %q must be greater than 0", c.DefaultTTL)
+		}
+	}
+	if c.MaxTTL != "" {
+		d, err := time.ParseDuration(c.MaxTTL)
+		if err != nil {
+			return fmt.Errorf("max_ttl %q: %v", c.MaxTTL, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("max_ttl %q must be greater than 0", c.MaxTTL)
+		}
+	}
+	if c.LockTimeout != "" {
+		d, err := time.ParseDuration(c.LockTimeout)
+		if err != nil {
+			return fmt.Errorf("lock_timeout %q: %v", c.LockTimeout, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("lock_timeout %q must be greater than 0", c.LockTimeout)
+		}
+	}
+	if c.StaleWhileRevalidate != "" {
+		d, err := time.ParseDuration(c.StaleWhileRevalidate)
+		if err != nil {
+			return fmt.Errorf("stale_while_revalidate %q: %v", c.StaleWhileRevalidate, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("stale_while_revalidate %q must not be negative", c.StaleWhileRevalidate)
+		}
+	}
+	if c.StaleIfError != "" {
+		d, err := time.ParseDuration(c.StaleIfError)
+		if err != nil {
+			return fmt.Errorf("stale_if_error %q: %v", c.StaleIfError, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("stale_if_error %q must not be negative", c.StaleIfError)
+		}
+	}
+	if c.Dir != "" {
+		if strings.ContainsRune(c.Dir, '\x00') {
+			return fmt.Errorf("dir %q must not contain NUL bytes", c.Dir)
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(c.Dir), "/") {
+			if seg == ".." {
+				return fmt.Errorf("dir %q must not contain '..' path segments", c.Dir)
+			}
+		}
+		if !filepath.IsAbs(c.Dir) {
+			return fmt.Errorf("dir %q must be an absolute path", c.Dir)
+		}
+	}
+	if c.MaxDiskSize != "" {
+		if c.Dir == "" {
+			return fmt.Errorf("max_disk_size requires dir")
+		}
+		n, err := parseSize(c.MaxDiskSize)
+		if err != nil {
+			return fmt.Errorf("max_disk_size: %v", err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("max_disk_size %q must be greater than 0", c.MaxDiskSize)
 		}
 	}
 	return nil

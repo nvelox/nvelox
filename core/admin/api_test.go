@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -802,5 +804,194 @@ func TestAdminAPI_DenylistTTLOverflowRejected(t *testing.T) {
 	entries := srv.dynDeny.List()
 	if len(entries) != 1 || entries[0].ExpiresAt == nil {
 		t.Fatalf("expected finite ExpiresAt at boundary TTL, got %+v", entries)
+	}
+}
+
+func TestAdminAPI_BackendsWeightedBackupMetadata(t *testing.T) {
+	wrr := lb.NewRoundRobinSpecs([]lb.ServerSpec{
+		{Address: "10.0.0.1:80", Weight: 5, Backup: false},
+		{Address: "10.0.0.2:80", Weight: 2, Backup: false},
+		{Address: "10.0.0.3:80", Weight: 1, Backup: true},
+	})
+	wrr.UpdateStatus("10.0.0.2:80", false)
+
+	p2c := lb.NewP2C([]lb.ServerSpec{
+		{Address: "10.0.1.1:8080", Weight: 3, Backup: false},
+	})
+	ch := lb.NewConsistentHash([]lb.ServerSpec{
+		{Address: "10.0.2.1:9000", Weight: 4, Backup: false},
+	})
+
+	srv := newTestServer(map[string]lb.Balancer{
+		"api":  wrr,
+		"p2c":  p2c,
+		"hash": ch,
+	})
+
+	req := authedRequest("GET", "http://127.0.0.1/api/v1/backends")
+	w := serve(srv, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/backends: status %d (%s)", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "null") {
+		t.Fatalf("unexpected null in backends JSON: %s", w.Body.String())
+	}
+
+	var got []BackendStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode backends: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 backends, got %d", len(got))
+	}
+
+	// Sorted alphabetically: api, hash, p2c.
+	if got[0].Name != "api" || got[0].Balance != "roundrobin" {
+		t.Fatalf("api metadata mismatch: %+v", got[0])
+	}
+	wantServers := []string{"10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"}
+	if !reflect.DeepEqual(got[0].Servers, wantServers) {
+		t.Fatalf("api servers = %v, want %v", got[0].Servers, wantServers)
+	}
+	wantDetails := []ServerDetail{
+		{Address: "10.0.0.1:80", Weight: 5, Backup: false, Healthy: true},
+		{Address: "10.0.0.2:80", Weight: 2, Backup: false, Healthy: false},
+		{Address: "10.0.0.3:80", Weight: 1, Backup: true, Healthy: true},
+	}
+	if !reflect.DeepEqual(got[0].ServerDetails, wantDetails) {
+		t.Fatalf("api server_details mismatch:\ngot:  %+v\nwant: %+v", got[0].ServerDetails, wantDetails)
+	}
+
+	if got[1].Name != "hash" || got[1].Balance != "consistent_hash" || len(got[1].ServerDetails) != 1 || got[1].ServerDetails[0].Weight != 4 {
+		t.Fatalf("hash metadata mismatch: %+v", got[1])
+	}
+	if got[2].Name != "p2c" || got[2].Balance != "p2c" || len(got[2].ServerDetails) != 1 || got[2].ServerDetails[0].Weight != 3 {
+		t.Fatalf("p2c metadata mismatch: %+v", got[2])
+	}
+}
+
+func TestAdminAPI_CachePurge(t *testing.T) {
+	srv := newTestServer(map[string]lb.Balancer{})
+
+	post := func(key, ctype, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/cache/purge", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		if key != "" {
+			req.Header.Set("X-API-Key", key)
+		}
+		if ctype != "" {
+			req.Header.Set("Content-Type", ctype)
+		}
+		return serve(srv, req)
+	}
+
+	// 1. Auth required.
+	if w := post("", "application/json", `{"all":true}`); w.Code != http.StatusUnauthorized {
+		t.Fatalf("missing key: expected 401, got %d", w.Code)
+	}
+	if w := post("wrong-key", "application/json", `{"all":true}`); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong key: expected 401, got %d", w.Code)
+	}
+
+	// 2. Non-JSON Content-Type rejected (415).
+	if w := post(testAPIKey, "text/plain", `{"all":true}`); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain: expected 415, got %d", w.Code)
+	}
+
+	// 3. Non-POST method rejected (405).
+	getReq := authedRequest(http.MethodGet, "http://127.0.0.1/api/v1/cache/purge")
+	if w := serve(srv, getReq); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/v1/cache/purge: expected 405, got %d", w.Code)
+	}
+
+	// 4. Bad JSON -> 400.
+	if w := post(testAPIKey, "application/json", `{not-json`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad JSON: expected 400, got %d", w.Code)
+	}
+
+	// 5. Empty filter (neither all=true nor non-empty prefix) -> 400.
+	for _, body := range []string{`{}`, `{"listener":"web"}`, `{"listener":"web","prefix":"","all":false}`} {
+		if w := post(testAPIKey, "application/json", body); w.Code != http.StatusBadRequest {
+			t.Fatalf("empty filter %s: expected 400, got %d", body, w.Code)
+		}
+	}
+
+	// 6. Oversized body (> maxBodyBytes) -> 400.
+	bigBody := fmt.Sprintf(`{"prefix":"/%s"}`, strings.Repeat("a", maxBodyBytes+100))
+	if w := post(testAPIKey, "application/json", bigBody); w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized body: expected 400, got %d", w.Code)
+	}
+
+	// 7. No purger wired -> 200 with purged: 0.
+	w := post(testAPIKey, "application/json", `{"all":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("no purger wired: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Status string `json:"status"`
+		Purged int    `json:"purged"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode no-purger response: %v", err)
+	}
+	if resp.Status != "ok" || resp.Purged != 0 {
+		t.Fatalf("no-purger response = %+v, want {status:ok purged:0}", resp)
+	}
+
+	// Wire a mock purger.
+	var mu sync.Mutex
+	var lastListener, lastPrefix string
+	var lastAll bool
+	srv.SetCachePurger(func(listener, prefix string, all bool) (int, error) {
+		mu.Lock()
+		lastListener, lastPrefix, lastAll = listener, prefix, all
+		mu.Unlock()
+		if listener != "" && listener != "web" {
+			return 0, errors.New("listener not found: " + listener)
+		}
+		if all {
+			return 42, nil
+		}
+		return 7, nil
+	})
+
+	// 8. Prefix purge scoped to listener "web".
+	w = post(testAPIKey, "application/json", `{"listener":"web","prefix":"/assets/","all":false}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("prefix purge: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode prefix purge response: %v", err)
+	}
+	if resp.Status != "ok" || resp.Purged != 7 {
+		t.Fatalf("prefix purge response = %+v, want {status:ok purged:7}", resp)
+	}
+	mu.Lock()
+	if lastListener != "web" || lastPrefix != "/assets/" || lastAll {
+		t.Fatalf("purger args = (%q, %q, %v), want (\"web\", \"/assets/\", false)", lastListener, lastPrefix, lastAll)
+	}
+	mu.Unlock()
+
+	// 9. Full purge across all listeners.
+	w = post(testAPIKey, "application/json", `{"all":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("all purge: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode all purge response: %v", err)
+	}
+	if resp.Status != "ok" || resp.Purged != 42 {
+		t.Fatalf("all purge response = %+v, want {status:ok purged:42}", resp)
+	}
+	mu.Lock()
+	if lastListener != "" || lastPrefix != "" || !lastAll {
+		t.Fatalf("purger args = (%q, %q, %v), want (\"\", \"\", true)", lastListener, lastPrefix, lastAll)
+	}
+	mu.Unlock()
+
+	// 10. Unknown listener -> 404.
+	w = post(testAPIKey, "application/json", `{"listener":"unknown","all":true}`)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown listener: expected 404, got %d (%s)", w.Code, w.Body.String())
 	}
 }

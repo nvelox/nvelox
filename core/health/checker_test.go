@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -373,5 +375,347 @@ func TestChecker_DynamicServersFuncAndCallbackOutsideLock(t *testing.T) {
 	c.checkAll()
 	if !called.Load() {
 		t.Fatal("expected dynamic Servers func to probe addr and invoke OnStatusChange outside c.mu")
+	}
+}
+
+// decodeTestGRPCHealthReq decodes a gRPC-framed grpc.health.v1.HealthCheckRequest
+// and returns the requested service string.
+func decodeTestGRPCHealthReq(body []byte) (string, error) {
+	if len(body) < 5 {
+		return "", fmt.Errorf("short gRPC frame: %d bytes", len(body))
+	}
+	if body[0] != 0 {
+		return "", fmt.Errorf("unexpected compression flag: %d", body[0])
+	}
+	n := binary.BigEndian.Uint32(body[1:5])
+	if uint64(len(body)-5) != uint64(n) {
+		return "", fmt.Errorf("frame length mismatch: hdr=%d actual=%d", n, len(body)-5)
+	}
+	msg := body[5 : 5+n]
+	var svc string
+	for len(msg) > 0 {
+		tag, tn := binary.Uvarint(msg)
+		if tn <= 0 {
+			return "", fmt.Errorf("bad varint tag")
+		}
+		msg = msg[tn:]
+		if tag == 0x0a { // field 1, wire type 2 (string)
+			l, ln := binary.Uvarint(msg)
+			if ln <= 0 || l > uint64(len(msg)-ln) {
+				return "", fmt.Errorf("bad string length")
+			}
+			svc = string(msg[ln : ln+int(l)])
+			msg = msg[ln+int(l):]
+		} else {
+			return "", fmt.Errorf("unexpected tag 0x%x", tag)
+		}
+	}
+	return svc, nil
+}
+
+// encodeTestGRPCHealthResp encodes a gRPC frame with protobuf HealthCheckResponse.
+func encodeTestGRPCHealthResp(status uint64, extraFields []byte) []byte {
+	var msg []byte
+	msg = append(msg, extraFields...)
+	if status != 0 {
+		msg = append(msg, 0x08) // field 1, wire type 0 (varint)
+		msg = binary.AppendUvarint(msg, status)
+	}
+	frame := make([]byte, 5+len(msg))
+	frame[0] = 0
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(msg)))
+	copy(frame[5:], msg)
+	return frame
+}
+
+func startH2CServer(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen h2c: %v", err)
+	}
+	p := new(http.Protocols)
+	p.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Handler:   handler,
+		Protocols: p,
+	}
+	go srv.Serve(ln)
+	t.Cleanup(func() {
+		srv.Close()
+		ln.Close()
+	})
+	return ln.Addr().String()
+}
+
+func TestCheckGRPC_H2C(t *testing.T) {
+	type mode struct {
+		status       uint64
+		grpcStatus   string // sent as trailer (or header if trailersOnly)
+		trailersOnly bool
+		extraFields  []byte
+		rawBody      []byte // overrides encoded frame when non-nil
+		httpCode     int
+		delay        time.Duration
+	}
+
+	var mu sync.Mutex
+	cur := mode{status: 1, grpcStatus: "0", httpCode: http.StatusOK}
+	var lastService string
+	var lastProtoMajor int
+	var lastContentType string
+	var lastPath string
+
+	addr := startH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		svc, decErr := decodeTestGRPCHealthReq(body)
+
+		mu.Lock()
+		m := cur
+		if decErr == nil {
+			lastService = svc
+		} else {
+			lastService = "ERR:" + decErr.Error()
+		}
+		lastProtoMajor = r.ProtoMajor
+		lastContentType = r.Header.Get("Content-Type")
+		lastPath = r.URL.Path
+		mu.Unlock()
+
+		if m.delay > 0 {
+			select {
+			case <-time.After(m.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/grpc")
+		if m.trailersOnly {
+			if m.grpcStatus != "" {
+				w.Header().Set("Grpc-Status", m.grpcStatus)
+			}
+			w.WriteHeader(m.httpCode)
+			return
+		}
+		if m.grpcStatus != "" {
+			w.Header().Set("Trailer", "Grpc-Status")
+		}
+		w.WriteHeader(m.httpCode)
+		if m.rawBody != nil {
+			_, _ = w.Write(m.rawBody)
+		} else {
+			_, _ = w.Write(encodeTestGRPCHealthResp(m.status, m.extraFields))
+		}
+		if m.grpcStatus != "" {
+			w.Header().Set("Grpc-Status", m.grpcStatus)
+		}
+	}))
+
+	newGRPCChecker := func(service string, timeout string) *Checker {
+		c := NewChecker(config.HealthCheckConfig{
+			Active: config.ActiveHealthCheck{
+				Type:    "grpc",
+				Service: service,
+				Timeout: timeout,
+			},
+		}, &config.Backend{Name: "grpc-be"})
+		t.Cleanup(c.Stop)
+		return c
+	}
+
+	// 1. SERVING with default empty service.
+	cEmpty := newGRPCChecker("", "1s")
+	if !cEmpty.probe(addr) {
+		t.Fatal("expected SERVING gRPC health check to be healthy")
+	}
+	mu.Lock()
+	if lastProtoMajor != 2 || lastPath != grpcHealthCheckPath || lastContentType != "application/grpc" || lastService != "" {
+		t.Fatalf("unexpected request: proto=%d path=%q ct=%q service=%q",
+			lastProtoMajor, lastPath, lastContentType, lastService)
+	}
+	mu.Unlock()
+
+	// 2. SERVING with custom service name decoded accurately on server.
+	cSvc := newGRPCChecker("acme.orders.v1.OrderService", "1s")
+	if !cSvc.probe(addr) {
+		t.Fatal("expected SERVING gRPC health check with custom service to be healthy")
+	}
+	mu.Lock()
+	if lastService != "acme.orders.v1.OrderService" {
+		t.Fatalf("server decoded service=%q, want acme.orders.v1.OrderService", lastService)
+	}
+	mu.Unlock()
+
+	// 3. Unknown protobuf fields (varint, 64-bit, length-delimited, 32-bit) skipped cleanly.
+	var unknownFields []byte
+	unknownFields = append(unknownFields, (2<<3)|0, 42)                     // field 2 varint
+	unknownFields = append(unknownFields, (3<<3)|1, 1, 2, 3, 4, 5, 6, 7, 8) // field 3 fixed64
+	unknownFields = append(unknownFields, (4<<3)|2, 3, 'f', 'o', 'o')       // field 4 string
+	unknownFields = append(unknownFields, (5<<3)|5, 9, 8, 7, 6)             // field 5 fixed32
+	mu.Lock()
+	cur = mode{status: 1, grpcStatus: "0", extraFields: unknownFields, httpCode: http.StatusOK}
+	mu.Unlock()
+	if !cEmpty.probe(addr) {
+		t.Fatal("expected SERVING response with unknown protobuf fields to be healthy")
+	}
+
+	// 4. NOT_SERVING (2) -> unhealthy.
+	mu.Lock()
+	cur = mode{status: 2, grpcStatus: "0", httpCode: http.StatusOK}
+	mu.Unlock()
+	if cEmpty.probe(addr) {
+		t.Fatal("expected NOT_SERVING to be unhealthy")
+	}
+
+	// 5. SERVICE_UNKNOWN (3) -> unhealthy.
+	mu.Lock()
+	cur = mode{status: 3, grpcStatus: "0", httpCode: http.StatusOK}
+	mu.Unlock()
+	if cEmpty.probe(addr) {
+		t.Fatal("expected SERVICE_UNKNOWN to be unhealthy")
+	}
+
+	// 6. grpc-status: 5 (NOT_FOUND) as Trailers-Only header -> unhealthy.
+	mu.Lock()
+	cur = mode{grpcStatus: "5", trailersOnly: true, httpCode: http.StatusOK}
+	mu.Unlock()
+	if cEmpty.probe(addr) {
+		t.Fatal("expected Trailers-Only grpc-status=5 to be unhealthy")
+	}
+
+	// 7. grpc-status: 5 (NOT_FOUND) as HTTP/2 trailer even after SERVING body -> unhealthy.
+	mu.Lock()
+	cur = mode{status: 1, grpcStatus: "5", httpCode: http.StatusOK}
+	mu.Unlock()
+	if cEmpty.probe(addr) {
+		t.Fatal("expected trailer grpc-status=5 to be unhealthy")
+	}
+
+	// 8. Truncated gRPC response frame -> unhealthy.
+	mu.Lock()
+	cur = mode{grpcStatus: "0", rawBody: []byte{0x00, 0x00, 0x00, 0x00, 0x10, 0x08, 0x01}, httpCode: http.StatusOK}
+	mu.Unlock()
+	if cEmpty.probe(addr) {
+		t.Fatal("expected truncated gRPC frame to be unhealthy")
+	}
+
+	// 9. Timeout -> unhealthy within bounded time.
+	mu.Lock()
+	cur = mode{status: 1, grpcStatus: "0", httpCode: http.StatusOK, delay: 500 * time.Millisecond}
+	mu.Unlock()
+	cFast := newGRPCChecker("", "80ms")
+	start := time.Now()
+	if cFast.probe(addr) {
+		t.Fatal("expected timed-out gRPC probe to be unhealthy")
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("gRPC probe timeout took %v, expected close to 80ms", elapsed)
+	}
+}
+
+func TestCheckGRPC_TLS(t *testing.T) {
+	var sawTLS atomic.Bool
+	var sawH2 atomic.Bool
+	var mu sync.Mutex
+	var gotSvc string
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			sawTLS.Store(true)
+		}
+		if r.ProtoMajor == 2 {
+			sawH2.Store(true)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if svc, err := decodeTestGRPCHealthReq(body); err == nil {
+			mu.Lock()
+			gotSvc = svc
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeTestGRPCHealthResp(1, nil))
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	addr := ts.Listener.Addr().String()
+
+	// Via Backend.BackendTLS.Enabled.
+	c1 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{
+			Type:    "grpc",
+			Service: "tls.svc",
+			Timeout: "1s",
+		},
+	}, &config.Backend{
+		Name:       "grpc-tls-be",
+		BackendTLS: config.BackendTLSConfig{Enabled: true, Insecure: true},
+	})
+	defer c1.Stop()
+	if !c1.probe(addr) {
+		t.Fatal("TLS gRPC health check with BackendTLS.Enabled failed")
+	}
+	if !sawTLS.Load() || !sawH2.Load() {
+		t.Fatalf("expected TLS HTTP/2 request, sawTLS=%v sawH2=%v", sawTLS.Load(), sawH2.Load())
+	}
+	mu.Lock()
+	if gotSvc != "tls.svc" {
+		t.Fatalf("TLS gRPC server saw service=%q, want tls.svc", gotSvc)
+	}
+	mu.Unlock()
+
+	// Via SetTLSConfig.
+	c2 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "grpc", Timeout: "1s"},
+	}, &config.Backend{Name: "grpc-tls-set"})
+	c2.SetTLSConfig(&tls.Config{InsecureSkipVerify: true})
+	defer c2.Stop()
+	if !c2.probe(addr) {
+		t.Fatal("TLS gRPC health check with SetTLSConfig failed")
+	}
+
+	// Broken BackendTLS config must fail closed.
+	c3 := NewChecker(config.HealthCheckConfig{
+		Active: config.ActiveHealthCheck{Type: "grpc", Timeout: "1s"},
+	}, &config.Backend{
+		Name:       "grpc-tls-broken",
+		BackendTLS: config.BackendTLSConfig{Enabled: true, CACert: "/nonexistent/ca.pem"},
+	})
+	defer c3.Stop()
+	if c3.probe(addr) {
+		t.Fatal("broken BackendTLS config on gRPC checker must fail closed")
+	}
+}
+
+func TestDecodeGRPCHealthServing_EdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{"empty", nil, false},
+		{"short_hdr", []byte{0, 0, 0, 0}, false},
+		{"compressed", []byte{1, 0, 0, 0, 2, 0x08, 0x01}, false},
+		{"empty_msg_unknown", []byte{0, 0, 0, 0, 0}, false},
+		{"serving", []byte{0, 0, 0, 0, 2, 0x08, 0x01}, true},
+		{"not_serving", []byte{0, 0, 0, 0, 2, 0x08, 0x02}, false},
+		{"trailing_garbage", []byte{0, 0, 0, 0, 2, 0x08, 0x01, 0xFF}, false},
+		{"bad_wire_type", []byte{0, 0, 0, 0, 2, 0x0b, 0x01}, false},
+		{"wrong_wire_type_field1", []byte{0, 0, 0, 0, 3, 0x0a, 0x01, 0x01}, false},
+		{"last_field1_wins_not_serving", []byte{0, 0, 0, 0, 4, 0x08, 0x01, 0x08, 0x02}, false},
+		{"last_field1_wins_serving", []byte{0, 0, 0, 0, 4, 0x08, 0x02, 0x08, 0x01}, true},
+	}
+	for _, tc := range cases {
+		if got := decodeGRPCHealthServing(tc.body); got != tc.want {
+			t.Errorf("%s: decodeGRPCHealthServing = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

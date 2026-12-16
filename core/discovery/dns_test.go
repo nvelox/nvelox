@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"nvelox/core/logging"
+	"nvelox/lb"
 )
 
 func init() {
@@ -293,5 +295,182 @@ func TestDNSResolver_StartNonBlockingAndStopCancelsLookup(t *testing.T) {
 	case <-lookupCancelled:
 	case <-time.After(time.Second):
 		t.Fatal("Stop() did not cancel in-flight DNS lookup")
+	}
+}
+
+func TestDNSResolverSpecs_WeightAndBackupInheritanceAndIPv6(t *testing.T) {
+	done := make(chan []lb.ServerSpec, 1)
+	targets := []lb.ServerSpec{
+		{Address: "primary.example:8443", Weight: 5, Backup: false},
+		{Address: "backup.example:8443", Weight: 2, Backup: true},
+		{Address: "1.1.1.1:8443", Weight: 7, Backup: false},
+		{Address: "[2606:4700:4700::1111]:8443", Weight: 3, Backup: true},
+		{Address: "10.0.0.5:8443", Weight: 9, Backup: false}, // private IP must be dropped
+	}
+	r := NewDNSResolverSpecs("weighted-be", targets, time.Hour, false, func(specs []lb.ServerSpec) {
+		select {
+		case done <- specs:
+		default:
+		}
+	})
+	r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "primary.example":
+			return []net.IPAddr{
+				{IP: net.ParseIP("8.8.8.8")},
+				{IP: net.ParseIP("2001:4860:4860::8888")},
+				{IP: net.ParseIP("127.0.0.1")}, // loopback must be dropped
+			}, nil
+		case "backup.example":
+			return []net.IPAddr{
+				{IP: net.ParseIP("8.8.4.4")},
+				{IP: net.ParseIP("2001:4860:4860::8844")},
+			}, nil
+		default:
+			return nil, errors.New("unexpected host")
+		}
+	}
+	r.Start()
+	defer r.Stop()
+
+	select {
+	case got := <-done:
+		want := []lb.ServerSpec{
+			{Address: "1.1.1.1:8443", Weight: 7, Backup: false},
+			{Address: "8.8.4.4:8443", Weight: 2, Backup: true},
+			{Address: "8.8.8.8:8443", Weight: 5, Backup: false},
+			{Address: "[2001:4860:4860::8844]:8443", Weight: 2, Backup: true},
+			{Address: "[2001:4860:4860::8888]:8443", Weight: 5, Backup: false},
+			{Address: "[2606:4700:4700::1111]:8443", Weight: 3, Backup: true},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("resolved specs mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for spec resolve")
+	}
+}
+
+func TestDNSResolverSpecs_DeduplicatePreferPrimaryAndHighestWeight(t *testing.T) {
+	// Test both orderings (backup before primary and primary before backup)
+	// to verify deduplication is order-independent.
+	cases := []struct {
+		name    string
+		targets []lb.ServerSpec
+	}{
+		{
+			name: "backup-then-primary",
+			targets: []lb.ServerSpec{
+				{Address: "backup.example:80", Weight: 10, Backup: true},
+				{Address: "primary.example:80", Weight: 4, Backup: false},
+				{Address: "9.9.9.9:80", Weight: 3, Backup: true},
+				{Address: "9.9.9.9:80", Weight: 6, Backup: true},
+			},
+		},
+		{
+			name: "primary-then-backup",
+			targets: []lb.ServerSpec{
+				{Address: "primary.example:80", Weight: 4, Backup: false},
+				{Address: "backup.example:80", Weight: 10, Backup: true},
+				{Address: "9.9.9.9:80", Weight: 6, Backup: true},
+				{Address: "9.9.9.9:80", Weight: 3, Backup: true},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan []lb.ServerSpec, 1)
+			r := NewDNSResolverSpecs("dedup-be", tc.targets, time.Hour, false, func(specs []lb.ServerSpec) {
+				select {
+				case done <- specs:
+				default:
+				}
+			})
+			r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+				// Both hostnames resolve to the same IPv4 and IPv6 addresses.
+				return []net.IPAddr{
+					{IP: net.ParseIP("8.8.8.8")},
+					{IP: net.ParseIP("2001:4860:4860::8888")},
+				}, nil
+			}
+			r.Start()
+			defer r.Stop()
+
+			select {
+			case got := <-done:
+				want := []lb.ServerSpec{
+					{Address: "8.8.8.8:80", Weight: 10, Backup: false},
+					{Address: "9.9.9.9:80", Weight: 6, Backup: true},
+					{Address: "[2001:4860:4860::8888]:80", Weight: 10, Backup: false},
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("dedup mismatch:\ngot:  %+v\nwant: %+v", got, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for dedup resolve")
+			}
+		})
+	}
+}
+
+func TestDNSResolverSpecs_DynamicChangeAndFallback(t *testing.T) {
+	updates := make(chan []lb.ServerSpec, 4)
+	var mu sync.Mutex
+	ips := []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}
+
+	targets := []lb.ServerSpec{
+		{Address: "svc.internal:9000", Weight: 0, Backup: false}, // weight <= 0 normalized to 1
+		{Address: "fail.internal:9000", Weight: 4, Backup: true},
+	}
+	r := NewDNSResolverSpecs("dyn-specs", targets, 30*time.Millisecond, true, func(specs []lb.ServerSpec) {
+		updates <- specs
+	})
+	r.lookupFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host == "fail.internal" {
+			return nil, errors.New("nxdomain")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]net.IPAddr, len(ips))
+		copy(out, ips)
+		return out, nil
+	}
+	r.Start()
+	defer r.Stop()
+
+	select {
+	case got := <-updates:
+		want := []lb.ServerSpec{
+			{Address: "10.0.0.1:9000", Weight: 1, Backup: false},
+			{Address: "fail.internal:9000", Weight: 4, Backup: true},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("initial specs = %+v, want %+v", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for initial update")
+	}
+
+	// Mutate resolved IPs and verify second callback fires with inherited weight.
+	mu.Lock()
+	ips = []net.IPAddr{
+		{IP: net.ParseIP("10.0.0.1")},
+		{IP: net.ParseIP("10.0.0.2")},
+	}
+	mu.Unlock()
+
+	select {
+	case got := <-updates:
+		want := []lb.ServerSpec{
+			{Address: "10.0.0.1:9000", Weight: 1, Backup: false},
+			{Address: "10.0.0.2:9000", Weight: 1, Backup: false},
+			{Address: "fail.internal:9000", Weight: 4, Backup: true},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("updated specs = %+v, want %+v", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for second update")
 	}
 }

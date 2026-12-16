@@ -111,16 +111,90 @@ func newIDs() *idPool {
 	}
 }
 
-// client is the default implementation of Client
-type client struct {
-	mu     sync.Mutex // nvelox: protects closed against concurrent Do/Close
-	closed bool       // nvelox: marks Close without nil'ing c.conn while Do goroutines run
-	conn   *conn
-	ids    *idPool
+// SimpleClient is the default implementation of Client.
+// nvelox: exported to support opt-in FCGI_KEEP_CONN connection reuse
+// (SetKeepConn, Reusable, Detach) while keeping SimpleClientFactory and
+// Client backward-compatible.
+type SimpleClient struct {
+	mu       sync.Mutex // nvelox: protects closed, keepConn, reusable against concurrent Do/Close
+	closed   bool       // nvelox: marks Close/Detach without nil'ing c.conn while Do goroutines run
+	keepConn bool       // nvelox: when true, sends FCGI_KEEP_CONN=1 in FCGI_BEGIN_REQUEST
+	reusable bool       // nvelox: true after a clean FCGI_KEEP_CONN exchange ending with FCGI_REQUEST_COMPLETE
+	conn     *conn
+	ids      *idPool
+}
+
+// NewClient wraps rwc in a SimpleClient with FCGI_KEEP_CONN disabled (default).
+// nvelox: explicit constructor for SimpleClient.
+func NewClient(rwc io.ReadWriteCloser) *SimpleClient {
+	return &SimpleClient{
+		conn: newConn(rwc),
+		ids:  newIDs(),
+	}
+}
+
+// NewKeepConnClient wraps rwc in a SimpleClient with FCGI_KEEP_CONN enabled.
+// nvelox: opt-in constructor for persistent FastCGI connections.
+func NewKeepConnClient(rwc io.ReadWriteCloser) *SimpleClient {
+	return &SimpleClient{
+		keepConn: true,
+		conn:     newConn(rwc),
+		ids:      newIDs(),
+	}
+}
+
+// SetKeepConn configures whether FCGI_BEGIN_REQUEST sends FCGI_KEEP_CONN (1)
+// or 0. Default is false.
+// nvelox: opt-in keepalive toggle on SimpleClient.
+func (c *SimpleClient) SetKeepConn(keep bool) {
+	c.mu.Lock()
+	c.keepConn = keep
+	if !keep {
+		c.reusable = false
+	}
+	c.mu.Unlock()
+}
+
+// KeepConn reports whether FCGI_KEEP_CONN mode is enabled on c.
+// nvelox: query keepalive setting on SimpleClient.
+func (c *SimpleClient) KeepConn() bool {
+	c.mu.Lock()
+	keep := c.keepConn
+	c.mu.Unlock()
+	return keep
+}
+
+// Reusable reports whether the most recently completed exchange on c sent
+// FCGI_KEEP_CONN=1 and finished cleanly (FCGI_END_REQUEST with
+// FCGI_REQUEST_COMPLETE and zero transport, framing, or context errors),
+// leaving the underlying connection safe to return to a pool.
+// nvelox: zero-poisoning gate for FastCGI connection pooling.
+func (c *SimpleClient) Reusable() bool {
+	c.mu.Lock()
+	ok := c.reusable && !c.closed
+	c.mu.Unlock()
+	return ok
+}
+
+// Detach relinquishes ownership of the underlying connection without closing
+// it, marking c closed so subsequent Close calls are no-ops and no further Do
+// calls can run on c. Returns true if c was open and is now detached, or false
+// if Close or Detach already ran.
+// nvelox: prevents Close from closing a connection being returned to a pool.
+func (c *SimpleClient) Detach() bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.closed = true
+	c.reusable = false
+	c.mu.Unlock()
+	return true
 }
 
 // writeRequest writes params and stdin to the FastCGI application
-func (c *client) writeRequest(conn *conn, reqID uint16, req *Request) (err error) {
+func (c *SimpleClient) writeRequest(conn *conn, reqID uint16, req *Request, keepConn bool) (err error, beforeBody bool) {
 
 	// end request whenever the function block ends
 	defer func() {
@@ -132,13 +206,22 @@ func (c *client) writeRequest(conn *conn, reqID uint16, req *Request) (err error
 		}
 	}()
 
+	// nvelox: honor keepConn (FCGI_KEEP_CONN = 1 per FastCGI 1.0 §5.1) instead
+	// of unconditionally sending flags=1.
+	var flags uint8
+	if keepConn {
+		flags = flagKeepConn
+	}
+
 	// write request header with specified role
-	err = conn.writeBeginRequest(reqID, req.Role, 1)
+	err = conn.writeBeginRequest(reqID, req.Role, flags)
 	if err != nil {
+		beforeBody = true
 		return
 	}
 	err = conn.writePairs(typeParams, reqID, req.Params)
 	if err != nil {
+		beforeBody = true
 		return
 	}
 
@@ -208,50 +291,90 @@ func (c *client) writeRequest(conn *conn, reqID uint16, req *Request) (err error
 	return
 }
 
+// nvelox: readResult summarizes wire-level framing outcome from readResponse.
+type readResult struct {
+	gotRecord      bool
+	gotEndRequest  bool
+	appStatus      uint32
+	protocolStatus uint8
+	protocolErr    bool
+}
+
 // readResponse read the FastCGI stdout and stderr, then write
 // to the response pipe. Protocol error will also be written
 // to the error writer in ResponsePipe.
-func (c *client) readResponse(ctx context.Context, conn *conn, resp *ResponsePipe, req *Request) (err error) {
+func (c *SimpleClient) readResponse(ctx context.Context, conn *conn, resp *ResponsePipe, reqID uint16) (err error, res readResult) {
 
 	var rec record
-	done := make(chan int)
+	done := make(chan readResult, 1)
 
 	// readloop in goroutine
 	go func(rwc io.ReadWriteCloser) {
+		var r readResult
 	readLoop:
 		for {
-			if err := rec.read(rwc); err != nil {
+			if rerr := rec.read(rwc); rerr != nil {
+				r.protocolErr = true
 				break
+			}
+			// nvelox: mark receipt of a valid FastCGI record immediately
+			// (before writing to stdout/stderr pipes) so downstream callers
+			// know the upstream began answering on this connection.
+			r.gotRecord = true
+			resp.markGotRecord()
+
+			if rec.h.ID != reqID {
+				r.protocolErr = true
+				msg := fmt.Sprintf("unexpected request ID %d (want %d) in readLoop", rec.h.ID, reqID)
+				_, _ = resp.stdErrWriter.Write([]byte(msg))
+				break readLoop
 			}
 
 			// different output type for different stream
 			switch rec.h.Type {
 			case typeStdout:
-				resp.stdOutWriter.Write(rec.content())
+				if _, werr := resp.stdOutWriter.Write(rec.content()); werr != nil {
+					r.protocolErr = true
+					break readLoop
+				}
 			case typeStderr:
-				resp.stdErrWriter.Write(rec.content())
+				if _, werr := resp.stdErrWriter.Write(rec.content()); werr != nil {
+					r.protocolErr = true
+					break readLoop
+				}
 			case typeEndRequest:
+				// nvelox: parse FCGI_END_REQUEST body to validate length and protocolStatus.
+				var er endRequest
+				if perr := er.read(rec.content()); perr != nil {
+					r.protocolErr = true
+				} else {
+					r.gotEndRequest = true
+					r.appStatus = er.appStatus
+					r.protocolStatus = er.protocolStatus
+				}
 				break readLoop
 			default:
-				err := fmt.Sprintf("unexpected type %#v in readLoop", rec.h.Type)
-				resp.stdErrWriter.Write([]byte(err))
+				r.protocolErr = true
+				msg := fmt.Sprintf("unexpected type %#v in readLoop", rec.h.Type)
+				_, _ = resp.stdErrWriter.Write([]byte(msg))
 			}
 		}
-		close(done)
+		done <- r
 	}(conn.rwc)
 
 	select {
 	case <-ctx.Done():
 		// do nothing, let client.Do handle
 		err = fmt.Errorf("gofast: timeout or canceled")
-	case <-done:
+		res.protocolErr = true
+	case res = <-done:
 		// do nothing and end the function
 	}
 	return
 }
 
 // Do implements Client.Do
-func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
+func (c *SimpleClient) Do(req *Request) (resp *ResponsePipe, err error) {
 
 	// validate the request
 	// if role is a filter, it has to have Data stream
@@ -276,10 +399,13 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 	}
 
 	// check if connection exists
-	// nvelox: snapshot conn under c.mu so concurrent Close cannot race or nil c.conn.
+	// nvelox: snapshot conn and keepConn under c.mu so concurrent Close cannot
+	// race or nil c.conn, and reset reusable while the new exchange is in flight.
 	c.mu.Lock()
 	closed := c.closed
 	conn := c.conn
+	keepConn := c.keepConn || req.KeepConn
+	c.reusable = false
 	c.mu.Unlock()
 	if closed || conn == nil {
 		err = fmt.Errorf("client connection has been closed")
@@ -309,21 +435,32 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 		close(allDone)
 	}()
 
+	// nvelox: track per-direction outcomes; disjoint goroutines write before
+	// wg.Done() and the cleanup goroutine reads after <-allDone.
+	var (
+		writeErr        error
+		writeBeforeBody bool
+		readCtxErr      error
+		readRes         readResult
+	)
+
 	// Run read and write in parallel.
 	// Note: Specification never said "write before read".
 
 	// write the request through request pipe
 	go func() {
-		if err := c.writeRequest(conn, reqID, req); err != nil {
-			rwError <- err
+		writeErr, writeBeforeBody = c.writeRequest(conn, reqID, req, keepConn)
+		if writeErr != nil {
+			rwError <- writeErr
 		}
 		wg.Done()
 	}()
 
 	// get response from client and write through response pipe
 	go func() {
-		if err := c.readResponse(ctx, conn, resp, req); err != nil {
-			rwError <- err
+		readCtxErr, readRes = c.readResponse(ctx, conn, resp, reqID)
+		if readCtxErr != nil {
+			rwError <- readCtxErr
 		}
 		wg.Done()
 	}()
@@ -354,6 +491,23 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 			}
 		}
 
+		// nvelox: record exchange outcome and connection reusability before
+		// releasing reqID and closing pipes (which unblocks WriteTo).
+		clean := keepConn &&
+			writeErr == nil &&
+			readCtxErr == nil &&
+			!readRes.protocolErr &&
+			readRes.gotEndRequest &&
+			readRes.protocolStatus == statusRequestComplete
+
+		resp.setOutcome(clean, writeBeforeBody, readRes)
+
+		c.mu.Lock()
+		if !c.closed {
+			c.reusable = clean
+		}
+		c.mu.Unlock()
+
 		// clean up
 		c.ids.Release(reqID)
 		resp.Close()
@@ -365,7 +519,7 @@ func (c *client) Do(req *Request) (resp *ResponsePipe, err error) {
 // Close implements Client.Close
 // If the inner connection has been closed before,
 // this method would do nothing and return nil
-func (c *client) Close() (err error) {
+func (c *SimpleClient) Close() (err error) {
 	// nvelox: guard with c.mu and mark closed instead of nil'ing c.conn so
 	// concurrent Do() goroutines never race or dereference nil.
 	c.mu.Lock()
@@ -374,6 +528,7 @@ func (c *client) Close() (err error) {
 		return nil
 	}
 	c.closed = true
+	c.reusable = false
 	conn := c.conn
 	c.mu.Unlock()
 	return conn.Close()
@@ -422,10 +577,7 @@ func SimpleClientFactory(connFactory ConnFactory) ClientFactory {
 		}
 
 		// create client
-		c = &client{
-			conn: newConn(conn),
-			ids:  newIDs(),
-		}
+		c = NewClient(conn)
 		return
 	}
 }
@@ -445,9 +597,14 @@ type ResponsePipe struct {
 	stdOutWriter io.WriteCloser
 	stdErrReader io.Reader
 	stdErrWriter io.WriteCloser
-	// nvelox: set when reading the HTTP request body fails with *http.MaxBytesError.
-	mu       sync.Mutex
-	tooLarge *http.MaxBytesError
+	// nvelox: exchange status and error metadata guarded by mu.
+	mu             sync.Mutex
+	tooLarge       *http.MaxBytesError
+	gotRecord      bool
+	cleanEnd       bool
+	writePreBody   bool
+	appStatus      uint32
+	protocolStatus uint8
 }
 
 func (pipes *ResponsePipe) setTooLarge(mbe *http.MaxBytesError) {
@@ -461,6 +618,73 @@ func (pipes *ResponsePipe) getTooLarge() *http.MaxBytesError {
 	mbe := pipes.tooLarge
 	pipes.mu.Unlock()
 	return mbe
+}
+
+func (pipes *ResponsePipe) markGotRecord() {
+	pipes.mu.Lock()
+	pipes.gotRecord = true
+	pipes.mu.Unlock()
+}
+
+func (pipes *ResponsePipe) setOutcome(clean, writePreBody bool, res readResult) {
+	pipes.mu.Lock()
+	pipes.cleanEnd = clean
+	pipes.writePreBody = writePreBody
+	if res.gotRecord {
+		pipes.gotRecord = true
+	}
+	pipes.appStatus = res.appStatus
+	pipes.protocolStatus = res.protocolStatus
+	pipes.mu.Unlock()
+}
+
+// GotRecord reports whether at least one valid FastCGI record was read from
+// the upstream for this exchange.
+// nvelox: distinguishes stale closed connections from empty upstream replies.
+func (pipes *ResponsePipe) GotRecord() bool {
+	pipes.mu.Lock()
+	got := pipes.gotRecord
+	pipes.mu.Unlock()
+	return got
+}
+
+// CleanEnd reports whether the exchange sent FCGI_KEEP_CONN=1 and completed
+// cleanly with FCGI_END_REQUEST (protocolStatus == FCGI_REQUEST_COMPLETE) and
+// zero read, write, framing, or context errors.
+// nvelox: connection-reuse check on ResponsePipe.
+func (pipes *ResponsePipe) CleanEnd() bool {
+	pipes.mu.Lock()
+	clean := pipes.cleanEnd
+	pipes.mu.Unlock()
+	return clean
+}
+
+// WriteErrBeforeBody reports whether writing FCGI_BEGIN_REQUEST or FCGI_PARAMS
+// failed before any request body byte was read.
+// nvelox: enables safe retry on stale pooled connections.
+func (pipes *ResponsePipe) WriteErrBeforeBody() bool {
+	pipes.mu.Lock()
+	v := pipes.writePreBody
+	pipes.mu.Unlock()
+	return v
+}
+
+// AppStatus returns the application status from FCGI_END_REQUEST (0 if none).
+// nvelox: exposes FCGI_END_REQUEST appStatus.
+func (pipes *ResponsePipe) AppStatus() uint32 {
+	pipes.mu.Lock()
+	v := pipes.appStatus
+	pipes.mu.Unlock()
+	return v
+}
+
+// ProtocolStatus returns the protocol status from FCGI_END_REQUEST (0 if none).
+// nvelox: exposes FCGI_END_REQUEST protocolStatus.
+func (pipes *ResponsePipe) ProtocolStatus() uint8 {
+	pipes.mu.Lock()
+	v := pipes.protocolStatus
+	pipes.mu.Unlock()
+	return v
 }
 
 // Close close all writers

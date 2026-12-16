@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"reflect"
@@ -24,6 +25,8 @@ import (
 	"time"
 
 	"github.com/nvelox/ngx/web"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 
 	"nvelox/config"
 	"nvelox/core/acl"
@@ -107,16 +110,19 @@ type HTTPServer struct {
 	compressTypes    map[string]bool  // pre-computed lowercase MIME types from Compression.Types
 	compiledHdrs     *compiledHeaders // pre-sanitized listener header rules
 	ErrorPages       map[int][]byte   // status code -> pre-loaded HTML content
+	cacheMu          sync.RWMutex     // guards ResponseCache across DetachCache / Close
 	ResponseCache    *Cache
 	BufferPool       *BufferPool
 	backendTransport *http.Transport // transport of a backend without a config entry
 	// plainTransports holds the transports of plaintext backends,
-	// backendTransports those of backend_tls backends: a backend_tls backend
-	// missing from backendTransports is refused (backendTLSReady), never
+	// backendTransports those of TLS HTTP/1.1 & HTTP/2 backends, and
+	// h3Transports those of HTTP/3 backends: a TLS-requiring backend missing
+	// from backendTransports/h3Transports is refused (backendTLSReady), never
 	// sent in plaintext.
 	plainTransports   map[string]*http.Transport
 	backendTransports map[string]*http.Transport
-	backendSchemes    map[string]string // "https" when backend_tls is enabled
+	h3Transports      map[string]*http3.Transport
+	backendSchemes    map[string]string // "https" when backend_tls or h3 is enabled
 	// backendFastTLS holds, per backend_tls backend, the TLS client config
 	// the event-loop fast path dials with: the backend's (the same checks
 	// as its Transport's), HTTP/1.1 only, with a session cache of its own.
@@ -149,6 +155,7 @@ type ListenerConfig struct {
 	Port           int
 	TLS            *config.TLSConfig
 	HTTP3          bool
+	H2C            bool
 	Routes         []config.RouteConfig
 	Headers        config.HeadersConfig
 	IPAllowlist    []string
@@ -161,6 +168,7 @@ type ListenerConfig struct {
 	ErrorPages     map[int]string
 	Buffering      config.BufferingConfig
 	Cache          config.CacheConfig
+	ExistingCache  *Cache
 	RequestID      config.RequestIDConfig
 	// Multi-server-per-port (nginx-style): SNI / Host names this site
 	// answers to, and whether it's the catch-all default for unknown SNI/Host.
@@ -215,14 +223,19 @@ func NewHTTPServer(l *ListenerConfig, balancers map[string]lb.Balancer, backends
 
 	// Initialize response cache
 	if l.Cache.Enabled {
-		maxSize := parseByteSize(l.Cache.MaxSize)
-		ttl := 5 * time.Minute
-		if l.Cache.DefaultTTL != "" {
-			if d, err := time.ParseDuration(l.Cache.DefaultTTL); err == nil {
-				ttl = d
+		if l.ExistingCache != nil {
+			s.ResponseCache = l.ExistingCache
+		} else {
+			c, err := NewCacheWithConfig(l.Cache)
+			if err != nil {
+				logging.Error("[CACHE] listener %q: failed to initialize cache (dir=%q): %v — falling back to memory-only cache",
+					l.Name, l.Cache.Dir, err)
+				memCfg := l.Cache
+				memCfg.Dir = ""
+				c, _ = NewCacheWithConfig(memCfg)
 			}
+			s.ResponseCache = c
 		}
-		s.ResponseCache = NewCache(maxSize, ttl, l.Cache.Methods)
 	}
 
 	// Load error pages
@@ -252,44 +265,82 @@ func NewHTTPServer(l *ListenerConfig, balancers map[string]lb.Balancer, backends
 	s.backendTransport = newBackendTransport(l, nil, nil)
 	s.plainTransports = make(map[string]*http.Transport)
 
-	// Per-backend TLS transports: a backend with backend_tls.enabled=true gets
-	// its own Transport with a TLSClientConfig built from the backend config.
-	// The engine refuses to start / reload when one cannot be built; should it
-	// still fail here (a file changed in between) the backend gets NO
-	// transport and every request to it is answered 502 — never plaintext.
-	// WebSocket upgrades go through the same Transport (HTTP/1.1, no ALPN,
-	// ServerName from the target), so they get the same verification.
+	// Per-backend transports by protocol (http1, h2, h2c, grpc, h3) and TLS.
+	// A backend requiring TLS (backend_tls.enabled, h2, or h3) whose TLS config
+	// fails to build gets NO transport and every request to it is answered 502
+	// — never plaintext.
 	s.backendTransports = make(map[string]*http.Transport)
+	s.h3Transports = make(map[string]*http3.Transport)
 	s.backendSchemes = make(map[string]string)
 	s.backendFastTLS = make(map[string]*tls.Config)
 	for name, be := range backends {
 		if be == nil {
 			continue
 		}
-		if !be.BackendTLS.Enabled {
-			s.plainTransports[name] = newBackendTransport(l, be, nil)
-			continue
-		}
-		tlsCfg, err := buildBackendTLSConfig(be.BackendTLS)
-		if err != nil {
-			logging.Error("[HTTP] backend %q: backend_tls invalid: %v — requests to it fail with 502 (never sent in plaintext)", name, err)
-			continue
-		}
-		if tlsCfg.ServerName == "" && be.ResolveInterval != "" {
-			// The servers are replaced by the addresses their names
-			// resolve to: the name to check is still the one configured.
-			if host, ok := commonServerHost(be.Servers); ok {
-				tlsCfg.ServerName = host
-			} else {
-				logging.Warn("[HTTP] backend %q: resolve_interval with backend_tls and servers of different names: each server's certificate is checked against its resolved address; set backend_tls.server_name", name)
+		proto := be.ResolvedProtocol()
+		switch proto {
+		case "h2c":
+			if be.BackendTLS.Enabled {
+				logging.Error("[HTTP] backend %q: protocol h2c cannot be combined with backend_tls — requests to it fail with 502", name)
+				continue
 			}
+			s.plainTransports[name] = newBackendH2CTransport(l, be)
+		case "h2":
+			if !be.BackendTLS.Enabled {
+				logging.Error("[HTTP] backend %q: protocol h2 requires backend_tls.enabled: true — requests to it fail with 502 (never sent in plaintext)", name)
+				continue
+			}
+			tlsCfg, err := buildBackendTLSFor(name, be)
+			if err != nil {
+				logging.Error("[HTTP] backend %q: backend_tls invalid: %v — requests to it fail with 502 (never sent in plaintext)", name, err)
+				continue
+			}
+			tlsCfg.NextProtos = []string{"h2"}
+			s.backendTransports[name] = newBackendH2Transport(l, be, tlsCfg)
+			s.backendSchemes[name] = "https"
+		case "grpc":
+			if be.BackendTLS.Enabled {
+				tlsCfg, err := buildBackendTLSFor(name, be)
+				if err != nil {
+					logging.Error("[HTTP] backend %q: backend_tls invalid: %v — requests to it fail with 502 (never sent in plaintext)", name, err)
+					continue
+				}
+				tlsCfg.NextProtos = []string{"h2"}
+				s.backendTransports[name] = newBackendH2Transport(l, be, tlsCfg)
+				s.backendSchemes[name] = "https"
+			} else {
+				s.plainTransports[name] = newBackendH2CTransport(l, be)
+			}
+		case "h3":
+			if !be.BackendTLS.Enabled {
+				logging.Error("[HTTP] backend %q: protocol h3 requires backend_tls.enabled: true — requests to it fail with 502 (never sent in plaintext)", name)
+				continue
+			}
+			tlsCfg, err := buildBackendTLSFor(name, be)
+			if err != nil {
+				logging.Error("[HTTP] backend %q: backend_tls invalid: %v — requests to it fail with 502 (never sent in plaintext)", name, err)
+				continue
+			}
+			tlsCfg.NextProtos = []string{http3.NextProtoH3}
+			s.h3Transports[name] = newBackendH3Transport(l, be, tlsCfg)
+			s.backendSchemes[name] = "https"
+		default: // "http1"
+			if !be.BackendTLS.Enabled {
+				s.plainTransports[name] = newBackendTransport(l, be, nil)
+				continue
+			}
+			tlsCfg, err := buildBackendTLSFor(name, be)
+			if err != nil {
+				logging.Error("[HTTP] backend %q: backend_tls invalid: %v — requests to it fail with 502 (never sent in plaintext)", name, err)
+				continue
+			}
+			s.backendTransports[name] = newBackendTransport(l, be, tlsCfg)
+			s.backendSchemes[name] = "https"
+			fast := tlsCfg.Clone()
+			fast.NextProtos = []string{"http/1.1"}
+			fast.ClientSessionCache = tls.NewLRUClientSessionCache(backendTLSSessions)
+			s.backendFastTLS[name] = fast
 		}
-		s.backendTransports[name] = newBackendTransport(l, be, tlsCfg)
-		s.backendSchemes[name] = "https"
-		fast := tlsCfg.Clone()
-		fast.NextProtos = []string{"http/1.1"}
-		fast.ClientSessionCache = tls.NewLRUClientSessionCache(backendTLSSessions)
-		s.backendFastTLS[name] = fast
 	}
 
 	// http.Server / TLS / HTTP/3 setup now lives on BindGroup. Site is
@@ -339,6 +390,108 @@ func newBackendTransport(l *ListenerConfig, be *config.Backend, tlsCfg *tls.Conf
 		DisableCompression:    true, // we handle compression ourselves
 		ForceAttemptHTTP2:     true,
 	}
+}
+
+func buildBackendTLSFor(name string, be *config.Backend) (*tls.Config, error) {
+	tlsCfg, err := buildBackendTLSConfig(be.BackendTLS)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg.ServerName == "" && be.ResolveInterval != "" {
+		// The servers are replaced by the addresses their names
+		// resolve to: the name to check is still the one configured.
+		if host, ok := commonServerHost(be.Servers); ok {
+			tlsCfg.ServerName = host
+		} else {
+			logging.Warn("[HTTP] backend %q: resolve_interval with backend_tls and servers of different names: each server's certificate is checked against its resolved address; set backend_tls.server_name", name)
+		}
+	}
+	return tlsCfg, nil
+}
+
+func newBackendH2Transport(l *ListenerConfig, be *config.Backend, tlsCfg *tls.Config) *http.Transport {
+	tr := newBackendTransport(l, be, tlsCfg)
+	p := new(http.Protocols)
+	p.SetHTTP2(true)
+	tr.Protocols = p
+	return tr
+}
+
+func newBackendH2CTransport(l *ListenerConfig, be *config.Backend) *http.Transport {
+	tr := newBackendTransport(l, be, nil)
+	p := new(http.Protocols)
+	p.SetUnencryptedHTTP2(true)
+	tr.Protocols = p
+	return tr
+}
+
+func newBackendH3Transport(l *ListenerConfig, be *config.Backend, tlsCfg *tls.Config) *http3.Transport {
+	connect, _ := backendTimeouts(l, be)
+	qcfg := &quic.Config{
+		KeepAlivePeriod: 15 * time.Second,
+	}
+	if connect > 0 {
+		qcfg.HandshakeIdleTimeout = connect
+	}
+	return &http3.Transport{
+		TLSClientConfig:    tlsCfg,
+		QUICConfig:         qcfg,
+		DisableCompression: true,
+		Dial: func(ctx context.Context, addr string, tlsConf *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			if connect > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, connect)
+				defer cancel()
+			}
+			return quic.DialAddr(ctx, addr, tlsConf, cfg)
+		},
+	}
+}
+
+// h3RoundTripper wraps *http3.Transport to invoke httptrace.ClientTrace.GetConn
+// so proxyOnce distinguishes transport-level connection/TLS errors (502,
+// retryable) from pre-transport request errors (400).
+type h3RoundTripper struct {
+	t *http3.Transport
+}
+
+func (h h3RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GetConn != nil {
+		trace.GetConn(req.URL.Host)
+	}
+	return h.t.RoundTrip(req)
+}
+
+// roundTripperFor returns the RoundTripper and URL scheme ("http" or "https")
+// for backendName. ok is false when a TLS-requiring backend (backend_tls, h2,
+// or h3) has no valid TLS transport — callers fail closed with 502 and never
+// fall back to plaintext.
+func (s *HTTPServer) roundTripperFor(backendName string) (http.RoundTripper, string, bool) {
+	be := s.Backends[backendName]
+	proto := "http1"
+	if be != nil {
+		proto = be.ResolvedProtocol()
+	}
+	if proto == "h3" {
+		if h3t, ok := s.h3Transports[backendName]; ok && h3t != nil {
+			return h3RoundTripper{t: h3t}, "https", true
+		}
+		return nil, "", false
+	}
+	if t, ok := s.backendTransports[backendName]; ok && t != nil {
+		scheme := s.backendSchemes[backendName]
+		if scheme == "" {
+			scheme = "https"
+		}
+		return t, scheme, true
+	}
+	if be != nil && (be.BackendTLS.Enabled || proto == "h2") {
+		return nil, "", false
+	}
+	if t, ok := s.plainTransports[backendName]; ok && t != nil {
+		return t, "http", true
+	}
+	return s.backendTransport, "http", true
 }
 
 // parseByteSize parses human-readable byte sizes ("10MB", "512KB") into bytes.
@@ -566,10 +719,69 @@ func (s *HTTPServer) Stop(ctx context.Context) error {
 // stopping these tickers only disables background pruning. Upgraded
 // (WebSocket) connections keep running until they end or go idle
 // (timeouts.idle); BindGroup.Stop closes them.
+// getCache safely reads s.ResponseCache.
+func (s *HTTPServer) getCache() *Cache {
+	s.cacheMu.RLock()
+	c := s.ResponseCache
+	s.cacheMu.RUnlock()
+	return c
+}
+
+// DetachCache detaches and returns the site's ResponseCache, clearing
+// s.ResponseCache so s.Close() will not close the transferred cache.
+func (s *HTTPServer) DetachCache() *Cache {
+	s.cacheMu.Lock()
+	c := s.ResponseCache
+	s.ResponseCache = nil
+	s.cacheMu.Unlock()
+	return c
+}
+
+// CacheConfig returns the site's cache configuration, or the zero value if
+// s.Listener is nil.
+func (s *HTTPServer) CacheConfig() config.CacheConfig {
+	if s.Listener == nil {
+		return config.CacheConfig{}
+	}
+	return s.Listener.Cache
+}
+
+// cacheAlgs returns the compression algorithm preference list for cache keying
+// when compression is enabled, or nil (defaulting to gzip/identity) otherwise.
+func (s *HTTPServer) cacheAlgs() []string {
+	if s.Compression.Enabled {
+		return s.Compression.ResolvedAlgorithms()
+	}
+	return nil
+}
+
 func (s *HTTPServer) Close() {
 	s.closeOnce.Do(func() {
-		if s.ResponseCache != nil {
-			s.ResponseCache.Stop()
+		closeFCGIPool(s)
+		for _, tr := range s.h3Transports {
+			if tr != nil {
+				_ = tr.Close()
+			}
+		}
+		if s.backendTransport != nil {
+			s.backendTransport.CloseIdleConnections()
+		}
+		for _, tr := range s.plainTransports {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+		for _, tr := range s.backendTransports {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+		s.cacheMu.Lock()
+		c := s.ResponseCache
+		s.ResponseCache = nil
+		s.cacheMu.Unlock()
+		if c != nil {
+			c.Close()
 		}
 		if s.IPRateLimiter != nil {
 			s.IPRateLimiter.Stop()
@@ -706,13 +918,45 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// tunnel lasts, a reload runs the rules again on it.
 		admitted = r.Clone(context.Background())
 	}
+	cache := s.getCache()
 	cacheKey := ""
-	if !upgrade && s.ResponseCache != nil && s.ResponseCache.ShouldCache(r.Method) && !ShouldSkipCache(r) {
-		if k := CacheKey(r); len(k) <= maxCacheKeyLen {
-			cacheKey = k
-			if entry := s.ResponseCache.Get(k); entry != nil {
-				s.serveCached(w, r, entry)
-				return
+	var cacheEntry *CacheEntry
+	var cacheState CacheState
+	cacheStatusHeader := false
+	cacheBypass := false
+	if cache != nil {
+		cacheStatusHeader = cache.Config().StatusHeader
+	}
+	if !upgrade && cache != nil {
+		if cache.ShouldCache(r.Method) && !ShouldSkipCache(r) {
+			if k := CacheKeyForHTTPRequest(r, s.cacheAlgs()); len(k) <= maxCacheKeyLen {
+				cacheKey = k
+				entry, state := cache.Lookup(k)
+				switch state {
+				case CacheHitFresh:
+					if cacheStatusHeader {
+						w.Header().Set("X-Cache-Status", "HIT")
+					}
+					s.serveCached(w, r, entry)
+					return
+				case CacheHitStaleRevalidate:
+					if cacheStatusHeader {
+						w.Header().Set("X-Cache-Status", "STALE")
+					}
+					s.serveCached(w, r, entry)
+					if ok, done := cache.TryStartRefresh(k); ok {
+						s.startBackgroundRefresh(r, cache, k, entry, clientIP, done)
+					}
+					return
+				default:
+					cacheEntry = entry
+					cacheState = state
+				}
+			}
+		} else {
+			cacheBypass = true
+			if cacheStatusHeader {
+				w.Header().Set("X-Cache-Status", "BYPASS")
 			}
 		}
 	}
@@ -745,7 +989,13 @@ dispatch:
 				code = 302
 			}
 			redirectURL := expandRedirectTarget(routeResult.Redirect.URL, r, routeResult.RegexMatches)
-			out := newResponseHeadersWriter(w, s.listenerHeaders(), routeCompiledHdrs)
+			out := w
+			if enc := negotiateEncoding(r, s.Compression); enc != "" && shouldCompress(r, s.Compression) {
+				cw := s.newCompressWriterFor(out, enc)
+				defer cw.Close()
+				out = cw
+			}
+			out = newResponseHeadersWriter(out, s.listenerHeaders(), routeCompiledHdrs)
 			http.Redirect(out, r, redirectURL, code)
 			return
 		}
@@ -789,13 +1039,13 @@ dispatch:
 			// A script (.php, .phtml, .phar) is never served as a file. On a
 			// route with FastCGI it runs there — a directory index script
 			// under its own path; otherwise it counts as missing.
-			handler := NewStaticHandler(routeResult.Static)
+			handler := NewStaticHandlerWithCompression(routeResult.Static, s.Compression)
 			f, found := handler.Resolve(r.URL.Path, routeResult.FastCGI.Pass != "")
 			switch {
 			case found && !f.script:
 				out := w
-				if shouldCompress(r, s.Compression) {
-					cw := s.newCompressWriter(out)
+				if enc := negotiateEncoding(r, s.Compression); enc != "" && shouldCompress(r, s.Compression) {
+					cw := s.newCompressWriterFor(out, enc)
 					defer cw.Close()
 					out = cw
 				}
@@ -834,14 +1084,14 @@ dispatch:
 				fcgi.Timeouts.Connect = s.Listener.Timeouts.Connect
 			}
 			out := w
-			if shouldCompress(r, s.Compression) {
-				cw := s.newCompressWriter(out)
+			if enc := negotiateEncoding(r, s.Compression); enc != "" && shouldCompress(r, s.Compression) {
+				cw := s.newCompressWriterFor(out, enc)
 				defer cw.Close()
 				out = cw
 			}
 			out = newResponseHeadersWriter(out, s.listenerHeaders(), routeCompiledHdrs)
 			out = newExpiresWriter(out, routeResult.Expires)
-			serveFastCGI(out, r, fcgi, routeResult.splitPathInfoRe, clientIP, s.writeErrorPage)
+			s.serveFastCGI(out, r, fcgi, routeResult.splitPathInfoRe, clientIP, s.writeErrorPage)
 			return
 		}
 
@@ -876,20 +1126,79 @@ dispatch:
 	}
 
 	backend := s.Backends[backendName]
+	isGRPCReq := backend != nil && backend.ResolvedProtocol() == "grpc" && isGRPCContentType(r.Header.Get("Content-Type"))
+
+	// Stampede coalescing lock (cache.lock: true): serialize concurrent misses
+	// for the same key so only one leader hits the upstream and acquires a
+	// backend connection slot while followers wait and serve the fresh HIT.
+	if cache != nil && cacheKey != "" && cache.Config().Lock && !isGRPCReq {
+		isLeader, release := cache.AcquireLock(r.Context(), cacheKey)
+		if !isLeader {
+			entry2, state2 := cache.Lookup(cacheKey)
+			if state2 == CacheHitFresh {
+				if cacheStatusHeader {
+					w.Header().Set("X-Cache-Status", "HIT")
+				}
+				s.serveCached(w, r, entry2)
+				return
+			}
+			if state2 == CacheHitStaleRevalidate {
+				if cacheStatusHeader {
+					w.Header().Set("X-Cache-Status", "STALE")
+				}
+				s.serveCached(w, r, entry2)
+				return
+			}
+			cacheEntry, cacheState = entry2, state2
+		} else {
+			defer release()
+			entry2, state2 := cache.Lookup(cacheKey)
+			if state2 == CacheHitFresh {
+				if cacheStatusHeader {
+					w.Header().Set("X-Cache-Status", "HIT")
+				}
+				s.serveCached(w, r, entry2)
+				return
+			}
+			cacheEntry, cacheState = entry2, state2
+		}
+	}
 
 	// Connection limit check
 	if cl, ok := s.ConnLimiters[backendName]; ok {
 		if !cl.Acquire() {
+			if cacheEntry != nil && cacheEntry.CanServeStaleOnError(time.Now()) {
+				if cacheStatusHeader {
+					w.Header().Set("X-Cache-Status", "STALE")
+				}
+				s.serveCached(w, r, cacheEntry)
+				return
+			}
+			if isGRPCReq {
+				s.serveGRPCError(w, 14, "upstream connection limit reached", routeCompiledHdrs)
+				return
+			}
 			s.serveRouteError(w, http.StatusServiceUnavailable, routeCompiledHdrs)
 			return
 		}
 		defer cl.Release()
 	}
 
-	// backend_tls fails closed: a backend configured for TLS whose TLS
-	// transport could not be built is answered 502, never proxied in
-	// plaintext (HTTP and WebSocket alike).
+	// backend_tls / h2 / h3 fail closed: a backend configured for TLS whose TLS
+	// transport could not be built is answered 502 (or gRPC UNAVAILABLE), never
+	// proxied in plaintext (HTTP and WebSocket alike).
 	if !s.backendTLSReady(backendName, backend) {
+		if cacheEntry != nil && cacheEntry.CanServeStaleOnError(time.Now()) {
+			if cacheStatusHeader {
+				w.Header().Set("X-Cache-Status", "STALE")
+			}
+			s.serveCached(w, r, cacheEntry)
+			return
+		}
+		if isGRPCReq {
+			s.serveGRPCError(w, 14, "upstream TLS transport unavailable", routeCompiledHdrs)
+			return
+		}
 		s.serveRouteError(w, http.StatusBadGateway, routeCompiledHdrs)
 		return
 	}
@@ -903,7 +1212,12 @@ dispatch:
 		routeCompiledHdrs: routeCompiledHdrs,
 		reqID:             reqID,
 		reqIDOn:           reqIDOn,
+		cache:             cache,
 		cacheKey:          cacheKey,
+		cacheEntry:        cacheEntry,
+		cacheState:        cacheState,
+		cacheStatusHeader: cacheStatusHeader,
+		cacheBypass:       cacheBypass,
 		upgrade:           upgrade,
 		clientIPStr:       clientIP,
 	}
@@ -988,27 +1302,33 @@ func (s *HTTPServer) tunnelRefusal(a *tunnelAdmission) (string, net.IP) {
 	return "", net.ParseIP(clientIP)
 }
 
-// backendScheme is the scheme of requests to backendName: its backend_tls
-// transport's ("https"), else "http".
+// backendScheme is the scheme of requests to backendName: "https" for TLS / h3
+// backends, else "http".
 func (s *HTTPServer) backendScheme(backendName string) string {
-	if _, ok := s.backendTransports[backendName]; ok {
-		return s.backendSchemes[backendName]
+	if _, scheme, ok := s.roundTripperFor(backendName); ok {
+		return scheme
+	}
+	if sc := s.backendSchemes[backendName]; sc != "" {
+		return sc
 	}
 	return "http"
 }
 
 // backendTLSReady reports whether a request may be proxied to backendName:
-// true unless the backend has backend_tls enabled and this site holds no TLS
-// transport for it (its config failed to build, or the backend was switched
-// to TLS by a reload that has not reached this site yet).
+// true unless the backend requires TLS (backend_tls.enabled, h2, or h3) and
+// this site holds no TLS transport for it.
 func (s *HTTPServer) backendTLSReady(backendName string, backend *config.Backend) bool {
-	if backend == nil || !backend.BackendTLS.Enabled {
+	if backend == nil {
 		return true
 	}
-	if _, ok := s.backendTransports[backendName]; ok {
+	proto := backend.ResolvedProtocol()
+	if !backend.BackendTLS.Enabled && proto != "h2" && proto != "h3" {
 		return true
 	}
-	logging.Error("[HTTP] backend %q: backend_tls is enabled but no TLS transport is available — refusing to proxy in plaintext", backendName)
+	if _, _, ok := s.roundTripperFor(backendName); ok {
+		return true
+	}
+	logging.Error("[HTTP] backend %q: TLS/protocol %q is configured but no TLS transport is available — refusing to proxy in plaintext", backendName, proto)
 	return false
 }
 
@@ -1388,6 +1708,20 @@ func (s *HTTPServer) serveRouteError(w http.ResponseWriter, statusCode int, rout
 	routeHdrs.applyResponse(h)
 	oneNosniff(h)
 	s.writeErrorPageBody(w, statusCode)
+}
+
+// serveGRPCError writes a standard gRPC Trailers-Only error response (HTTP 200
+// with Content-Type: application/grpc, Grpc-Status, and Grpc-Message).
+func (s *HTTPServer) serveGRPCError(w http.ResponseWriter, grpcStatus int, grpcMsg string, routeHdrs *compiledHeaders) {
+	h := w.Header()
+	h.Set("Content-Type", "application/grpc")
+	h.Set("X-Content-Type-Options", "nosniff")
+	s.listenerHeaders().applyResponse(h)
+	routeHdrs.applyResponse(h)
+	oneNosniff(h)
+	h.Set("Grpc-Status", strconv.Itoa(grpcStatus))
+	h.Set("Grpc-Message", sanitizeHeaderValue(grpcMsg))
+	w.WriteHeader(http.StatusOK)
 }
 
 // writeErrorPage writes an HTML error page without applying response header

@@ -119,6 +119,21 @@ func (br *beginRequest) read(content []byte) error {
 	return nil
 }
 
+// nvelox: endRequest parses an FCGI_END_REQUEST record body (FastCGI 1.0 §5.5).
+type endRequest struct {
+	appStatus      uint32
+	protocolStatus uint8
+}
+
+func (er *endRequest) read(content []byte) error {
+	if len(content) != 8 {
+		return errors.New("fcgi: invalid end request record")
+	}
+	er.appStatus = binary.BigEndian.Uint32(content[0:4])
+	er.protocolStatus = content[4]
+	return nil
+}
+
 // for padding so we don't have to allocate all the time
 // not synchronized because we don't care what the contents are
 var pad [maxPad]byte

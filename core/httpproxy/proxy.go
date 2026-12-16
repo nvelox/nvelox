@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nvelox/ngx/web"
 
 	"nvelox/config"
 	"nvelox/core/logging"
@@ -27,9 +31,14 @@ type upstreamRequest struct {
 	routeCompiledHdrs *compiledHeaders
 	reqID             string
 	reqIDOn           bool
-	cacheKey          string // "" = this response is not cached
+	cache             *Cache
+	cacheKey          string      // "" = this response is not cached
+	cacheEntry        *CacheEntry // prior entry for 304 revalidation or stale-if-error
+	cacheState        CacheState
+	cacheStatusHeader bool
+	cacheBypass       bool
 	upgrade           bool   // WebSocket upgrade request
-	clientIPStr       string // resolved real client IP string (for ip_hash stickiness)
+	clientIPStr       string // resolved real client IP string (for ip_hash & consistent_hash)
 	// admission (upgrades) is what the tunnel is admitted with, completed
 	// with its server when the backend switches; clientIP is the client
 	// the access rules checked.
@@ -46,12 +55,23 @@ var errRetryStatus = errors.New("httpproxy: retry on upstream status")
 // that does not answer a WebSocket upgrade with a switch to WebSocket.
 var errBadSwitch = errors.New("httpproxy: backend switched protocols without a WebSocket upgrade to answer")
 
+// errCacheRevalidated is returned by ModifyResponse when an upstream answers
+// 304 Not Modified to a conditional cache revalidation so proxy serves the
+// refreshed cached representation instead of forwarding the 304.
+var errCacheRevalidated = errors.New("httpproxy: cache revalidated with 304")
+
+// errStaleOnError is returned by ModifyResponse when an upstream answers 5xx
+// and a stale-if-error cached entry is eligible to be served instead.
+var errStaleOnError = errors.New("httpproxy: serving stale cache entry on upstream error")
+
 // attemptOutcome is how one proxy attempt ended.
 type attemptOutcome int
 
 const (
 	outcomeDone           attemptOutcome = iota // the client has its response (or the tunnel ran)
 	outcomeRetry                                // try another server
+	outcomeRevalidated                          // upstream answered 304; serve refreshed cached entry
+	outcomeStaleFallback                        // upstream answered 5xx; serve stale-if-error entry
 	outcomeBadGateway                           // backend failure, not retried: 502
 	outcomeClientGone                           // the client went away: nothing is sent, logged as 499
 	outcomeTooLarge                             // the request body is over max_body_size: 413
@@ -59,6 +79,45 @@ const (
 	outcomeGatewayTimeout                       // the backend did not start answering within timeouts.response_header: 504
 	outcomeBadRequest                           // the request (or its body) cannot be sent upstream: 400
 )
+
+// isGRPCContentType reports whether ct is a gRPC Content-Type per the gRPC over
+// HTTP/2 specification ("application/grpc", "application/grpc+proto", etc.).
+func isGRPCContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	return ct == "application/grpc" ||
+		strings.HasPrefix(ct, "application/grpc+") ||
+		strings.HasPrefix(ct, "application/grpc;")
+}
+
+// extractHashKey returns the request key for a consistent_hash backend.
+func (s *HTTPServer) extractHashKey(r *http.Request, u *upstreamRequest) string {
+	if u.backend == nil || u.backend.Balance != "consistent_hash" {
+		return ""
+	}
+	kind, name := parseHashKey(u.backend.HashKey)
+	switch kind {
+	case web.HashKeyClientIP:
+		if u.clientIPStr != "" {
+			return u.clientIPStr
+		}
+		return s.realClientIP(r)
+	case web.HashKeyURI:
+		return r.URL.RequestURI()
+	case web.HashKeyPath:
+		return r.URL.Path
+	case web.HashKeyHeader:
+		return r.Header.Get(name)
+	case web.HashKeyCookie:
+		if c, err := r.Cookie(name); err == nil {
+			return c.Value
+		}
+		return ""
+	case web.HashKeyQuery:
+		return r.URL.Query().Get(name)
+	default:
+		return ""
+	}
+}
 
 // proxy sends r to a server of u.backendName and relays the answer,
 // retrying on another server when the backend's retry policy allows it.
@@ -75,6 +134,9 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 	body := trackBody(r, policy.attempts > 1)
 	defer body.release()
 	st := s.stickyLookup(r, u)
+
+	isGRPCBackend := u.backend != nil && u.backend.ResolvedProtocol() == "grpc"
+	isGRPCReq := isGRPCBackend && isGRPCContentType(r.Header.Get("Content-Type"))
 
 	out := w
 	var cacheW *cacheWriter
@@ -95,19 +157,39 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 			}
 			return s.trackTunnel(c, cancel, adm, u.clientIP)
 		}
-	} else {
+	} else if !isGRPCBackend && !isGRPCContentType(r.Header.Get("Content-Type")) {
 		// Writer chain: proxy -> cache -> compression -> recorder. The cache
 		// stores the backend's own bytes and headers; compression applies to
 		// fresh responses and to cache hits alike (serveCached).
-		if shouldCompress(r, s.Compression) {
-			cw := s.newCompressWriter(out)
+		if enc := negotiateEncoding(r, s.Compression); enc != "" && shouldCompress(r, s.Compression) {
+			cw := s.newCompressWriterFor(out, enc)
 			defer cw.Close()
 			out = cw
 		}
-		if u.cacheKey != "" {
-			cacheW = newCacheWriter(out, s.ResponseCache.MaxEntrySize())
+		if u.cache != nil && u.cacheKey != "" {
+			cacheW = newCacheWriter(out, u.cache.MaxEntrySize())
 			out = cacheW
 		}
+	}
+
+	var hashKey string
+	var keyedBal lb.KeyedBalancer
+	if kb, ok := u.balancer.(lb.KeyedBalancer); ok {
+		if k := s.extractHashKey(r, u); k != "" {
+			keyedBal = kb
+			hashKey = k
+		}
+	}
+
+	serveStale := func() bool {
+		if u.cacheEntry != nil && u.cacheEntry.CanServeStaleOnError(time.Now()) {
+			if u.cacheStatusHeader {
+				w.Header().Set("X-Cache-Status", "STALE")
+			}
+			s.serveCached(w, r, u.cacheEntry)
+			return true
+		}
+		return false
 	}
 
 	var excluded []string
@@ -117,30 +199,62 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 		switch {
 		case attempt == 0 && st != nil && st.target != "":
 			target = st.target
+		case attempt == 0 && keyedBal != nil:
+			target, err = keyedBal.NextForKey(hashKey)
 		case attempt == 0:
 			target, err = u.balancer.Next()
+		case keyedBal != nil:
+			target, err = keyedBal.NextForKeyExcluding(hashKey, excluded)
 		default:
 			target, err = u.balancer.NextExcluding(excluded)
 		}
 		if err != nil {
+			if serveStale() {
+				return
+			}
+			if isGRPCReq {
+				s.serveGRPCError(w, 14, "no healthy upstream servers", u.routeCompiledHdrs)
+				return
+			}
 			s.serveRouteError(w, http.StatusServiceUnavailable, u.routeCompiledHdrs)
 			return
 		}
 		if cb := s.CircuitBreakers[u.backendName]; cb != nil && !cb.Allow() {
+			if serveStale() {
+				return
+			}
+			if isGRPCReq {
+				s.serveGRPCError(w, 14, "upstream circuit breaker open", u.routeCompiledHdrs)
+				return
+			}
 			s.serveRouteError(w, http.StatusServiceUnavailable, u.routeCompiledHdrs)
 			return
 		}
 		*upstream = target
 
 		canRetry := attempt+1 < policy.attempts
-		outcome, perr := s.proxyOnce(out, r, rec, u, target, policy, canRetry, body, st, cacheW)
+		outcome, revalidated, perr := s.proxyOnce(out, r, rec, u, target, policy, canRetry, body, st, cacheW)
 		switch outcome {
 		case outcomeRetry:
 			excluded = append(excluded, target)
 			logging.Warn("[HTTP] Retry %d/%d for %s: %v", attempt+1, policy.attempts, logging.SanitizeLogField(r.URL.Path), perr)
 			continue
+		case outcomeRevalidated:
+			if u.cacheStatusHeader {
+				w.Header().Set("X-Cache-Status", "REVALIDATED")
+			}
+			s.serveCached(w, r, revalidated)
+		case outcomeStaleFallback:
+			serveStale()
 		case outcomeBadGateway:
 			logging.Error("[HTTP] Upstream %s failed for %s: %v", target, logging.SanitizeLogField(r.URL.Path), perr)
+			if serveStale() {
+				return
+			}
+			if isGRPCReq {
+				s.serveGRPCError(w, 14, "upstream unavailable", u.routeCompiledHdrs)
+				return
+			}
 			s.serveRouteError(w, http.StatusBadGateway, u.routeCompiledHdrs)
 		case outcomeTooLarge:
 			s.serveRouteError(w, http.StatusRequestEntityTooLarge, u.routeCompiledHdrs)
@@ -148,6 +262,13 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 			s.serveRouteError(w, http.StatusRequestTimeout, u.routeCompiledHdrs)
 		case outcomeGatewayTimeout:
 			logging.Error("[HTTP] Upstream %s did not answer %s in time: %v", target, logging.SanitizeLogField(r.URL.Path), perr)
+			if serveStale() {
+				return
+			}
+			if isGRPCReq {
+				s.serveGRPCError(w, 4, "upstream deadline exceeded", u.routeCompiledHdrs)
+				return
+			}
 			s.serveRouteError(w, http.StatusGatewayTimeout, u.routeCompiledHdrs)
 		case outcomeBadRequest:
 			s.serveRouteError(w, http.StatusBadRequest, u.routeCompiledHdrs)
@@ -161,7 +282,7 @@ func (s *HTTPServer) proxy(w http.ResponseWriter, r *http.Request, rec *statusRe
 // proxyOnce makes one attempt against target. It writes the response to
 // out when the backend answered (outcomeDone) and writes nothing otherwise.
 func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *statusRecorder, u *upstreamRequest, target string,
-	policy retryPolicy, canRetry bool, body *bodyTracker, st *stickyState, cacheW *cacheWriter) (attemptOutcome, error) {
+	policy retryPolicy, canRetry bool, body *bodyTracker, st *stickyState, cacheW *cacheWriter) (attemptOutcome, *CacheEntry, error) {
 
 	ph := s.PassiveHealth[u.backendName]
 	cb := s.CircuitBreakers[u.backendName]
@@ -192,33 +313,43 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 		}
 	}()
 
-	transport, scheme := s.backendTransport, "http"
-	if t, ok := s.backendTransports[u.backendName]; ok {
-		transport, scheme = t, s.backendSchemes[u.backendName]
-	} else if t, ok := s.plainTransports[u.backendName]; ok {
-		transport = t
+	rt, scheme, ok := s.roundTripperFor(u.backendName)
+	if !ok {
+		return outcomeBadGateway, nil, errors.New("backend TLS transport unavailable")
 	}
 	if be := s.Backends[u.backendName]; sendsProxy(be) {
 		// The backend's connections start with one client's PROXY header:
 		// the request goes over the ones of its own client connection
 		// (proxysend.go). Without one to name, it is not sent at all.
-		transport = clientBackendsOf(r.Context()).transport(r.Context(), s, u.backendName, transport, be.SendProxyKey)
-		if transport == nil {
-			return outcomeBadGateway, errNoProxyClient
+		base, isHTTP := rt.(*http.Transport)
+		if !isHTTP {
+			return outcomeBadGateway, nil, errNoProxyClient
 		}
+		tr := clientBackendsOf(r.Context()).transport(r.Context(), s, u.backendName, base, be.SendProxyKey)
+		if tr == nil {
+			return outcomeBadGateway, nil, errNoProxyClient
+		}
+		rt = tr
 	}
 
+	isGRPCBackend := u.backend != nil && u.backend.ResolvedProtocol() == "grpc"
+	revalidating := u.cache != nil && u.cacheKey != "" &&
+		u.cacheEntry != nil && u.cacheState == CacheExpiredRevalidate &&
+		u.cacheEntry.HasValidator()
+
 	var (
-		connStarted atomic.Bool // the transport began getting a connection
-		sent        atomic.Bool // the request headers went out to the backend
-		answered    bool        // the backend's response reached ModifyResponse
-		proxyErr    error
-		retryStatus int
-		cacheHdr    http.Header
-		respBody    *eofReader
+		connStarted      atomic.Bool // the transport began getting a connection
+		sent             atomic.Bool // the request headers went out to the backend
+		answered         bool        // the backend's response reached ModifyResponse
+		proxyErr         error
+		retryStatus      int
+		revalidatedEntry *CacheEntry
+		staleFallback    bool
+		cacheHdr         http.Header
+		respBody         *eofReader
 	)
 	proxy := &httputil.ReverseProxy{
-		Transport: transport,
+		Transport: rt,
 		// Rewrite, not Director: the request's hop-by-hop headers —
 		// including any a client names in Connection: — are removed before
 		// it runs, so nothing set here can be stripped by the client, and
@@ -235,6 +366,17 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 				// any other) upgrade would tunnel past every check here.
 				pr.Out.Header.Del("Upgrade")
 				pr.Out.Header.Del("Connection")
+			}
+			if isGRPCBackend {
+				pr.Out.Header.Set("TE", "trailers")
+			}
+			if revalidating {
+				if u.cacheEntry.ETag != "" {
+					pr.Out.Header.Set("If-None-Match", u.cacheEntry.ETag)
+				}
+				if u.cacheEntry.LastModified != "" {
+					pr.Out.Header.Set("If-Modified-Since", u.cacheEntry.LastModified)
+				}
 			}
 			s.applyForwardedHeaders(pr.Out.Header, pr.In)
 			if u.reqIDOn {
@@ -254,6 +396,27 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 				retryStatus = resp.StatusCode
 				return errRetryStatus
 			}
+			if revalidating && resp.StatusCode == http.StatusNotModified {
+				report(true)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				_ = resp.Body.Close()
+				s.listenerHeaders().applyResponse(resp.Header)
+				u.routeCompiledHdrs.applyResponse(resp.Header)
+				resp.Header.Del("X-Content-Type-Options")
+				if u.cacheStatusHeader {
+					resp.Header.Del("X-Cache-Status")
+				}
+				revalidatedEntry = u.cache.Revalidate(u.cacheKey, u.cacheEntry, resp.Header)
+				return errCacheRevalidated
+			}
+			if resp.StatusCode >= 500 && resp.StatusCode <= 504 &&
+				u.cacheEntry != nil && u.cacheEntry.CanServeStaleOnError(time.Now()) {
+				report(true)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				_ = resp.Body.Close()
+				staleFallback = true
+				return errStaleOnError
+			}
 			report(true)
 			// The headers ServeHTTP set on every response. ReverseProxy
 			// clears the response header map after it forwards a 1xx
@@ -266,6 +429,15 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			}
 			if u.reqIDOn {
 				h.Set(requestIDHeader, u.reqID)
+			}
+			if u.cacheStatusHeader {
+				if u.cacheKey != "" {
+					h.Set("X-Cache-Status", "MISS")
+					resp.Header.Del("X-Cache-Status")
+				} else if u.cacheBypass {
+					h.Set("X-Cache-Status", "BYPASS")
+					resp.Header.Del("X-Cache-Status")
+				}
 			}
 			s.listenerHeaders().applyResponse(resp.Header)
 			u.routeCompiledHdrs.applyResponse(resp.Header)
@@ -286,7 +458,8 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 			if d := backendSilenceLimit(u.backend); d > 0 && resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != http.NoBody {
 				resp.Body = newSilenceBody(resp.Body, d, target)
 			}
-			if cacheW != nil && cacheableResponse(resp, u.cacheKey, cacheW.limit) {
+			if cacheW != nil && u.cache != nil &&
+				cacheableResponseFor(resp, u.cacheKey, cacheW.limit, s.cacheAlgs(), u.cache.Config().RespectsOriginHeaders()) {
 				cacheHdr = cacheHeaders(resp.Header)
 				respBody = &eofReader{ReadCloser: resp.Body}
 				resp.Body = respBody
@@ -297,10 +470,13 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			// Nothing is written here: proxy answers once the attempt is
 			// classified (and a hijacked connection has nobody to answer).
-			if err != errRetryStatus {
+			if err != errRetryStatus && err != errCacheRevalidated && err != errStaleOnError {
 				proxyErr = err
 			}
 		},
+	}
+	if isGRPCBackend {
+		proxy.FlushInterval = -1
 	}
 	// The body is copied through a pooled buffer: one of the listener's
 	// buffering.response_buffer size when it sets one, else one of the
@@ -322,19 +498,21 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 	case rec.tunnel != nil:
 		// Upgraded: the tunnel ran and has ended. Errors after the switch
 		// belong to the tunnel, not to the backend.
-		return outcomeDone, nil
+		return outcomeDone, nil, nil
 	case retryStatus != 0:
-		return outcomeRetry, fmt.Errorf("status %d", retryStatus)
+		return outcomeRetry, nil, fmt.Errorf("status %d", retryStatus)
+	case revalidatedEntry != nil:
+		return outcomeRevalidated, revalidatedEntry, nil
+	case staleFallback:
+		return outcomeStaleFallback, nil, nil
 	case proxyErr == nil:
-		if cacheW != nil && cacheW.complete() && respBody.done() {
-			s.ResponseCache.Put(u.cacheKey, &CacheEntry{
-				StatusCode: http.StatusOK,
-				Headers:    cacheHdr,
-				Body:       cacheW.body.Bytes(),
-				CreatedAt:  time.Now(),
-			})
+		if cacheW != nil && u.cache != nil && cacheW.complete() && respBody.done() {
+			bodyBytes := append([]byte(nil), cacheW.body.Bytes()...)
+			if built, ok := u.cache.BuildEntry(http.StatusOK, cacheHdr, bodyBytes, time.Now()); ok {
+				u.cache.Put(u.cacheKey, built)
+			}
 		}
-		return outcomeDone, nil
+		return outcomeDone, nil, nil
 	}
 
 	// No response went to the client. Decide whose fault it was.
@@ -345,32 +523,32 @@ func (s *HTTPServer) proxyOnce(out http.ResponseWriter, r *http.Request, rec *st
 		// The backend answered (already reported) but its answer could not
 		// be relayed: a rejected protocol switch, or the switch itself
 		// failed on the client side. Not retried.
-		return outcomeBadGateway, proxyErr
+		return outcomeBadGateway, nil, proxyErr
 	case errors.As(proxyErr, &tooLarge) || errors.As(bodyErr, &tooLarge):
-		return outcomeTooLarge, proxyErr
+		return outcomeTooLarge, nil, proxyErr
 	case bodyErr != nil && isTimeout(bodyErr):
-		return outcomeBodyTimeout, bodyErr
+		return outcomeBodyTimeout, nil, bodyErr
 	case r.Context().Err() != nil:
-		return outcomeClientGone, proxyErr
+		return outcomeClientGone, nil, proxyErr
 	case bodyErr != nil:
 		// Reading the client's body failed but the client is still there.
-		return outcomeBadRequest, bodyErr
+		return outcomeBadRequest, nil, bodyErr
 	case !connStarted.Load():
 		// ReverseProxy refused the request before contacting the backend
 		// (e.g. an Upgrade value that is not a printable token).
-		return outcomeBadRequest, proxyErr
+		return outcomeBadRequest, nil, proxyErr
 	case sent.Load() && isTimeout(proxyErr):
 		// The request reached the backend, which did not start answering
 		// within its timeouts.response_header: a backend failure, answered
 		// 504 and not retried (the backend may still be working on it).
 		report(false)
-		return outcomeGatewayTimeout, proxyErr
+		return outcomeGatewayTimeout, nil, proxyErr
 	}
 	report(false)
 	if canRetry && policy.onConnectFailure && replayable(r, body, sent.Load()) {
-		return outcomeRetry, proxyErr
+		return outcomeRetry, nil, proxyErr
 	}
-	return outcomeBadGateway, proxyErr
+	return outcomeBadGateway, nil, proxyErr
 }
 
 // stickyState is one request's session-persistence lookup.
@@ -458,13 +636,160 @@ func (st *stickyState) bind(h http.Header, target string, secure bool) {
 	}
 }
 
-// serveCached writes a cache hit, through the compressor like a fresh
-// response: the cache holds the backend's own bytes and headers.
+// serveCached writes a cache hit, through the negotiated compressor like a
+// fresh response: the cache holds the backend's own bytes and headers.
 func (s *HTTPServer) serveCached(w http.ResponseWriter, r *http.Request, entry *CacheEntry) {
-	if shouldCompress(r, s.Compression) {
-		cw := s.newCompressWriter(w)
+	if enc := negotiateEncoding(r, s.Compression); enc != "" && shouldCompress(r, s.Compression) {
+		cw := s.newCompressWriterFor(w, enc)
 		defer cw.Close()
 		w = cw
 	}
 	ServeCached(w, entry)
+}
+
+// startBackgroundRefresh launches a single deduplicated background upstream
+// fetch to refresh a stale-while-revalidate cache entry. It clones all needed
+// request data synchronously before spawning the goroutine so the caller's
+// *http.Request is never touched after ServeHTTP returns.
+func (s *HTTPServer) startBackgroundRefresh(r *http.Request, cache *Cache, cacheKey string, entry *CacheEntry, clientIP string, done func()) {
+	bgReq := r.Clone(cache.Context())
+	bgReq.Body = http.NoBody
+	bgReq.ContentLength = 0
+	bgReq.GetBody = nil
+	bgReq.RequestURI = ""
+
+	go func() {
+		defer done()
+		ctx, cancel := context.WithTimeout(cache.Context(), 30*time.Second)
+		defer cancel()
+		bgReq = bgReq.WithContext(ctx)
+
+		routeResult := s.router.MatchFull(bgReq.Host, bgReq.URL.Path)
+		var backendName string
+		var routeCompiledHdrs *compiledHeaders
+		if routeResult != nil {
+			if routeResult.Redirect.URL != "" || routeResult.Static.Root != "" || routeResult.FastCGI.Pass != "" {
+				return
+			}
+			backendName = routeResult.Backend
+			routeCompiledHdrs = routeResult.compiledHeaders
+			if routeCompiledHdrs == nil && routeResult.Headers != nil {
+				routeCompiledHdrs = compileHeaders(*routeResult.Headers)
+			}
+			if routeResult.Rewrite.Path != "" {
+				newPath := routeResult.Rewrite.Path
+				if len(routeResult.RegexMatches) > 0 {
+					newPath = ApplyRewrite(newPath, routeResult.RegexMatches)
+				}
+				bgReq.URL.Path, bgReq.URL.RawPath = newPath, ""
+			}
+		} else {
+			backendName = s.router.defaultBackend
+		}
+		if backendName == "" {
+			return
+		}
+		balancer, ok := s.Balancers[backendName]
+		if !ok {
+			return
+		}
+		backend := s.Backends[backendName]
+		if sendsProxy(backend) || !s.backendTLSReady(backendName, backend) {
+			return
+		}
+		rt, scheme, ok := s.roundTripperFor(backendName)
+		if !ok {
+			return
+		}
+
+		u := &upstreamRequest{
+			backendName:       backendName,
+			backend:           backend,
+			balancer:          balancer,
+			routeCompiledHdrs: routeCompiledHdrs,
+			clientIPStr:       clientIP,
+		}
+		var target string
+		var err error
+		if kb, ok := balancer.(lb.KeyedBalancer); ok {
+			if k := s.extractHashKey(bgReq, u); k != "" {
+				target, err = kb.NextForKey(k)
+			} else {
+				target, err = balancer.Next()
+			}
+		} else {
+			target, err = balancer.Next()
+		}
+		if err != nil {
+			return
+		}
+
+		balancer.OnConnect(target)
+		defer balancer.OnDisconnect(target)
+
+		upReq := bgReq.Clone(ctx)
+		upReq.URL.Scheme = scheme
+		upReq.URL.Host = target
+		upReq.Host = bgReq.Host
+		upReq.RequestURI = ""
+		// Strip hop-by-hop headers before forwarding.
+		for _, h := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
+			upReq.Header.Del(h)
+		}
+		if entry != nil && entry.HasValidator() {
+			if entry.ETag != "" {
+				upReq.Header.Set("If-None-Match", entry.ETag)
+			}
+			if entry.LastModified != "" {
+				upReq.Header.Set("If-Modified-Since", entry.LastModified)
+			}
+		}
+		s.applyForwardedHeaders(upReq.Header, bgReq)
+		s.listenerHeaders().applyRequest(upReq.Header)
+		routeCompiledHdrs.applyRequest(upReq.Header)
+
+		resp, err := rt.RoundTrip(upReq)
+		if err != nil {
+			if ph := s.PassiveHealth[backendName]; ph != nil {
+				ph.RecordFailure(target)
+			}
+			return
+		}
+		defer resp.Body.Close()
+
+		if ph := s.PassiveHealth[backendName]; ph != nil {
+			ph.RecordSuccess(target)
+		}
+
+		if resp.StatusCode == http.StatusNotModified && entry != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			s.listenerHeaders().applyResponse(resp.Header)
+			routeCompiledHdrs.applyResponse(resp.Header)
+			resp.Header.Del("X-Content-Type-Options")
+			resp.Header.Del("X-Cache-Status")
+			cache.Revalidate(cacheKey, entry, resp.Header)
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			return
+		}
+		s.listenerHeaders().applyResponse(resp.Header)
+		routeCompiledHdrs.applyResponse(resp.Header)
+		resp.Header.Del("X-Content-Type-Options")
+		resp.Header.Del("X-Cache-Status")
+
+		limit := cache.MaxEntrySize()
+		if !cacheableResponseFor(resp, cacheKey, limit, s.cacheAlgs(), cache.Config().RespectsOriginHeaders()) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			return
+		}
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil || int64(len(bodyBytes)) > limit {
+			return
+		}
+		if built, ok := cache.BuildEntry(http.StatusOK, cacheHeaders(resp.Header), bodyBytes, time.Now()); ok {
+			cache.Put(cacheKey, built)
+		}
+	}()
 }

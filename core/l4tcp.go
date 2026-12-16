@@ -2,13 +2,18 @@ package core
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
+	"nvelox/config"
 	"nvelox/core/logging"
+	"nvelox/core/sni"
+	"nvelox/lb"
 	"nvelox/proxy"
 )
 
@@ -88,16 +93,83 @@ func (e *Engine) closeL4Conns() {
 	})
 }
 
+// selectL4Server picks a backend server for an L4 session, using consistent
+// hashing on clientIP when the balancer implements lb.KeyedBalancer.
+func selectL4Server(bal lb.Balancer, clientIP string) (string, error) {
+	if kb, ok := bal.(lb.KeyedBalancer); ok && clientIP != "" {
+		return kb.NextForKey(clientIP)
+	}
+	return bal.Next()
+}
+
+// l4BackendTLSConfig derives a per-connection upstream *tls.Config for an L4
+// TCP backend. It clones base and resolves ServerName:
+//   - "$sni": uses clientSNI (failing closed when clientSNI is empty unless Insecure).
+//   - explicit ServerName: keeps cfg.ServerName.
+//   - empty: preserves a pre-populated DNS commonServerHost on base, otherwise
+//     derives ServerName from target's host (matching HTTP backend_tls).
+func l4BackendTLSConfig(base *tls.Config, cfg config.BackendTLSConfig, target string, clientSNI string) (*tls.Config, error) {
+	if base == nil {
+		return nil, errors.New("backend_tls config unavailable")
+	}
+	tc := base.Clone()
+	switch {
+	case cfg.ServerName == "$sni":
+		if clientSNI == "" && !cfg.Insecure {
+			return nil, errors.New("backend_tls server_name \"$sni\" requires client SNI")
+		}
+		tc.ServerName = clientSNI
+	case cfg.ServerName != "":
+		tc.ServerName = cfg.ServerName
+	case tc.ServerName != "":
+		// Preserve commonServerHost derived for resolve_interval backends.
+	default:
+		host := target
+		if h, _, err := net.SplitHostPort(target); err == nil {
+			host = h
+		}
+		tc.ServerName = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	return tc, nil
+}
+
+// deadlineOverrideConn wraps a net.Conn so sni.ParseClientHello honors the
+// listener's configured read_header timeout (including shorter, longer, or
+// explicit "0" unlimited timeouts) instead of its hardcoded default.
+type deadlineOverrideConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *deadlineOverrideConn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		return c.Conn.SetReadDeadline(time.Time{})
+	}
+	return c.Conn.SetReadDeadline(c.deadline)
+}
+
+func readSNIClientHello(conn net.Conn, timeout time.Duration) (string, []byte, error) {
+	var dl time.Time
+	if timeout > 0 {
+		dl = time.Now().Add(timeout)
+	}
+	return sni.ParseClientHello(&deadlineOverrideConn{Conn: conn, deadline: dl})
+}
+
 // serveTCP proxies one accepted plain L4 TCP connection end to end, on its
-// own goroutine, with the accept-time gating, PROXY-v2 handling and L4
-// access record that the UDP sessions have (handler.go).
+// own goroutine, with the accept-time gating, PROXY-v2 handling, optional SNI
+// passthrough, optional upstream backend_tls, and L4 access record.
 //
 // Order: access policy on a direct client (the peer) -> listener rate limit
 // -> for a trusted accept_proxy_from relay, access policy on the client its
-// PROXY-v2 header names, read before anything is dialed -> backend
-// max_connections -> dial -> relay. A client the policy refuses takes
-// nothing from the listener's rate, which is for the clients it serves.
+// PROXY-v2 header names, read before anything is dialed -> optional SNI
+// ClientHello inspection -> backend max_connections -> dial -> strict wire
+// order (send_proxy_v2 -> backend_tls handshake -> ClientHello replay) -> relay.
 func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
+	h.serveTCPOpts(clientConn, l, false)
+}
+
+func (h *ProxyEventHandler) serveTCPOpts(clientConn net.Conn, l *ListenerConfig, skipRateLimit bool) {
 	e := h.engine
 	dstPort := portOf(clientConn.LocalAddr())
 	// Is the immediate peer a TRUSTED relay (accept_proxy_from)? Its inbound PROXY-v2
@@ -121,13 +193,15 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 			return
 		}
 	}
-	if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
-		logging.Warn("[RATE] Connection from %s rejected (rate limit on %s)", clientConn.RemoteAddr(), l.Name)
-		if !peerTrusted && l.logsAccess() {
-			logging.AccessL4(ipStrOf(clientConn.RemoteAddr()), l.Protocol, dstPort, l4StatusRateLimited, 0, 0, 0)
+	if !skipRateLimit {
+		if rl := e.rateLimiter(l.Name); rl != nil && !rl.Allow() {
+			logging.Warn("[RATE] Connection from %s rejected (rate limit on %s)", clientConn.RemoteAddr(), l.Name)
+			if !peerTrusted && l.logsAccess() {
+				logging.AccessL4(ipStrOf(clientConn.RemoteAddr()), l.Protocol, dstPort, l4StatusRateLimited, 0, 0, 0)
+			}
+			clientConn.Close()
+			return
 		}
-		clientConn.Close()
-		return
 	}
 
 	if logging.Enabled(logging.InfoLevel) {
@@ -149,7 +223,7 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 		// L4 analogue of a 404) or the refusal status. SUPPRESSED when the peer
 		// is a trusted relay whose real client was never resolved.
 		if !peerTrusted || clientResolved {
-			status := "no_route"
+			status := l4StatusNoRoute
 			switch {
 			case refused != "":
 				status = refused
@@ -188,33 +262,57 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 		}
 	}
 
+	// Optional L4 SNI passthrough routing (sni_routes): read the TLS
+	// ClientHello without terminating TLS, match SNI -> backend, and keep the
+	// raw ClientHello bytes to replay after dialing + optional PROXY v2 / TLS.
+	backendName := l.Backend
+	var helloBytes []byte
+	if router := l.sniRouter.Load(); router != nil {
+		readTimeout := l.Timeouts.ResolveReadHeader(5 * time.Second)
+		serverName, raw, err := readSNIClientHello(clientConn, readTimeout)
+		if err != nil {
+			logging.Debug("[SNI] listener %s: ClientHello read from %s failed: %v", l.Name, realClientIP, err)
+			sessErr = err
+			return
+		}
+		helloBytes = raw
+		if matched := router.Match(serverName); matched != "" {
+			backendName = matched
+		} else if backendName == "" {
+			logging.Debug("[SNI] listener %s: no route for SNI %q from %s", l.Name, logging.SanitizeLogField(serverName), realClientIP)
+			refused = l4StatusNoRoute
+			return
+		}
+	}
+
 	bv := e.backends() // one consistent view for this connection (H6)
-	balancer, ok := bv.Balancers[l.Backend]
+	balancer, ok := bv.Balancers[backendName]
 	if !ok {
-		logging.Error("Balancer '%s' not found for listener '%s'", l.Backend, l.Name)
+		logging.Error("Balancer '%s' not found for listener '%s'", backendName, l.Name)
 		return
 	}
-	backend := bv.Backends[l.Backend]
+	backend := bv.Backends[backendName]
+	var baseTLS *tls.Config
 	if backend != nil && backend.BackendTLS.Enabled {
-		// backend_tls is implemented on the HTTP path only; never send
-		// plaintext to a backend configured for TLS (config load refuses
-		// this pairing; a reload can still change a backend under a running
-		// L4 listener).
-		logging.Error("[CONN] listener %s: backend %s has backend_tls enabled, which L4 listeners do not implement — refusing %s", l.Name, l.Backend, realClientIP)
-		return
+		baseTLS = bv.BackendTLS[backendName]
+		if baseTLS == nil {
+			// Fail closed: never send plaintext to a backend configured for TLS.
+			logging.Error("[CONN] listener %s: backend %s has backend_tls enabled but TLS config is unavailable — refusing %s", l.Name, backendName, realClientIP)
+			return
+		}
 	}
 	// Backend max_connections: one slot per session, held until it ends.
-	if cl, ok := bv.ConnLimiters[l.Backend]; ok {
+	if cl, ok := bv.ConnLimiters[backendName]; ok {
 		if !cl.Acquire() {
-			logging.Warn("[CONN] listener %s: backend %s at max_connections — refusing %s", l.Name, l.Backend, realClientIP)
+			logging.Warn("[CONN] listener %s: backend %s at max_connections — refusing %s", l.Name, backendName, realClientIP)
 			refused = l4StatusRateLimited
 			return
 		}
 		defer cl.Release()
 	}
-	target, err := balancer.Next()
+	target, err := selectL4Server(balancer, realClientIP)
 	if err != nil {
-		logging.Error("Balancer '%s' error: %v", l.Backend, err)
+		logging.Error("Balancer '%s' error: %v", backendName, err)
 		return
 	}
 	dialTarget := target
@@ -222,22 +320,33 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 		// No port on the server entry: use the listener port (1:1 mapping).
 		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
 	}
+	var upstreamTLS *tls.Config
+	if backend != nil && backend.BackendTLS.Enabled {
+		upstreamTLS, err = l4BackendTLSConfig(baseTLS, backend.BackendTLS, dialTarget, "")
+		if err != nil {
+			logging.Error("[CONN] listener %s: backend %s backend_tls error: %v", l.Name, backendName, err)
+			sessErr = err
+			return
+		}
+	}
 	connectTimeout := l.Timeouts.ParseConnect()
 	if backend != nil && backend.Timeouts.Connect != "" {
 		connectTimeout = backend.Timeouts.ParseConnect()
 	}
-	backendConn, err := e.dialL4Backend(dialTarget, connectTimeout)
+	rawBackendConn, err := e.dialL4Backend(dialTarget, connectTimeout)
 	if err != nil {
 		logging.Error("Backend TCP dial failed: %v", err)
 		sessErr = err
 		return
 	}
-	defer backendConn.Close()
+	var backendConn net.Conn = rawBackendConn
+	defer func() { backendConn.Close() }()
 
-	// PROXY v2 to the backend. Its DESTINATION is the address the CLIENT
-	// connected to (clientConn.LocalAddr = the dedicated port the client or
-	// relay dialed), NOT our ephemeral source toward the backend — that is
-	// what lets one backend socket MUX a whole port range.
+	// Step 5a: PROXY v2 in plaintext over raw TCP BEFORE any upstream TLS
+	// handshake or ClientHello replay. Its DESTINATION is the address the
+	// CLIENT connected to (clientConn.LocalAddr = the dedicated port the
+	// client or relay dialed), NOT our ephemeral source toward the backend —
+	// that is what lets one backend socket MUX a whole port range.
 	if backend != nil && backend.SendProxyV2 {
 		header, err := proxy.BuildProxyV2Header(src, clientConn.LocalAddr())
 		if err != nil {
@@ -246,21 +355,60 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 			return
 		}
 		if len(backend.SendProxyKey) > 0 {
-			if err := proxy.SignHeaderFrom(header, backend.SendProxyKey, time.Now(), proxy.RelayEnds(backendConn.LocalAddr(), backendConn.RemoteAddr())); err != nil {
+			if err := proxy.SignHeaderFrom(header, backend.SendProxyKey, time.Now(), proxy.RelayEnds(rawBackendConn.LocalAddr(), rawBackendConn.RemoteAddr())); err != nil {
 				logging.Error("Failed to sign PROXY v2 header: %v", err)
 				sessErr = err
 				return
 			}
 		}
 		if connectTimeout > 0 {
+			rawBackendConn.SetWriteDeadline(time.Now().Add(connectTimeout))
+		}
+		_, err = header.WriteTo(rawBackendConn)
+		if connectTimeout > 0 {
+			rawBackendConn.SetWriteDeadline(time.Time{})
+		}
+		if err != nil {
+			logging.Error("Failed to write PROXY v2 header: %v", err)
+			sessErr = err
+			return
+		}
+	}
+
+	// Step 5b: Upstream TLS handshake (strictly after PROXY v2, before any payload).
+	if upstreamTLS != nil {
+		tlsBackend := tls.Client(rawBackendConn, upstreamTLS)
+		hctx := e.runCtx
+		if hctx == nil {
+			hctx = context.Background()
+		}
+		var cancel context.CancelFunc
+		if connectTimeout > 0 {
+			hctx, cancel = context.WithTimeout(hctx, connectTimeout)
+		}
+		err := tlsBackend.HandshakeContext(hctx)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
+			logging.Error("[CONN] listener %s: backend %s TLS handshake failed: %v", l.Name, backendName, err)
+			sessErr = err
+			return
+		}
+		backendConn = tlsBackend
+	}
+
+	// Step 5c: Replay buffered ClientHello bytes (SNI passthrough).
+	if len(helloBytes) > 0 {
+		if connectTimeout > 0 {
 			backendConn.SetWriteDeadline(time.Now().Add(connectTimeout))
 		}
-		_, err = header.WriteTo(backendConn)
+		_, err := backendConn.Write(helloBytes)
 		if connectTimeout > 0 {
 			backendConn.SetWriteDeadline(time.Time{})
 		}
 		if err != nil {
-			logging.Error("Failed to write PROXY v2 header: %v", err)
+			logging.Error("[SNI] listener %s: failed to replay ClientHello to %s: %v", l.Name, dialTarget, err)
 			sessErr = err
 			return
 		}
@@ -273,7 +421,7 @@ func (h *ProxyEventHandler) serveTCP(clientConn net.Conn, l *ListenerConfig) {
 	defer balancer.OnDisconnect(target)
 
 	res := relayL4(clientConn, backendConn, e.tcpIdleTimeout(l))
-	bytesIn = res.ClientToBackend
+	bytesIn = int64(len(helloBytes)) + res.ClientToBackend
 	bytesOut = res.BackendToClient
 	sessErr = res.Err
 }

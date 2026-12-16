@@ -25,6 +25,10 @@ func newH3Set(l config.HTTP3Limits) *h3Set {
 		MaxReceiveMemory:           l.MaxReceiveMemory,
 		SocketBuffer:               l.SocketBuffer,
 		HandshakesPerSource:        l.HandshakesPerSource,
+		ECN:                        l.ECN,
+		QPACKMaxTableCapacity:      l.QPACKMaxTableCapacity,
+		QPACKMaxBlockedStreams:     uint64(max(l.QPACKMaxBlockedStreams, 0)),
+		ZeroRTT:                    l.ZeroRTT,
 	}}
 }
 

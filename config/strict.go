@@ -84,14 +84,42 @@ func unknownKeysError(file string, found []unknownKey) error {
 	return fmt.Errorf("%s", b.String())
 }
 
+var (
+	backendType     = reflect.TypeOf(Backend{})
+	serverEntryType = reflect.TypeOf(ServerEntry{})
+)
+
+func derefAlias(n *yaml.Node) *yaml.Node {
+	for depth := 0; n != nil && n.Kind == yaml.AliasNode && n.Alias != nil && depth < 32; depth++ {
+		n = n.Alias
+	}
+	return n
+}
+
+// walkBackendServers checks any mapping element inside backends[].servers
+// against ServerEntry so unknown keys like "wieght" are reported with line
+// numbers and typo hints.
+func walkBackendServers(n *yaml.Node, in string, found *[]unknownKey, seen map[*yaml.Node]bool) {
+	n = derefAlias(n)
+	if n == nil || n.Kind != yaml.SequenceNode || seen[n] {
+		return
+	}
+	seen[n] = true
+	defer delete(seen, n)
+	for i, c := range n.Content {
+		elem := derefAlias(c)
+		if elem != nil && elem.Kind == yaml.MappingNode {
+			walkKeys(elem, serverEntryType, fmt.Sprintf("%s[%d]", in, i), found, seen)
+		}
+	}
+}
+
 // walkKeys checks the node n against the type t it is decoded into. seen
 // holds the anchored nodes on the way down, so a document whose alias leads
 // back to one of its own parents ends instead of going round.
 func walkKeys(n *yaml.Node, t reflect.Type, in string, found *[]unknownKey, seen map[*yaml.Node]bool) {
-	for n.Kind == yaml.AliasNode && n.Alias != nil {
-		n = n.Alias
-	}
-	if seen[n] {
+	n = derefAlias(n)
+	if n == nil || seen[n] {
 		return
 	}
 	for t.Kind() == reflect.Pointer {
@@ -110,8 +138,9 @@ func walkKeys(n *yaml.Node, t reflect.Type, in string, found *[]unknownKey, seen
 			if k.Tag == "!!merge" {
 				// `<<: *anchor` (or a list of them) brings another mapping's
 				// keys into this one: they are this struct's keys too.
-				for v.Kind == yaml.AliasNode && v.Alias != nil {
-					v = v.Alias
+				v = derefAlias(v)
+				if v == nil {
+					continue
 				}
 				if v.Kind == yaml.SequenceNode {
 					for _, m := range v.Content {
@@ -125,6 +154,10 @@ func walkKeys(n *yaml.Node, t reflect.Type, in string, found *[]unknownKey, seen
 			ft, ok := fields[k.Value]
 			if !ok {
 				*found = append(*found, unknownKey{line: k.Line, col: k.Column, key: k.Value, in: in, hint: keyHint(k.Value, fields)})
+				continue
+			}
+			if t == backendType && k.Value == "servers" {
+				walkBackendServers(v, joinKeyPath(in, k.Value), found, seen)
 				continue
 			}
 			walkKeys(v, ft, joinKeyPath(in, k.Value), found, seen)
@@ -258,6 +291,10 @@ func keyHomes() map[string][]string {
 			sort.Strings(names)
 			for _, name := range names {
 				keyHomesMap[name] = append(keyHomesMap[name], here)
+				if t == backendType && name == "servers" {
+					walk(serverEntryType, joinKeyPath(in, name)+"[]", depth+1)
+					continue
+				}
 				walk(fields[name], joinKeyPath(in, name), depth+1)
 			}
 		}

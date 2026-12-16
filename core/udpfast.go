@@ -464,7 +464,7 @@ func (u *udpFast) Target(s *relay.UDPSession) (relay.UDPTarget, bool) {
 		logging.Error("[CONN] listener %s: backend %s has backend_tls enabled, which L4 listeners do not implement — refusing %s", l.Name, l.Backend, s.Peer())
 		return relay.UDPTarget{}, false
 	}
-	target, err := balancer.Next()
+	target, err := selectL4Server(balancer, d.realClientIP)
 	if err != nil {
 		logging.Error("Balancer '%s' error: %v", l.Backend, err)
 		return relay.UDPTarget{}, false
