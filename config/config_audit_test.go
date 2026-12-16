@@ -93,7 +93,7 @@ func TestValidation_StrictAuditGaps(t *testing.T) {
 
 	// 4. health_check.active.type
 	cfg := baseCfg()
-	cfg.Backends[0].HealthCheck.Active.Type = "grpc"
+	cfg.Backends[0].HealthCheck.Active.Type = "icmp"
 	wantErr(t, validate(cfg), "health_check.active.type")
 
 	// 5. resolve_interval <= 0 or invalid

@@ -93,6 +93,10 @@ type BindGroup struct {
 	// connections of their own (send_proxy_v2, proxysend.go): net.Conn ->
 	// *clientBackends, until the connection closes.
 	clientBackends sync.Map
+
+	// h2cActive records whether Start enabled cleartext HTTP/2 (h2c) on this
+	// bind group's listener.
+	h2cActive bool
 }
 
 // BoundAddr returns the address the group's TCP socket is bound to (nil
@@ -197,6 +201,63 @@ func (g *BindGroup) siteList() []*HTTPServer {
 		return nil
 	}
 	return ss.all
+}
+
+// Sites returns a copy of the currently active sites in this bind group.
+func (g *BindGroup) Sites() []*HTTPServer {
+	ss := g.sites.Load()
+	if ss == nil || len(ss.all) == 0 {
+		return nil
+	}
+	out := make([]*HTTPServer, len(ss.all))
+	copy(out, ss.all)
+	return out
+}
+
+// PurgeCache purges cached responses across this bind group's sites (or only
+// the named listener when listener != ""). If all is true or prefix == "",
+// every entry in matching caches is purged; otherwise only entries matching
+// prefix are removed. found reports whether a matching site was found.
+func (g *BindGroup) PurgeCache(listener, prefix string, all bool) (purged int, found bool) {
+	for _, s := range g.Sites() {
+		if listener != "" {
+			if s.Listener == nil || s.Listener.Name != listener {
+				continue
+			}
+			found = true
+		} else {
+			found = true
+		}
+		if c := s.getCache(); c != nil {
+			if all || prefix == "" {
+				purged += c.PurgeAll()
+			} else {
+				purged += c.Purge(prefix)
+			}
+		}
+	}
+	return purged, found
+}
+
+// anyH2C reports whether this plaintext HTTP bind group has at least one site
+// with cleartext HTTP/2 (h2c) enabled.
+func (g *BindGroup) anyH2C() bool {
+	if g.protocol != "http" && g.protocol != "" {
+		return false
+	}
+	if g.primary != nil && g.primary.Listener != nil && g.primary.Listener.TLS != nil {
+		return false
+	}
+	ss := g.sites.Load()
+	if ss == nil {
+		return false
+	}
+	for _, s := range ss.all {
+		if s.Listener != nil && s.Listener.H2C {
+			return true
+		}
+	}
+	return false
 }
 
 // buildSiteSet pre-computes the exact-name lookup map, the wildcard
@@ -599,6 +660,10 @@ func (g *BindGroup) ReplaceSitesWithCerts(newSites []*HTTPServer) (rotated int, 
 	g.sites.Store(buildSiteSet(newSites))
 	g.caEpoch.Add(1)
 	g.warnH3RelayNeedsRestart()
+	if g.httpServer != nil && g.anyH2C() != g.h2cActive {
+		logging.Warn("[HTTP] bind group %s: h2c setting changed on reload (%v -> %v); restart required for listener protocol change",
+			g.addr, g.h2cActive, g.anyH2C())
+	}
 
 	// Primary tracks the first site; update so subsequent ReloadCerts
 	// / Stop pick up the right reference for shared-TLS-profile lookups.
@@ -712,6 +777,13 @@ func (g *BindGroup) Start() error {
 		IdleTimeout:       idleTO,
 		ConnContext:       g.connContext,
 		ConnState:         g.connState,
+	}
+	g.h2cActive = g.anyH2C()
+	if g.h2cActive {
+		p := new(http.Protocols)
+		p.SetHTTP1(true)
+		p.SetUnencryptedHTTP2(true)
+		g.httpServer.Protocols = p
 	}
 
 	primary := g.primary

@@ -5,11 +5,13 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"nvelox/core/logging"
+	"nvelox/lb"
 )
 
 const defaultLookupTimeout = 5 * time.Second
@@ -33,11 +35,12 @@ var blockedPrefixes = []netip.Prefix{
 // and calls onUpdate when the resolved IP list changes.
 type DNSResolver struct {
 	backendName     string
-	servers         []string // original server list (may contain hostnames)
+	targets         []lb.ServerSpec // original target list (may contain hostnames)
 	interval        time.Duration
 	lookupTimeout   time.Duration
 	allowPrivateIPs bool // if false, reject resolved IPs in private/loopback/link-local ranges
 	onUpdate        func(servers []string)
+	onUpdateSpecs   func(specs []lb.ServerSpec)
 	lastResult      string // sorted joined list for change detection
 	hasResolved     bool
 	ctx             context.Context
@@ -46,20 +49,59 @@ type DNSResolver struct {
 	lookupFunc      func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
+func normSpecWeight(w int) int {
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
 // NewDNSResolver creates a resolver for the given backend servers.
 // allowPrivateIPs: if false (default / recommended for public backends),
 // resolved IPs in RFC1918, loopback (127/8, ::1), link-local (169.254/16,
 // fe80::/10), CGNAT (100.64/10), NAT64, multicast, and reserved ranges are
 // dropped to prevent SSRF when backend hostnames are attacker-controlled.
 func NewDNSResolver(backendName string, servers []string, interval time.Duration, allowPrivateIPs bool, onUpdate func(servers []string)) *DNSResolver {
+	targets := make([]lb.ServerSpec, len(servers))
+	for i, s := range servers {
+		targets[i] = lb.ServerSpec{Address: s, Weight: 1}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &DNSResolver{
 		backendName:     backendName,
-		servers:         servers,
+		targets:         targets,
 		interval:        interval,
 		lookupTimeout:   defaultLookupTimeout,
 		allowPrivateIPs: allowPrivateIPs,
 		onUpdate:        onUpdate,
+		ctx:             ctx,
+		cancel:          cancel,
+		lookupFunc:      net.DefaultResolver.LookupIPAddr,
+	}
+}
+
+// NewDNSResolverSpecs creates a resolver for weighted/backup backend targets.
+// Every resolved IP:port inherits its parent target's Weight and Backup flag,
+// literal IPs preserve their exact Weight and Backup flag, and duplicate
+// resolved addresses are deduplicated (preferring primary over backup and
+// keeping the highest weight).
+func NewDNSResolverSpecs(name string, targets []lb.ServerSpec, interval time.Duration, allowPrivateIPs bool, onUpdate func([]lb.ServerSpec)) *DNSResolver {
+	copied := make([]lb.ServerSpec, len(targets))
+	for i, t := range targets {
+		copied[i] = lb.ServerSpec{
+			Address: t.Address,
+			Weight:  normSpecWeight(t.Weight),
+			Backup:  t.Backup,
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &DNSResolver{
+		backendName:     name,
+		targets:         copied,
+		interval:        interval,
+		lookupTimeout:   defaultLookupTimeout,
+		allowPrivateIPs: allowPrivateIPs,
+		onUpdateSpecs:   onUpdate,
 		ctx:             ctx,
 		cancel:          cancel,
 		lookupFunc:      net.DefaultResolver.LookupIPAddr,
@@ -129,7 +171,6 @@ func (r *DNSResolver) resolve() {
 	if r.ctx.Err() != nil {
 		return
 	}
-	var resolved []string
 	timeout := r.lookupTimeout
 	if timeout <= 0 {
 		timeout = defaultLookupTimeout
@@ -139,10 +180,28 @@ func (r *DNSResolver) resolve() {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
 
-	for _, server := range r.servers {
+	byAddr := make(map[string]lb.ServerSpec, len(r.targets))
+	addSpec := func(sp lb.ServerSpec) {
+		sp.Weight = normSpecWeight(sp.Weight)
+		if existing, ok := byAddr[sp.Address]; ok {
+			// Prefer primary over backup and keep highest weight.
+			if existing.Backup && !sp.Backup {
+				existing.Backup = false
+			}
+			if sp.Weight > existing.Weight {
+				existing.Weight = sp.Weight
+			}
+			byAddr[sp.Address] = existing
+			return
+		}
+		byAddr[sp.Address] = sp
+	}
+
+	for _, target := range r.targets {
 		if r.ctx.Err() != nil {
 			return
 		}
+		server := target.Address
 		host, port, err := net.SplitHostPort(server)
 		if err != nil {
 			// No port — try as hostname or bare IP
@@ -158,7 +217,7 @@ func (r *DNSResolver) resolve() {
 					r.backendName, ip)
 				continue
 			}
-			resolved = append(resolved, server)
+			addSpec(target)
 			continue
 		}
 
@@ -172,7 +231,7 @@ func (r *DNSResolver) resolve() {
 			}
 			logging.Warn("[DNS] Failed to resolve %s: %v", host, err)
 			if r.allowPrivateIPs {
-				resolved = append(resolved, server) // keep original only when private IPs are permitted
+				addSpec(target) // keep original only when private IPs are permitted
 			}
 			continue
 		}
@@ -186,12 +245,15 @@ func (r *DNSResolver) resolve() {
 					r.backendName, ip.String(), host)
 				continue
 			}
-			ipStr := ip.String()
+			addr := ip.String()
 			if port != "" {
-				resolved = append(resolved, net.JoinHostPort(ipStr, port))
-			} else {
-				resolved = append(resolved, ipStr)
+				addr = net.JoinHostPort(addr, port)
 			}
+			addSpec(lb.ServerSpec{
+				Address: addr,
+				Weight:  target.Weight,
+				Backup:  target.Backup,
+			})
 		}
 	}
 
@@ -199,16 +261,43 @@ func (r *DNSResolver) resolve() {
 		return
 	}
 
-	// Sort for stable comparison
-	sort.Strings(resolved)
-	result := strings.Join(resolved, ",")
+	// Sort for stable comparison and deterministic callback ordering.
+	resolvedSpecs := make([]lb.ServerSpec, 0, len(byAddr))
+	for _, sp := range byAddr {
+		resolvedSpecs = append(resolvedSpecs, sp)
+	}
+	sort.Slice(resolvedSpecs, func(i, j int) bool {
+		return resolvedSpecs[i].Address < resolvedSpecs[j].Address
+	})
+
+	addrs := make([]string, len(resolvedSpecs))
+	var sig strings.Builder
+	for i, sp := range resolvedSpecs {
+		addrs[i] = sp.Address
+		if i > 0 {
+			sig.WriteByte(',')
+		}
+		sig.WriteString(sp.Address)
+		sig.WriteByte('|')
+		sig.WriteString(strconv.Itoa(sp.Weight))
+		sig.WriteByte('|')
+		if sp.Backup {
+			sig.WriteByte('1')
+		} else {
+			sig.WriteByte('0')
+		}
+	}
+	result := sig.String()
 
 	if !r.hasResolved || result != r.lastResult {
 		r.hasResolved = true
 		r.lastResult = result
-		logging.Info("[DNS] Backend %s resolved to: %v", r.backendName, resolved)
+		logging.Info("[DNS] Backend %s resolved to: %v", r.backendName, addrs)
+		if r.onUpdateSpecs != nil {
+			r.onUpdateSpecs(resolvedSpecs)
+		}
 		if r.onUpdate != nil {
-			r.onUpdate(resolved)
+			r.onUpdate(addrs)
 		}
 	}
 }

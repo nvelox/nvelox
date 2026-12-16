@@ -290,3 +290,234 @@ func TestHandleSNIConnection_HalfCloseAndIdleTimeout(t *testing.T) {
 		t.Fatal("HandleSNIConnection did not terminate on idle timeout")
 	}
 }
+
+// buildMultiRecordClientHello splits the handshake payload from a single-record
+// TLS ClientHello into multiple TLS Handshake records of chunkSize bytes.
+func buildMultiRecordClientHello(singleRecord []byte, chunkSize int) []byte {
+	hs := singleRecord[5:]
+	var out []byte
+	for off := 0; off < len(hs); off += chunkSize {
+		end := off + chunkSize
+		if end > len(hs) {
+			end = len(hs)
+		}
+		chunk := hs[off:end]
+		out = append(out, 0x16, 0x03, 0x01, byte(len(chunk)>>8), byte(len(chunk)))
+		out = append(out, chunk...)
+	}
+	return out
+}
+
+// buildMinimalClientHelloNoSNI constructs a valid ClientHello without an SNI extension.
+func buildMinimalClientHelloNoSNI(withOtherExt bool) []byte {
+	var hello []byte
+	hello = append(hello, 0x03, 0x03)             // TLS 1.2
+	hello = append(hello, make([]byte, 32)...)    // random
+	hello = append(hello, 0x00)                   // session id len = 0
+	hello = append(hello, 0x00, 0x02, 0x13, 0x01) // cipher suites
+	hello = append(hello, 0x01, 0x00)             // compression methods
+	if withOtherExt {
+		// Extension 0x0017 (extended_master_secret), empty payload.
+		hello = append(hello, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00)
+	}
+	var hs []byte
+	hs = append(hs, 0x01, byte(len(hello)>>16), byte(len(hello)>>8), byte(len(hello)))
+	hs = append(hs, hello...)
+	var rec []byte
+	rec = append(rec, 0x16, 0x03, 0x01, byte(len(hs)>>8), byte(len(hs)))
+	rec = append(rec, hs...)
+	return rec
+}
+
+func TestInspectClientHello_ByteByByteFragmentation(t *testing.T) {
+	rawHello := captureClientHello(t, "stream.example.com")
+
+	// Every proper prefix must request more bytes.
+	for i := 0; i < len(rawHello); i++ {
+		sni, st := InspectClientHello(rawHello[:i])
+		if st != InspectNeedMore || sni != "" {
+			t.Fatalf("prefix len %d/%d: got (%q, %v), want (\"\", InspectNeedMore)", i, len(rawHello), sni, st)
+		}
+	}
+
+	// Full record matches cleanly.
+	sni, st := InspectClientHello(rawHello)
+	if st != InspectMatch || sni != "stream.example.com" {
+		t.Fatalf("full hello: got (%q, %v), want (\"stream.example.com\", InspectMatch)", sni, st)
+	}
+
+	// Trailing pipelined bytes after ClientHello still match cleanly.
+	withExtra := append(append([]byte(nil), rawHello...), []byte("EXTRA_DATA")...)
+	sni, st = InspectClientHello(withExtra)
+	if st != InspectMatch || sni != "stream.example.com" {
+		t.Fatalf("hello with trailing bytes: got (%q, %v), want (\"stream.example.com\", InspectMatch)", sni, st)
+	}
+}
+
+func TestInspectClientHello_MultiRecordFragmented(t *testing.T) {
+	single := captureClientHello(t, "multi.example.org")
+
+	for _, chunkSize := range []int{1, 2, 3, 17, 64} {
+		multi := buildMultiRecordClientHello(single, chunkSize)
+		orig := append([]byte(nil), multi...)
+
+		// Byte-by-byte streaming across multiple TLS records.
+		for i := 0; i < len(multi); i++ {
+			sni, st := InspectClientHello(multi[:i])
+			if st != InspectNeedMore || sni != "" {
+				t.Fatalf("chunk=%d prefix %d/%d: got (%q, %v), want (\"\", InspectNeedMore)", chunkSize, i, len(multi), sni, st)
+			}
+		}
+
+		sni, st := InspectClientHello(multi)
+		if st != InspectMatch || sni != "multi.example.org" {
+			t.Fatalf("chunk=%d full: got (%q, %v), want (\"multi.example.org\", InspectMatch)", chunkSize, sni, st)
+		}
+		if !bytes.Equal(multi, orig) {
+			t.Fatalf("chunk=%d: InspectClientHello mutated input buffer", chunkSize)
+		}
+	}
+}
+
+func TestInspectClientHello_NonTLS(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"single_http_byte", []byte("G")},
+		{"http_get", []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")},
+		{"ssh_banner", []byte("SSH-2.0-OpenSSH_9.6\r\n")},
+		{"bad_tls_major_2bytes", []byte{0x16, 0x02}},
+		{"bad_tls_major_3bytes", []byte{0x16, 0x04, 0x01}},
+		{"bad_tls_major_full", []byte{0x16, 0x00, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00}},
+	}
+	for _, tc := range cases {
+		sni, st := InspectClientHello(tc.data)
+		if st != InspectNonTLS || sni != "" {
+			t.Errorf("%s: got (%q, %v), want (\"\", InspectNonTLS)", tc.name, sni, st)
+		}
+	}
+}
+
+func TestInspectClientHello_MissingSNI(t *testing.T) {
+	for _, withOtherExt := range []bool{false, true} {
+		rec := buildMinimalClientHelloNoSNI(withOtherExt)
+		sni, st := InspectClientHello(rec)
+		if st != InspectMatch || sni != "" {
+			t.Errorf("withOtherExt=%v: got (%q, %v), want (\"\", InspectMatch)", withOtherExt, sni, st)
+		}
+	}
+}
+
+func TestInspectClientHello_InvalidCases(t *testing.T) {
+	// Empty buffer -> InspectNeedMore (not Invalid).
+	if sni, st := InspectClientHello(nil); st != InspectNeedMore || sni != "" {
+		t.Fatalf("nil: got (%q, %v), want (\"\", InspectNeedMore)", sni, st)
+	}
+	if sni, st := InspectClientHello([]byte{}); st != InspectNeedMore || sni != "" {
+		t.Fatalf("empty: got (%q, %v), want (\"\", InspectNeedMore)", sni, st)
+	}
+
+	// Build an oversized multi-record buffer exceeding maxClientHelloRawBytes.
+	var oversized []byte
+	// First record: 8000 bytes claiming hsLen = 16380.
+	rec1Payload := make([]byte, 8000)
+	rec1Payload[0] = 0x01
+	rec1Payload[1] = 0x00
+	rec1Payload[2] = 0x3f
+	rec1Payload[3] = 0xfc // 16380
+	oversized = append(oversized, 0x16, 0x03, 0x01, byte(len(rec1Payload)>>8), byte(len(rec1Payload)))
+	oversized = append(oversized, rec1Payload...)
+	// Second record: 9000 bytes -> total raw = 5+8000+5+9000 = 17010 > 16896.
+	oversized = append(oversized, 0x16, 0x03, 0x01, 0x23, 0x28)
+	oversized = append(oversized, make([]byte, 9000)...)
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"zero_record_len", []byte{0x16, 0x03, 0x01, 0x00, 0x00}},
+		{"record_len_exceeds_16384", []byte{0x16, 0x03, 0x01, 0x40, 0x01, 0x01}},
+		{"server_hello_not_client_hello_full", []byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00}},
+		{"server_hello_not_client_hello_partial", []byte{0x16, 0x03, 0x03, 0x00, 0x20, 0x02}},
+		{"hs_len_exceeds_limit_partial", []byte{0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00}},
+		{"continuation_non_handshake", []byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x30, 0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x28}},
+		{"continuation_partial_non_handshake", []byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x30, 0x15}},
+		{"oversized_multi_record", oversized},
+		{"truncated_client_hello_body", []byte{0x16, 0x03, 0x01, 0x00, 0x0e, 0x01, 0x00, 0x00, 0x0a, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0, 0}},
+	}
+	for _, tc := range cases {
+		sni, st := InspectClientHello(tc.data)
+		if st != InspectInvalid || sni != "" {
+			t.Errorf("%s: got (%q, %v), want (\"\", InspectInvalid)", tc.name, sni, st)
+		}
+	}
+}
+
+func FuzzSNIPeekFraming(f *testing.F) {
+	// Seed corpus with valid, fragmented, non-TLS, and invalid TLS frames.
+	f.Add([]byte{})
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	f.Add([]byte("SSH-2.0-OpenSSH_9.0\r\n"))
+	f.Add([]byte{0x16})
+	f.Add([]byte{0x16, 0x02})
+	f.Add([]byte{0x16, 0x03, 0x01})
+	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x00})
+	f.Add([]byte{0x16, 0x03, 0x01, 0x40, 0x01})
+	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00})
+	f.Add(buildMinimalClientHelloNoSNI(false))
+	f.Add(buildMinimalClientHelloNoSNI(true))
+
+	// Valid ClientHello with SNI "fuzz.example.com" (single and multi-record).
+	sniExt := []byte{
+		0x00, 0x00, // SNI ext type
+		0x00, 0x15, // ext data len = 21
+		0x00, 0x13, // list len = 19
+		0x00,       // host_name
+		0x00, 0x10, // len = 16
+		'f', 'u', 'z', 'z', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+	}
+	var hello []byte
+	hello = append(hello, 0x03, 0x03)
+	hello = append(hello, make([]byte, 32)...)
+	hello = append(hello, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00)
+	hello = append(hello, byte(len(sniExt)>>8), byte(len(sniExt)))
+	hello = append(hello, sniExt...)
+	var hs []byte
+	hs = append(hs, 0x01, byte(len(hello)>>16), byte(len(hello)>>8), byte(len(hello)))
+	hs = append(hs, hello...)
+	var single []byte
+	single = append(single, 0x16, 0x03, 0x01, byte(len(hs)>>8), byte(len(hs)))
+	single = append(single, hs...)
+	f.Add(single)
+	f.Add(buildMultiRecordClientHello(single, 7))
+	f.Add(buildMultiRecordClientHello(single, 1))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		orig := append([]byte(nil), data...)
+		sni, st := InspectClientHello(data)
+
+		// Must never mutate the caller's slice.
+		if !bytes.Equal(data, orig) {
+			t.Fatalf("InspectClientHello mutated input buffer")
+		}
+		// Status must be a valid enum value.
+		switch st {
+		case InspectNeedMore, InspectMatch, InspectNonTLS, InspectInvalid:
+		default:
+			t.Fatalf("unexpected InspectStatus %v", st)
+		}
+		if st != InspectMatch && sni != "" {
+			t.Fatalf("non-match status %v returned non-empty SNI %q", st, sni)
+		}
+		if len(data) == 0 && st != InspectNeedMore {
+			t.Fatalf("empty input returned %v, want InspectNeedMore", st)
+		}
+		if len(data) >= 1 && data[0] != 0x16 && st != InspectNonTLS {
+			t.Fatalf("non-0x16 first byte 0x%02x returned %v, want InspectNonTLS", data[0], st)
+		}
+		if len(data) >= 2 && data[0] == 0x16 && data[1] != 0x03 && st != InspectNonTLS {
+			t.Fatalf("non-0x03 TLS major version 0x%02x returned %v, want InspectNonTLS", data[1], st)
+		}
+	})
+}

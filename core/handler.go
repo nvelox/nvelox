@@ -593,7 +593,11 @@ func (h *ProxyEventHandler) connectBackend(clientConn *udpConn, clientCtx *ConnC
 		return
 	}
 
-	target, err := balancer.Next()
+	clientCtx.Mu.Lock()
+	clientIP := clientCtx.RealClientIP
+	clientCtx.Mu.Unlock()
+
+	target, err := selectL4Server(balancer, clientIP)
 	if err != nil {
 		logging.Error("Balancer '%s' error: %v", l.Backend, err)
 		closeOnOpen(clientConn)

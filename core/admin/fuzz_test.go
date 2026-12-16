@@ -54,6 +54,10 @@ func FuzzAdminAPI(f *testing.F) {
 		{"DELETE", "/api/v1/denylist", "application/json", `{"ip":"192.0.2.1"}`},
 		{"PUT", "/api/v1/denylist", "application/json", `[]`},
 		{"POST", "/api/v1/denylist", "application/json", `{"ip":"2001:db8::/129","ttl_seconds":-1}`},
+		{"POST", "/api/v1/cache/purge", "application/json", `{"all":true}`},
+		{"POST", "/api/v1/cache/purge", "application/json", `{"listener":"web","prefix":"/assets/"}`},
+		{"POST", "/api/v1/cache/purge", "application/json", `{}`},
+		{"GET", "/api/v1/cache/purge", "", ""},
 	} {
 		f.Add(s.method, s.target, s.ctype, s.body, true)
 		f.Add(s.method, s.target, s.ctype, s.body, false)

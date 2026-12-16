@@ -7,12 +7,12 @@ import (
 	"strings"
 )
 
-// HTTP3Config is server.http3: the limits of the HTTP/3 (QUIC) connections
-// of every listener with http3. Each is a size, a whole number followed by
-// B, KB, MB or GB ("64KB", "16MB", "2GB"; KB is 1024 bytes), but for
-// handshakes_per_source, a count. One that is not set has its default. A reload applies them: the two totals at once,
-// the socket buffer to the bind addresses started after it, the others to
-// the connections opened after it.
+// HTTP3Config is server.http3: the limits and options of the HTTP/3 (QUIC)
+// connections of every listener with http3. Size fields are whole numbers
+// followed by B, KB, MB or GB ("64KB", "16MB", "2GB"; KB is 1024 bytes). One
+// that is not set has its default. A reload applies them: the two totals at
+// once, the socket buffer to the bind addresses started after it, the others
+// to the connections opened after it.
 //
 // MaxSendBuffer, MaxSendMemory, MaxReceiveMemory, SocketBuffer and
 // HandshakesPerSource belong to the QUIC transport nvelox runs on Linux.
@@ -75,6 +75,21 @@ type HTTP3Config struct {
 	// them again. Clients behind one address, a company's NAT say, share
 	// it. 0 (no limit) to 4096 (all of a loop's handshakes), default 32.
 	HandshakesPerSource *int `yaml:"handshakes_per_source,omitempty"`
+	// Enables QUIC Explicit Congestion Notification (ECN) marking and
+	// reporting on UDP sockets when the kernel supports it. Off by default.
+	ECN bool `yaml:"ecn,omitempty"`
+	// Maximum size of the QPACK dynamic header table for HTTP/3
+	// connections, such as "4KB" (up to 64KB). Empty or "0" uses the
+	// static QPACK table only.
+	QPACKMaxTableCapacity string `yaml:"qpack_max_table_capacity,omitempty"`
+	// Maximum number of HTTP/3 streams on a connection that may wait on
+	// QPACK dynamic table updates (0 to 100, default 0). Requires a
+	// non-zero qpack_max_table_capacity.
+	QPACKMaxBlockedStreams int `yaml:"qpack_max_blocked_streams,omitempty"`
+	// Opts in to QUIC 0-RTT early data for idempotent requests (GET, HEAD
+	// and OPTIONS); non-idempotent requests sent in 0-RTT are answered
+	// 425 Too Early. Off by default.
+	ZeroRTT bool `yaml:"zero_rtt,omitempty"`
 }
 
 // The defaults of server.http3.
@@ -86,6 +101,8 @@ const (
 	DefaultHTTP3SocketBuffer               = 4 << 20
 	DefaultHTTP3HandshakesPerSource        = 32
 	maxHTTP3HandshakesPerSource            = 4096
+	MaxHTTP3QPACKTableCapacity             = 64 << 10
+	MaxHTTP3QPACKBlockedStreams            = 100
 )
 
 // HTTP3Limits is server.http3 in bytes, defaults filled in.
@@ -100,7 +117,11 @@ type HTTP3Limits struct {
 	MaxReceiveMemory int64
 	SocketBuffer     int64
 	// HandshakesPerSource is a count; 0: no limit.
-	HandshakesPerSource int
+	HandshakesPerSource    int
+	ECN                    bool
+	QPACKMaxTableCapacity  uint64
+	QPACKMaxBlockedStreams int
+	ZeroRTT                bool
 }
 
 // A sizeRule is a size setting: its key, the range it accepts, and its
@@ -205,7 +226,7 @@ func (r sizeRule) check(val string) (int64, error) {
 }
 
 // validateHTTP3 checks server.http3: every key unset, or a size in its
-// range, and handshakes_per_source a count in its range.
+// range, handshakes_per_source a count in its range, and QPACK settings valid.
 func validateHTTP3(h HTTP3Config) error {
 	for _, s := range h.settings() {
 		if _, err := s.rule.check(s.val); err != nil {
@@ -215,7 +236,50 @@ func validateHTTP3(h HTTP3Config) error {
 	if n := h.HandshakesPerSource; n != nil && (*n < 0 || *n > maxHTTP3HandshakesPerSource) {
 		return fmt.Errorf("server.http3.handshakes_per_source: %d is outside 0 (no limit) to %d", *n, maxHTTP3HandshakesPerSource)
 	}
+	var qpackCap int64
+	if h.QPACKMaxTableCapacity != "" {
+		n, err := parseSize(h.QPACKMaxTableCapacity)
+		if err != nil {
+			return fmt.Errorf("server.http3.qpack_max_table_capacity: %v", err)
+		}
+		if n < 0 || n > MaxHTTP3QPACKTableCapacity {
+			return fmt.Errorf("server.http3.qpack_max_table_capacity: %q is outside 0 to %s", h.QPACKMaxTableCapacity, formatSize(MaxHTTP3QPACKTableCapacity))
+		}
+		qpackCap = n
+	}
+	if h.QPACKMaxBlockedStreams < 0 || h.QPACKMaxBlockedStreams > MaxHTTP3QPACKBlockedStreams {
+		return fmt.Errorf("server.http3.qpack_max_blocked_streams: %d is outside 0 to %d", h.QPACKMaxBlockedStreams, MaxHTTP3QPACKBlockedStreams)
+	}
+	if h.QPACKMaxBlockedStreams > 0 && qpackCap == 0 {
+		return fmt.Errorf("server.http3.qpack_max_blocked_streams: requires a non-zero server.http3.qpack_max_table_capacity")
+	}
 	return nil
+}
+
+// ResolvedQPACKTableCapacity returns the configured QPACK dynamic table
+// capacity in bytes, or 0 (static table only) when unset or out of range.
+func (h HTTP3Config) ResolvedQPACKTableCapacity() uint64 {
+	if h.QPACKMaxTableCapacity == "" {
+		return 0
+	}
+	n, err := parseSize(h.QPACKMaxTableCapacity)
+	if err != nil || n <= 0 || n > MaxHTTP3QPACKTableCapacity {
+		return 0
+	}
+	return uint64(n)
+}
+
+// ResolvedQPACKBlockedStreams returns the configured QPACK max blocked streams
+// count, or 0 when QPACK dynamic table capacity is 0 or the count is out of
+// range.
+func (h HTTP3Config) ResolvedQPACKBlockedStreams() int {
+	if h.ResolvedQPACKTableCapacity() == 0 {
+		return 0
+	}
+	if h.QPACKMaxBlockedStreams < 0 || h.QPACKMaxBlockedStreams > MaxHTTP3QPACKBlockedStreams {
+		return 0
+	}
+	return h.QPACKMaxBlockedStreams
 }
 
 // Resolve returns server.http3 in bytes: every key that is not set at its
@@ -243,6 +307,10 @@ func (h HTTP3Config) Resolve() HTTP3Limits {
 		MaxReceiveMemory:           v[5],
 		SocketBuffer:               v[6],
 		HandshakesPerSource:        perSource,
+		ECN:                        h.ECN,
+		QPACKMaxTableCapacity:      h.ResolvedQPACKTableCapacity(),
+		QPACKMaxBlockedStreams:     h.ResolvedQPACKBlockedStreams(),
+		ZeroRTT:                    h.ZeroRTT,
 	}
 }
 

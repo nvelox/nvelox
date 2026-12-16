@@ -44,3 +44,17 @@ Changes from v0.8.0:
 - `session.go`, `BasicParamsMap`: preserve bare IP `r.RemoteAddr` values
   without a port in `REMOTE_ADDR`, and populate `REQUEST_SCHEME` as `"https"`
   or `"http"` when `r.URL.Scheme` is empty on incoming `net/http` requests.
+- `fcgi.go`, `endRequest`: parse `FCGI_END_REQUEST` record bodies (8-byte
+  length check, `appStatus` and `protocolStatus` per FastCGI 1.0 §5.5).
+- `client.go`, `SimpleClient` / `NewClient` / `NewKeepConnClient` /
+  `SetKeepConn` / `KeepConn` / `Reusable` / `Detach`: export `SimpleClient`
+  with opt-in `FCGI_KEEP_CONN` support (default off, sending `flags = 0` in
+  `FCGI_BEGIN_REQUEST`; `flags = 1` when enabled on client or `Request`).
+  `SimpleClientFactory` remains backward-compatible with `KeepConn = false`.
+- `client.go`, `writeRequest` / `readResponse` / `Do` / `ResponsePipe`:
+  validate response record `requestId` and `FCGI_END_REQUEST`
+  `protocolStatus == FCGI_REQUEST_COMPLETE (0)`, record wire-level errors and
+  whether any record was received before closing the pipes, and expose
+  `Reusable()`, `Detach()`, `CleanEnd()`, `GotRecord()`,
+  `WriteErrBeforeBody()`, `AppStatus()`, and `ProtocolStatus()` so callers
+  can safely pool persistent FastCGI connections without poisoning.

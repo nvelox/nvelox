@@ -81,6 +81,130 @@ func (r *Router) Match(serverName string) string {
 	return ""
 }
 
+// InspectStatus describes the outcome of non-blocking TLS ClientHello inspection.
+type InspectStatus int
+
+const (
+	InspectNeedMore InspectStatus = iota // incomplete TLS record / ClientHello, read more bytes
+	InspectMatch                         // parsed ClientHello (serverName may be "" if no SNI ext)
+	InspectNonTLS                        // first byte is not 0x16 (non-TLS protocol)
+	InspectInvalid                       // malformed TLS record/ClientHello or exceeds limit
+)
+
+// InspectClientHello inspects buffered initial bytes from a TCP connection
+// without blocking. Handles multi-record fragmented TLS ClientHello payloads
+// up to maxClientHelloRawBytes (16384 + 512). data is never mutated or retained.
+func InspectClientHello(data []byte) (serverName string, status InspectStatus) {
+	if len(data) == 0 {
+		return "", InspectNeedMore
+	}
+	if data[0] != 0x16 {
+		return "", InspectNonTLS
+	}
+	if len(data) >= 2 && data[1] != 0x03 {
+		return "", InspectNonTLS
+	}
+
+	var handshake []byte
+	expectedHSLen := -1
+	off := 0
+
+	for {
+		if off+5 > maxClientHelloRawBytes {
+			return "", InspectInvalid
+		}
+		if off+5 > len(data) {
+			if off > 0 && off < len(data) {
+				if data[off] != 0x16 {
+					return "", InspectInvalid
+				}
+				if off+1 < len(data) && data[off+1] != 0x03 {
+					return "", InspectInvalid
+				}
+			}
+			return "", InspectNeedMore
+		}
+		if data[off] != 0x16 || data[off+1] != 0x03 {
+			return "", InspectInvalid
+		}
+		recordLen := int(data[off+3])<<8 | int(data[off+4])
+		if recordLen == 0 || recordLen > maxTLSRecordPayload {
+			return "", InspectInvalid
+		}
+		recEnd := off + 5 + recordLen
+		if recEnd > maxClientHelloRawBytes {
+			return "", InspectInvalid
+		}
+		if recEnd > len(data) {
+			if off == 0 && len(data) > 5 {
+				if data[5] != 0x01 {
+					return "", InspectInvalid
+				}
+				if recordLen >= 4 && len(data) >= 9 {
+					hsLen := int(data[6])<<16 | int(data[7])<<8 | int(data[8])
+					if hsLen > maxTLSRecordPayload {
+						return "", InspectInvalid
+					}
+				}
+			}
+			return "", InspectNeedMore
+		}
+
+		payload := data[off+5 : recEnd]
+		firstRecord := off == 0
+		off = recEnd
+
+		// Fast path: complete ClientHello in a single TLS record (zero-copy).
+		if firstRecord && len(payload) >= 4 {
+			if payload[0] != 0x01 {
+				return "", InspectInvalid
+			}
+			hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
+			if hsLen > maxTLSRecordPayload {
+				return "", InspectInvalid
+			}
+			if len(payload) >= 4+hsLen {
+				sni, ok := parseClientHelloSNI(payload)
+				if !ok {
+					return "", InspectInvalid
+				}
+				return sni, InspectMatch
+			}
+			expectedHSLen = hsLen
+			handshake = make([]byte, len(payload), 4+hsLen)
+			copy(handshake, payload)
+			continue
+		}
+
+		// Multi-record path: copy into an owned slice so data is never mutated.
+		handshake = append(handshake, payload...)
+		if expectedHSLen < 0 {
+			if len(handshake) < 4 {
+				if len(handshake) >= 1 && handshake[0] != 0x01 {
+					return "", InspectInvalid
+				}
+				continue
+			}
+			if handshake[0] != 0x01 {
+				return "", InspectInvalid
+			}
+			expectedHSLen = int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+			if expectedHSLen > maxTLSRecordPayload {
+				return "", InspectInvalid
+			}
+		}
+		if len(handshake) >= 4+expectedHSLen {
+			break
+		}
+	}
+
+	sni, ok := parseClientHelloSNI(handshake)
+	if !ok {
+		return "", InspectInvalid
+	}
+	return sni, InspectMatch
+}
+
 // ParseClientHello reads a complete TLS ClientHello record (handling TCP
 // fragmentation and multi-record handshake payloads up to 16 KiB) and extracts
 // the SNI. Returns the server name and the exact raw bytes read (to be replayed
@@ -158,22 +282,24 @@ func extractSNI(data []byte) string {
 }
 
 func extractSNIFromHandshake(handshake []byte) string {
-	if len(handshake) < 4 {
-		return ""
-	}
-	if handshake[0] != 0x01 { // client hello
-		return ""
+	sni, _ := parseClientHelloSNI(handshake)
+	return sni
+}
+
+func parseClientHelloSNI(handshake []byte) (string, bool) {
+	if len(handshake) < 4 || handshake[0] != 0x01 { // client hello
+		return "", false
 	}
 
 	hsLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
 	if len(handshake) < 4+hsLen {
-		return ""
+		return "", false
 	}
 	hello := handshake[4 : 4+hsLen]
 
 	// Skip: version(2) + random(32) + session_id_len(1) + session_id
 	if len(hello) < 35 {
-		return ""
+		return "", false
 	}
 	pos := 34
 	sessIDLen := int(hello[pos])
@@ -181,61 +307,75 @@ func extractSNIFromHandshake(handshake []byte) string {
 
 	// Skip cipher suites
 	if pos+2 > len(hello) {
-		return ""
+		return "", false
 	}
 	csLen := int(hello[pos])<<8 | int(hello[pos+1])
 	pos += 2 + csLen
 
 	// Skip compression methods
 	if pos+1 > len(hello) {
-		return ""
+		return "", false
 	}
 	cmLen := int(hello[pos])
 	pos += 1 + cmLen
+	if pos > len(hello) {
+		return "", false
+	}
+
+	// Valid ClientHello without extensions (no SNI).
+	if pos == len(hello) {
+		return "", true
+	}
 
 	// Extensions
 	if pos+2 > len(hello) {
-		return ""
+		return "", false
 	}
 	extLen := int(hello[pos])<<8 | int(hello[pos+1])
 	pos += 2
 
 	extEnd := pos + extLen
 	if extEnd > len(hello) {
-		extEnd = len(hello)
+		return "", false
 	}
 
-	for pos+4 <= extEnd {
+	for pos < extEnd {
+		if pos+4 > extEnd {
+			return "", false
+		}
 		extType := int(hello[pos])<<8 | int(hello[pos+1])
 		extDataLen := int(hello[pos+2])<<8 | int(hello[pos+3])
 		pos += 4
 
 		if pos+extDataLen > extEnd {
-			break
+			return "", false
 		}
 		extDataEnd := pos + extDataLen
 
 		if extType == 0 { // SNI extension
 			if pos+2 > extDataEnd {
-				break
+				return "", false
 			}
 			sniListLen := int(hello[pos])<<8 | int(hello[pos+1])
 			sniPos := pos + 2
 			sniEnd := sniPos + sniListLen
 			if sniEnd > extDataEnd {
-				sniEnd = extDataEnd
+				return "", false
 			}
 
-			for sniPos+3 <= sniEnd {
+			for sniPos < sniEnd {
+				if sniPos+3 > sniEnd {
+					return "", false
+				}
 				nameType := hello[sniPos]
 				nameLen := int(hello[sniPos+1])<<8 | int(hello[sniPos+2])
 				sniPos += 3
 
 				if sniPos+nameLen > sniEnd {
-					break
+					return "", false
 				}
 				if nameType == 0 { // hostname
-					return string(hello[sniPos : sniPos+nameLen])
+					return string(hello[sniPos : sniPos+nameLen]), true
 				}
 				sniPos += nameLen
 			}
@@ -244,7 +384,7 @@ func extractSNIFromHandshake(handshake []byte) string {
 		pos = extDataEnd
 	}
 
-	return ""
+	return "", true
 }
 
 func closeWrite(c net.Conn) {

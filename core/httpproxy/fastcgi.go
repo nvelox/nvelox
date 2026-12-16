@@ -37,10 +37,20 @@ import (
 // serveError writes the error responses nvelox generates itself; nil uses
 // the built-in error pages.
 func ServeFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, serveError func(http.ResponseWriter, int)) {
-	serveFastCGI(w, r, cfg, nil, peerHost(r.RemoteAddr), serveError)
+	serveFastCGIWithPool(w, r, cfg, nil, peerHost(r.RemoteAddr), serveError, defaultFCGIPool)
 }
 
 func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, splitRe *regexp.Regexp, clientIP string, serveError func(http.ResponseWriter, int)) {
+	serveFastCGIWithPool(w, r, cfg, splitRe, clientIP, serveError, defaultFCGIPool)
+}
+
+// serveFastCGI dispatches a FastCGI request using the HTTPServer's own
+// persistent connection pool (closed by closeFCGIPool on server shutdown).
+func (s *HTTPServer) serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, splitRe *regexp.Regexp, clientIP string, serveError func(http.ResponseWriter, int)) {
+	serveFastCGIWithPool(w, r, cfg, splitRe, clientIP, serveError, fcgiPoolFor(s))
+}
+
+func serveFastCGIWithPool(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConfig, splitRe *regexp.Regexp, clientIP string, serveError func(http.ResponseWriter, int), pool *fcgiConnPool) {
 	if serveError == nil {
 		serveError = builtinErrorPage
 	}
@@ -112,31 +122,6 @@ func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		return
 	}
 
-	// Use gofast to handle the request. The dial is bounded by the connect
-	// timeout (the route's, else the listener's, else 10s) and ends when the
-	// client goes away; the connection is kept for the response-head timer.
-	var upstream net.Conn
-	connectTimeout := cfg.Timeouts.ParseConnect()
-	sendTimeout := cfg.Timeouts.ResolveSend(defaultFastCGISend)
-	var fw *fcgiResponseWriter
-	clientFactory := gofast.SimpleClientFactory(func() (net.Conn, error) {
-		c, err := fcgiDial(r.Context(), network, address, connectTimeout)
-		upstream = c
-		if err != nil || sendTimeout <= 0 {
-			return c, err
-		}
-		// The upstream may go sendTimeout without taking any of the
-		// request; past it the exchange ends (a 504 when it had not begun
-		// to answer).
-		return &fcgiSendConn{Conn: c, limit: sendTimeout, stalled: func() {
-			if fw.headTimeout() {
-				logging.Warn("[FCGI] %s %s: the upstream took nothing of the request body for %v, answering 504",
-					logging.SanitizeLogField(r.Method), logging.SanitizeLogField(r.URL.Path), sendTimeout)
-				c.Close()
-			}
-		}}, nil
-	})
-
 	// Build a session handler chain
 	chain := gofast.Chain(
 		gofast.BasicParamsMap,
@@ -178,19 +163,87 @@ func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		logging.SanitizeLogField(r.Method), logging.SanitizeLogField(r.URL.Path),
 		network, address, logging.SanitizeLogField(scriptFilename))
 
-	// The exchange, without gofast's own handler (gofast.NewHandler): that
-	// one keeps all of the upstream's stderr in memory until the response
-	// ends, then writes it to the standard logger as it came, where a
-	// newline in it (a PHP warning quoting a request) starts a log line of
-	// the upstream's making.
-	client, err := clientFactory()
+	// Track body reads when keepalive pooling is active so a stale reused
+	// connection that fails before reading any body byte can be retried once
+	// on a fresh dial without closing or losing the unread request body.
+	var body *bodyTracker
+	if cfg.Keepalive > 0 && pool != nil {
+		body = trackBody(r, true)
+		defer body.release()
+	}
+
+	if serveFastCGIAttempt(w, r, cfg, network, address, serveError, chain, pool, body, true) == fcgiAttemptStaleRetry {
+		serveFastCGIAttempt(w, r, cfg, network, address, serveError, chain, pool, body, false)
+	}
+}
+
+type fcgiAttemptResult int
+
+const (
+	fcgiAttemptDone fcgiAttemptResult = iota
+	fcgiAttemptStaleRetry
+)
+
+func serveFastCGIAttempt(
+	w http.ResponseWriter,
+	r *http.Request,
+	cfg config.FastCGIConfig,
+	network, address string,
+	serveError func(http.ResponseWriter, int),
+	chain gofast.Middleware,
+	pool *fcgiConnPool,
+	body *bodyTracker,
+	allowPool bool,
+) fcgiAttemptResult {
+	// Acquire a pooled connection when keepalive is enabled (first attempt),
+	// otherwise dial a fresh connection bounded by the connect timeout.
+	connectTimeout := cfg.Timeouts.ParseConnect()
+	sendTimeout := cfg.Timeouts.ResolveSend(defaultFastCGISend)
+	idleTimeout := cfg.ResolveKeepaliveTimeout()
+	keepalive := cfg.Keepalive > 0 && pool != nil
+
+	var (
+		upstream net.Conn
+		reused   bool
+		err      error
+	)
+	if allowPool && keepalive {
+		upstream, reused, err = pool.Get(r.Context(), network, address, connectTimeout, idleTimeout)
+	} else {
+		upstream, err = fcgiDial(r.Context(), network, address, connectTimeout)
+	}
 	if err != nil {
 		logging.Error("[FCGI] %s %s: %s:%s: %v", logging.SanitizeLogField(r.Method),
 			logging.SanitizeLogField(r.URL.Path), network, address, err)
 		serveError(w, http.StatusBadGateway)
-		return
+		return fcgiAttemptDone
 	}
+
+	fw := &fcgiResponseWriter{ResponseWriter: w, base: w.Header().Clone(), serveError: serveError}
+	connForClient := upstream
+	if sendTimeout > 0 {
+		// The upstream may go sendTimeout without taking any of the
+		// request; past it the exchange ends (a 504 when it had not begun
+		// to answer).
+		connForClient = &fcgiSendConn{Conn: upstream, limit: sendTimeout, stalled: func() {
+			if fw.headTimeout() {
+				logging.Warn("[FCGI] %s %s: the upstream took nothing of the request body for %v, answering 504",
+					logging.SanitizeLogField(r.Method), logging.SanitizeLogField(r.URL.Path), sendTimeout)
+				upstream.Close()
+			}
+		}}
+	}
+
+	var client *gofast.SimpleClient
+	if keepalive {
+		client = gofast.NewKeepConnClient(connForClient)
+	} else {
+		client = gofast.NewClient(connForClient)
+	}
+	// Close upstream on every exit path unless Detach() succeeds right before
+	// returning the verified-clean raw net.Conn to the pool below.
 	defer client.Close()
+
 	// The exchange lasts no longer than the client's request: when that
 	// ends (the client went away, the server is shutting down), the
 	// upstream's connection is closed, which ends the exchange whatever the
@@ -198,8 +251,18 @@ func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 	// request, its goroutines and both connections until it closes itself.
 	stopWithRequest := context.AfterFunc(r.Context(), func() { upstream.Close() })
 	defer stopWithRequest()
-	fw = &fcgiResponseWriter{ResponseWriter: w, base: w.Header().Clone(), serveError: serveError}
+
+	// The exchange, without gofast's own handler (gofast.NewHandler): that
+	// one keeps all of the upstream's stderr in memory until the response
+	// ends, then writes it to the standard logger as it came, where a
+	// newline in it (a PHP warning quoting a request) starts a log line of
+	// the upstream's making.
 	req := gofast.NewRequest(r)
+	if keepalive {
+		req.KeepConn = true
+	}
+
+	var timer atomic.Pointer[time.Timer]
 	var onBodySent func()
 	if d := cfg.Timeouts.ResolveResponseHeader(defaultBackendResponseHeader); d > 0 {
 		// The upstream gets d to start answering once it has the request,
@@ -207,7 +270,6 @@ func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 		// has been read to its end (at once without one), and the response
 		// head stops it. When it fires first, the upstream's connection is
 		// closed, which ends the exchange, and the client gets a 504.
-		var timer atomic.Pointer[time.Timer]
 		onBodySent = func() {
 			timer.Store(time.AfterFunc(d, func() {
 				if fw.headTimeout() {
@@ -237,19 +299,362 @@ func serveFastCGI(w http.ResponseWriter, r *http.Request, cfg config.FastCGIConf
 			},
 		}
 	}
+
 	resp, err := chain(gofast.BasicSession)(client, req)
 	if err != nil {
 		logging.Error("[FCGI] %s %s: %s:%s: %v", logging.SanitizeLogField(r.Method),
 			logging.SanitizeLogField(r.URL.Path), network, address, err)
 		serveError(w, http.StatusInternalServerError)
+		return fcgiAttemptDone
+	}
+	if reused {
+		fw.staleCheck = func() bool {
+			return !resp.GotRecord() && !body.touched() && r.Context().Err() == nil
+		}
+	}
+
+	writeErr := resp.WriteTo(fw, fcgiStderr{r})
+	if fw.staleRetry {
+		logging.Debug("[FCGI] %s %s: stale pooled connection to %s:%s, retrying with fresh dial",
+			logging.SanitizeLogField(r.Method), logging.SanitizeLogField(r.URL.Path), network, address)
+		return fcgiAttemptStaleRetry
+	}
+	if writeErr != nil {
+		var mbe *http.MaxBytesError
+		if !errors.As(writeErr, &mbe) {
+			logging.Warn("[FCGI] %s %s: %s", logging.SanitizeLogField(r.Method),
+				logging.SanitizeLogField(r.URL.Path), logging.SanitizeLogField(writeErr.Error()))
+		}
+	}
+
+	// Unregister the request-cancel hook and stop the response-header timer
+	// BEFORE deciding whether to pool upstream. If stopWithRequest returns
+	// false, the cancel callback has already started and may close upstream.
+	stopped := stopWithRequest()
+	if t := timer.Load(); t != nil {
+		t.Stop()
+	}
+
+	// Zero-poisoning guarantee: only return the raw net.Conn to the pool when
+	// keepalive is enabled, the FastCGI wire exchange completed cleanly with
+	// FCGI_END_REQUEST (protocolStatus == 0), response parsing and client write
+	// succeeded without replacement/timeout/cancel, and Detach() succeeded.
+	if keepalive &&
+		stopped &&
+		r.Context().Err() == nil &&
+		writeErr == nil &&
+		!fw.discard &&
+		fw.head.Load() == headCame &&
+		client.Reusable() &&
+		client.Detach() {
+		pool.Put(network, address, upstream, cfg.Keepalive, idleTimeout)
+	}
+	return fcgiAttemptDone
+}
+
+// fcgiPoolKey identifies a FastCGI upstream endpoint in fcgiConnPool.
+type fcgiPoolKey struct {
+	network string
+	addr    string
+}
+
+type fcgiIdleConn struct {
+	conn      net.Conn
+	idleSince time.Time
+	expiresAt time.Time
+}
+
+// fcgiConnPool is a bounded LIFO persistent connection pool for FastCGI
+// upstreams, keyed by (network, addr). Expired connections are evicted both
+// lazily on Get/Put and proactively by a single shared timer whenever idle
+// entries exist.
+type fcgiConnPool struct {
+	mu        sync.Mutex
+	closed    bool
+	idle      map[fcgiPoolKey][]fcgiIdleConn
+	reapTimer *time.Timer
+	nextReap  time.Time
+	reapGen   uint64
+}
+
+func newFCGIConnPool() *fcgiConnPool {
+	return &fcgiConnPool{
+		idle: make(map[fcgiPoolKey][]fcgiIdleConn),
+	}
+}
+
+func (p *fcgiConnPool) isExpired(e fcgiIdleConn, now time.Time, idleTimeout time.Duration) bool {
+	if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+		return true
+	}
+	if idleTimeout > 0 && now.Sub(e.idleSince) >= idleTimeout {
+		return true
+	}
+	return false
+}
+
+// Get pops the most recently used non-expired idle connection for (network, addr)
+// or dials a fresh connection when none is available.
+func (p *fcgiConnPool) Get(ctx context.Context, network, addr string, connectTimeout, idleTimeout time.Duration) (net.Conn, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	key := fcgiPoolKey{network: network, addr: addr}
+	now := time.Now()
+	var expired []net.Conn
+	var reused net.Conn
+
+	p.mu.Lock()
+	if !p.closed {
+		list := p.idle[key]
+		for len(list) > 0 {
+			// Pop LIFO to reuse the freshest connection first.
+			n := len(list) - 1
+			entry := list[n]
+			list[n] = fcgiIdleConn{}
+			list = list[:n]
+			if p.isExpired(entry, now, idleTimeout) {
+				expired = append(expired, entry.conn)
+				continue
+			}
+			reused = entry.conn
+			break
+		}
+		if len(list) == 0 {
+			delete(p.idle, key)
+			if len(p.idle) == 0 && p.reapTimer != nil {
+				p.reapTimer.Stop()
+				p.reapTimer = nil
+				p.nextReap = time.Time{}
+				p.reapGen++
+			}
+		} else {
+			p.idle[key] = list
+		}
+	}
+	p.mu.Unlock()
+
+	for _, c := range expired {
+		_ = c.Close()
+	}
+	if reused != nil {
+		return reused, true, nil
+	}
+
+	c, err := fcgiDial(ctx, network, addr, connectTimeout)
+	if err != nil {
+		return nil, false, err
+	}
+	return c, false, nil
+}
+
+// Put clears deadlines on conn and stores it in the pool for (network, addr),
+// evicting the oldest idle entries if at maxIdle. If the pool is closed,
+// maxIdle <= 0, or clearing deadlines fails, conn is closed immediately.
+func (p *fcgiConnPool) Put(network, addr string, conn net.Conn, maxIdle int, idleTimeout time.Duration) {
+	if conn == nil {
 		return
 	}
-	if err := resp.WriteTo(fw, fcgiStderr{r}); err != nil {
-		var mbe *http.MaxBytesError
-		if !errors.As(err, &mbe) {
-			logging.Warn("[FCGI] %s %s: %s", logging.SanitizeLogField(r.Method),
-				logging.SanitizeLogField(r.URL.Path), logging.SanitizeLogField(err.Error()))
+	if maxIdle <= 0 {
+		_ = conn.Close()
+		return
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	key := fcgiPoolKey{network: network, addr: addr}
+	now := time.Now()
+	var expiresAt time.Time
+	if idleTimeout > 0 {
+		expiresAt = now.Add(idleTimeout)
+	}
+	var toClose []net.Conn
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+
+	list := p.idle[key]
+	if len(list) > 0 {
+		kept := list[:0]
+		for _, e := range list {
+			if p.isExpired(e, now, idleTimeout) {
+				toClose = append(toClose, e.conn)
+			} else {
+				kept = append(kept, e)
+			}
 		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = fcgiIdleConn{}
+		}
+		list = kept
+	}
+
+	// Keep the freshest connections up to maxIdle by evicting oldest from front.
+	if len(list) >= maxIdle {
+		evict := len(list) - maxIdle + 1
+		for i := 0; i < evict; i++ {
+			toClose = append(toClose, list[i].conn)
+			list[i] = fcgiIdleConn{}
+		}
+		copy(list, list[evict:])
+		for i := len(list) - evict; i < len(list); i++ {
+			list[i] = fcgiIdleConn{}
+		}
+		list = list[:len(list)-evict]
+	}
+
+	list = append(list, fcgiIdleConn{
+		conn:      conn,
+		idleSince: now,
+		expiresAt: expiresAt,
+	})
+	p.idle[key] = list
+
+	if !expiresAt.IsZero() && (p.reapTimer == nil || expiresAt.Before(p.nextReap)) {
+		p.armReaperLocked(now, expiresAt)
+	}
+	p.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+func (p *fcgiConnPool) armReaperLocked(now, target time.Time) {
+	if p.reapTimer != nil {
+		p.reapTimer.Stop()
+	}
+	p.reapGen++
+	gen := p.reapGen
+	p.nextReap = target
+	delay := target.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	p.reapTimer = time.AfterFunc(delay, func() {
+		p.reapExpired(gen)
+	})
+}
+
+func (p *fcgiConnPool) reapExpired(gen uint64) {
+	now := time.Now()
+	var expired []net.Conn
+
+	p.mu.Lock()
+	if p.closed || gen != p.reapGen {
+		p.mu.Unlock()
+		return
+	}
+	var earliest time.Time
+	for key, list := range p.idle {
+		kept := list[:0]
+		for _, e := range list {
+			if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+				expired = append(expired, e.conn)
+			} else {
+				kept = append(kept, e)
+				if !e.expiresAt.IsZero() && (earliest.IsZero() || e.expiresAt.Before(earliest)) {
+					earliest = e.expiresAt
+				}
+			}
+		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = fcgiIdleConn{}
+		}
+		if len(kept) == 0 {
+			delete(p.idle, key)
+		} else {
+			p.idle[key] = kept
+		}
+	}
+	if !earliest.IsZero() {
+		p.armReaperLocked(now, earliest)
+	} else {
+		p.reapTimer = nil
+		p.nextReap = time.Time{}
+	}
+	p.mu.Unlock()
+
+	for _, c := range expired {
+		_ = c.Close()
+	}
+}
+
+// Close closes every idle pooled connection and stops the idle reaper.
+// Subsequent Put calls close their connections immediately.
+func (p *fcgiConnPool) Close() {
+	var all []net.Conn
+
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		if p.reapTimer != nil {
+			p.reapTimer.Stop()
+			p.reapTimer = nil
+		}
+		p.nextReap = time.Time{}
+		p.reapGen++
+		for key, list := range p.idle {
+			for _, e := range list {
+				all = append(all, e.conn)
+			}
+			delete(p.idle, key)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, c := range all {
+		_ = c.Close()
+	}
+}
+
+// IdleCount returns the current number of idle pooled connections for (network, addr).
+func (p *fcgiConnPool) IdleCount(network, addr string) int {
+	key := fcgiPoolKey{network: network, addr: addr}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.idle[key])
+}
+
+var (
+	defaultFCGIPool = newFCGIConnPool()
+	fcgiServerPools sync.Map // *HTTPServer -> *fcgiConnPool
+)
+
+// fcgiPoolFor returns the FastCGI persistent connection pool associated with s,
+// creating one lazily on first use. When s is nil, the package-level default
+// pool is returned.
+func fcgiPoolFor(s *HTTPServer) *fcgiConnPool {
+	if s == nil {
+		return defaultFCGIPool
+	}
+	if v, ok := fcgiServerPools.Load(s); ok {
+		return v.(*fcgiConnPool)
+	}
+	p := newFCGIConnPool()
+	actual, loaded := fcgiServerPools.LoadOrStore(s, p)
+	if loaded {
+		p.Close()
+		return actual.(*fcgiConnPool)
+	}
+	return p
+}
+
+// closeFCGIPool removes and closes the FastCGI persistent connection pool
+// associated with s. Safe to call multiple times or when s has no pool.
+func closeFCGIPool(s *HTTPServer) {
+	if s == nil {
+		return
+	}
+	if v, ok := fcgiServerPools.LoadAndDelete(s); ok {
+		v.(*fcgiConnPool).Close()
 	}
 }
 
@@ -358,7 +763,9 @@ type fcgiResponseWriter struct {
 	serveError  func(http.ResponseWriter, int)
 	wroteHeader bool
 	discard     bool         // the upstream response was replaced by nvelox's answer
-	head        atomic.Int32 // the response head against its timer: headWaiting, headCame or headTimedOut
+	staleRetry  bool         // reused pooled connection died before upstream sent any record
+	staleCheck  func() bool  // reports whether a synthetic 500 is a retryable stale-conn failure
+	head        atomic.Int32 // the response head against its timer: headWaiting, headCame, headTimedOut, headTooLarge or headStaleRetry
 }
 
 const (
@@ -366,6 +773,7 @@ const (
 	headCame
 	headTimedOut
 	headTooLarge
+	headStaleRetry
 )
 
 // headTimeout is called by the response-head timer: it reports whether the
@@ -386,6 +794,13 @@ func (f *fcgiResponseWriter) WriteHeader(code int) {
 		return
 	}
 	f.wroteHeader = true
+	if code == http.StatusInternalServerError && f.staleCheck != nil && f.staleCheck() {
+		if f.head.CompareAndSwap(headWaiting, headStaleRetry) {
+			f.staleRetry = true
+			f.discard = true
+			return
+		}
+	}
 	if !f.head.CompareAndSwap(headWaiting, headCame) {
 		if f.head.Load() == headTooLarge {
 			f.replace(http.StatusRequestEntityTooLarge)

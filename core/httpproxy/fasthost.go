@@ -18,8 +18,12 @@ import (
 	"nvelox/core/httpproxy/errorhtml"
 	"nvelox/core/logging"
 	"nvelox/core/metrics"
+	"nvelox/lb"
 	"nvelox/proxy"
 )
+
+// Compile-time check that *lb.ConsistentHash directly satisfies web.KeyedBalancer.
+var _ web.KeyedBalancer = (*lb.ConsistentHash)(nil)
 
 // The event loops log where nvelox logs, write its access log, take the
 // canonical form of a path from the function the access rules use, and
@@ -80,6 +84,7 @@ func (g *BindGroup) newFast(ln net.Listener, readHeader, idle time.Duration) err
 		ReadHeaderTimeout: readHeader,
 		IdleTimeout:       idle,
 		TLS:               g.tlsBase,
+		H2C:               g.anyH2C(),
 		Slow:              g.httpServer,
 		Host:              fastHost{g},
 		Relays:            fastHost{g},
@@ -333,7 +338,132 @@ func (s *HTTPServer) buildFastSite() *web.Site {
 	for name := range s.Balancers {
 		fs.Backends[name] = s.fastBackend(name)
 	}
+	if s.getCache() != nil || (s.Listener != nil && s.Listener.Cache.Enabled) {
+		hasRespAdd := s.hasAnyResponseAdd()
+		fs.CacheLookup = func(r *web.Request) (web.CacheHit, web.CacheAction) {
+			cache := s.getCache()
+			if cache == nil {
+				return web.CacheHit{}, web.CachePass
+			}
+			if !cache.ShouldCache(r.Method) {
+				return web.CacheHit{}, web.CachePass
+			}
+			statusHeader := cache.Config().StatusHeader
+			if fastShouldSkipCache(r) {
+				if statusHeader {
+					return web.CacheHit{}, web.CacheMissHandOff
+				}
+				return web.CacheHit{}, web.CachePass
+			}
+			if hasRespAdd {
+				return web.CacheHit{}, web.CacheMissHandOff
+			}
+			rawPath, query, _ := strings.Cut(r.RawTarget, "?")
+			if !strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, "/.") || strings.Contains(rawPath, "//") {
+				return web.CacheHit{}, web.CacheMissHandOff
+			}
+			key := CacheKeyForRequest(r.Method, r.Host, rawPath, query, r.Get("Accept-Encoding"), s.cacheAlgs())
+			if len(key) > maxCacheKeyLen {
+				return web.CacheHit{}, web.CachePass
+			}
+			entry, state := cache.Lookup(key)
+			if state != CacheHitFresh || entry == nil {
+				return web.CacheHit{}, web.CacheMissHandOff
+			}
+			return buildFastCacheHit(entry, statusHeader), web.CacheHitServe
+		}
+	}
 	return fs
+}
+
+// parseHashKey parses a backend's consistent_hash hash_key specification into
+// the web.HashKeyKind and attribute name used by both the ngx event loops and
+// net/http proxy path.
+func parseHashKey(spec string) (web.HashKeyKind, string) {
+	spec = strings.TrimSpace(spec)
+	switch spec {
+	case "", "client_ip":
+		return web.HashKeyClientIP, ""
+	case "uri":
+		return web.HashKeyURI, ""
+	case "path":
+		return web.HashKeyPath, ""
+	}
+	if prefix, name, ok := strings.Cut(spec, ":"); ok {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			switch strings.ToLower(strings.TrimSpace(prefix)) {
+			case "header":
+				return web.HashKeyHeader, name
+			case "cookie":
+				return web.HashKeyCookie, name
+			case "query":
+				return web.HashKeyQuery, name
+			}
+		}
+	}
+	return web.HashKeyClientIP, ""
+}
+
+func (s *HTTPServer) hasAnyResponseAdd() bool {
+	if s.Listener != nil && len(s.Listener.Headers.ResponseAdd) > 0 {
+		return true
+	}
+	if s.router != nil {
+		for i := range s.router.routes {
+			if len(s.router.routes[i].headers.ResponseAdd) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fastShouldSkipCache(r *web.Request) bool {
+	if r.Get("Authorization") != "" || r.Get("Cookie") != "" {
+		return true
+	}
+	for _, h := range conditionalRequestHeaders {
+		if r.Get(h) != "" {
+			return true
+		}
+	}
+	if cc := r.Get("Cache-Control"); cc != "" {
+		if hasCacheControlDirective(http.Header{"Cache-Control": {cc}}, "no-cache", "no-store") {
+			return true
+		}
+	}
+	return false
+}
+
+func buildFastCacheHit(entry *CacheEntry, statusHeader bool) web.CacheHit {
+	n := 0
+	for _, vv := range entry.Headers {
+		n += len(vv)
+	}
+	if statusHeader {
+		n++
+	}
+	if ExposeXCacheHeader {
+		n++
+	}
+	hdrs := make([]web.CacheHeader, 0, n)
+	for k, vv := range entry.Headers {
+		for _, v := range vv {
+			hdrs = append(hdrs, web.CacheHeader{Name: k, Value: v})
+		}
+	}
+	if statusHeader {
+		hdrs = append(hdrs, web.CacheHeader{Name: "X-Cache-Status", Value: "HIT"})
+	}
+	if ExposeXCacheHeader {
+		hdrs = append(hdrs, web.CacheHeader{Name: "X-Cache", Value: "HIT"})
+	}
+	return web.CacheHit{
+		Status:  entry.StatusCode,
+		Headers: hdrs,
+		Body:    entry.Body,
+	}
 }
 
 // fastBackend returns the site's backend name as the event loops use it.
@@ -350,6 +480,13 @@ func (s *HTTPServer) fastBackend(name string) *web.Backend {
 	b.ConnectTimeout, b.ResponseHeaderTimeout = backendTimeouts(s.Listener, be)
 	p := newRetryPolicy(be)
 	b.Retry = web.Retry{Attempts: p.attempts, OnConnectFailure: p.onConnectFailure, On502: p.on502, On503: p.on503}
+	if be != nil && be.Balance == "consistent_hash" {
+		b.HashKeyKind, b.HashKeyName = parseHashKey(be.HashKey)
+	}
+	// Upstream protocols other than http1 (h2, h2c, grpc, h3) run on net/http.
+	if be != nil && be.ResolvedProtocol() != "http1" {
+		b.Slow = true
+	}
 	// Sticky sessions are net/http's.
 	if _, ok := s.StickyStores[name]; ok || (be != nil && be.StickySession.Type != "") {
 		b.Slow = true
@@ -384,7 +521,7 @@ func (s *HTTPServer) fastBackend(name string) *web.Backend {
 // request from the live fields.
 func (s *HTTPServer) fastIneligible() bool {
 	l := s.Listener
-	if s.ResponseCache != nil || l == nil || l.Compression.Enabled ||
+	if l == nil || l.Compression.Enabled ||
 		l.ClientAuth != nil || (l.TLS != nil && clientAuthConfigured(l.TLS.ClientAuth)) {
 		return true
 	}

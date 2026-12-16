@@ -7,6 +7,7 @@ import (
 	"nvelox/config"
 	"nvelox/core/acl"
 	"nvelox/core/denylist"
+	"nvelox/core/sni"
 	"nvelox/core/tlsutil"
 )
 
@@ -22,6 +23,7 @@ const (
 	l4StatusRefused     = "refused"     // static ip_denylist, ip_allowlist or acl deny
 	l4StatusDenylisted  = "denylisted"  // dynamic denylist (admin API)
 	l4StatusRateLimited = "ratelimited" // a limit: listener rate, backend max_connections, UDP session caps
+	l4StatusNoRoute     = "no_route"    // no matching SNI route or backend available
 )
 
 // l4Access is a listener's static access policy, parsed once (prepare).
@@ -135,6 +137,9 @@ func (l *ListenerConfig) prepare() error {
 			return fmt.Errorf("listener %s: %v", l.Name, err)
 		}
 		l.access = a
+	}
+	if l.Protocol == "tcp" && len(l.SNIRoutes) > 0 {
+		l.sniRouter.Store(sni.NewRouter(l.SNIRoutes))
 	}
 	if l.Protocol == "udp" {
 		l.udpRefusals = &udpRefusals{}

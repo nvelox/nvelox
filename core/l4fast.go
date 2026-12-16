@@ -12,6 +12,7 @@ import (
 	"github.com/nvelox/ngx/relay"
 
 	"nvelox/core/logging"
+	"nvelox/core/sni"
 	"nvelox/lb"
 	"nvelox/proxy"
 )
@@ -34,26 +35,46 @@ func l4FastEnabled() bool { return ngx.Supported() && !l4FastOff.Load() }
 // l4FastServer is one plain L4 TCP listener that the loops serve, and the
 // host of its relay.
 type l4FastServer struct {
-	e   *Engine
-	h   *ProxyEventHandler
-	l   *ListenerConfig
-	tcp *relay.TCP
+	e            *Engine
+	h            *ProxyEventHandler
+	l            *ListenerConfig
+	tcp          *relay.TCP
+	hasInspector bool
+}
+
+// l4FastSNIServer wraps l4FastServer to implement relay.TCPInspector ONLY for
+// listeners configured with sni_routes, so plain non-SNI TCP listeners bypass
+// the inspection state completely with zero overhead.
+type l4FastSNIServer struct {
+	*l4FastServer
 }
 
 // l4FastSess is what nvelox keeps of one of the relay's sessions.
 type l4FastSess struct {
-	clientIP string
-	target   string
-	balancer lb.Balancer
-	limiter  *ConnLimiter
-	refused  string
+	clientIP    string
+	backendName string
+	target      string
+	balancer    lb.Balancer
+	limiter     *ConnLimiter
+	refused     string
 }
 
 // startL4Fast serves listener l, bound as ln, from the event loops once the
 // serve gate opens.
 func (e *Engine) startL4Fast(ln net.Listener, l *ListenerConfig, h *ProxyEventHandler) error {
 	f := &l4FastServer{e: e, h: h, l: l}
-	t, err := relay.NewTCP(relay.TCPConfig{Listener: ln, IdleTimeout: e.tcpIdleTimeout(l), Context: e.runCtx, Host: f})
+	cfg := relay.TCPConfig{
+		Listener:    ln,
+		IdleTimeout: e.tcpIdleTimeout(l),
+		Context:     e.runCtx,
+		Host:        f,
+	}
+	if l.sniRouter.Load() != nil {
+		f.hasInspector = true
+		cfg.Host = &l4FastSNIServer{l4FastServer: f}
+		cfg.InspectTimeout = l.Timeouts.ResolveReadHeader(5 * time.Second)
+	}
+	t, err := relay.NewTCP(cfg)
 	if err != nil {
 		return fmt.Errorf("TCP listener %s: %v", l.Name, err)
 	}
@@ -83,6 +104,20 @@ func (f *l4FastServer) Accepted(s *relay.TCPSession) relay.Verdict {
 	remote := &net.TCPAddr{IP: peer.Addr().AsSlice(), Port: int(peer.Port())}
 	if l.proxyTrust.trusts(remote) {
 		// A trusted relay: its PROXY header is read first (serveTCP).
+		return relay.Take
+	}
+	if l.sniRouter.Load() == nil {
+		if f.hasInspector {
+			// SNI routes were removed on reload: hand off to serveTCP so
+			// server-speaks-first protocols connect immediately.
+			return relay.Take
+		}
+		if be := e.backends().Backends[l.Backend]; be != nil && be.BackendTLS.Enabled {
+			// Upstream L4 TLS: hand off to serveTCP for the TLS handshake.
+			return relay.Take
+		}
+	} else if !f.hasInspector {
+		// SNI routes were added on reload to a plain listener: hand off to serveTCP.
 		return relay.Take
 	}
 	clientIP := peer.Addr().String()
@@ -116,8 +151,7 @@ func (f *l4FastServer) Accepted(s *relay.TCPSession) relay.Verdict {
 	return relay.Serve
 }
 
-// Taken serves a trusted relay's connection with serveTCP on its own
-// goroutine.
+// Taken serves a handed-over connection with serveTCP on its own goroutine.
 func (f *l4FastServer) Taken(c net.Conn) {
 	e := f.e
 	e.ActiveConns.Add(1)
@@ -129,32 +163,95 @@ func (f *l4FastServer) Taken(c net.Conn) {
 	}()
 }
 
+// Taken serves a handed-over connection on an SNI-inspecting listener. When
+// handed over via InspectTake, relay wraps c in a prefixedConn (not *net.TCPConn)
+// and Accepted() already charged the listener rate limiter.
+func (f *l4FastSNIServer) Taken(c net.Conn) {
+	_, rawTCP := c.(*net.TCPConn)
+	skipRateLimit := !rawTCP
+	e := f.e
+	e.ActiveConns.Add(1)
+	e.l4Conns.Store(c, &l4Client{})
+	go func() {
+		defer e.ActiveConns.Done()
+		defer e.l4Conns.Delete(c)
+		f.h.serveTCPOpts(c, f.l, skipRateLimit)
+	}()
+}
+
+// Inspect inspects buffered ClientHello bytes on the event loop to select the
+// SNI passthrough backend without spawning goroutines.
+func (f *l4FastSNIServer) Inspect(s *relay.TCPSession, data []byte) relay.InspectVerdict {
+	e, l := f.e, f.l
+	d := s.Data.(*l4FastSess)
+	router := l.sniRouter.Load()
+	if router == nil {
+		backendName := l.Backend
+		if backendName == "" {
+			d.refused = l4StatusNoRoute
+			return relay.InspectClose
+		}
+		d.backendName = backendName
+		if be := e.backends().Backends[backendName]; be != nil && be.BackendTLS.Enabled {
+			return relay.InspectTake
+		}
+		return relay.InspectReady
+	}
+	serverName, status := sni.InspectClientHello(data)
+	switch status {
+	case sni.InspectNeedMore:
+		return relay.InspectMore
+	case sni.InspectInvalid:
+		return relay.InspectClose
+	case sni.InspectMatch, sni.InspectNonTLS:
+		backendName := router.Match(serverName)
+		if backendName == "" {
+			backendName = l.Backend
+		}
+		if backendName == "" {
+			d.refused = l4StatusNoRoute
+			return relay.InspectClose
+		}
+		d.backendName = backendName
+		if be := e.backends().Backends[backendName]; be != nil && be.BackendTLS.Enabled {
+			return relay.InspectTake
+		}
+		return relay.InspectReady
+	default:
+		return relay.InspectClose
+	}
+}
+
 // Target picks the session's server.
 func (f *l4FastServer) Target(s *relay.TCPSession) (relay.TCPTarget, bool) {
 	e, l := f.e, f.l
 	d := s.Data.(*l4FastSess)
+	backendName := d.backendName
+	if backendName == "" {
+		backendName = l.Backend
+	}
 	bv := e.backends()
-	balancer, ok := bv.Balancers[l.Backend]
+	balancer, ok := bv.Balancers[backendName]
 	if !ok {
-		logging.Error("Balancer '%s' not found for listener '%s'", l.Backend, l.Name)
+		logging.Error("Balancer '%s' not found for listener '%s'", backendName, l.Name)
 		return relay.TCPTarget{}, false
 	}
-	backend := bv.Backends[l.Backend]
+	backend := bv.Backends[backendName]
 	if backend != nil && backend.BackendTLS.Enabled {
-		logging.Error("[CONN] listener %s: backend %s has backend_tls enabled, which L4 listeners do not implement — refusing %s", l.Name, l.Backend, d.clientIP)
+		logging.Error("[CONN] listener %s: backend %s has backend_tls enabled — refusing fast-path plaintext relay for %s", l.Name, backendName, d.clientIP)
 		return relay.TCPTarget{}, false
 	}
-	if cl, ok := bv.ConnLimiters[l.Backend]; ok {
+	if cl, ok := bv.ConnLimiters[backendName]; ok {
 		if !cl.Acquire() {
-			logging.Warn("[CONN] listener %s: backend %s at max_connections — refusing %s", l.Name, l.Backend, d.clientIP)
+			logging.Warn("[CONN] listener %s: backend %s at max_connections — refusing %s", l.Name, backendName, d.clientIP)
 			d.refused = l4StatusRateLimited
 			return relay.TCPTarget{}, false
 		}
 		d.limiter = cl
 	}
-	target, err := balancer.Next()
+	target, err := selectL4Server(balancer, d.clientIP)
 	if err != nil {
-		logging.Error("Balancer '%s' error: %v", l.Backend, err)
+		logging.Error("Balancer '%s' error: %v", backendName, err)
 		return relay.TCPTarget{}, false
 	}
 	d.target, d.balancer = target, balancer
@@ -213,6 +310,14 @@ func (f *l4FastServer) Connected(s *relay.TCPSession) {
 func (f *l4FastServer) Ended(s *relay.TCPSession, err error) {
 	e, l := f.e, f.l
 	d := s.Data.(*l4FastSess)
+	if errors.Is(err, relay.ErrTaken) {
+		if d.limiter != nil {
+			d.limiter.Release()
+		}
+		e.l4Conns.Delete(s)
+		e.ActiveConns.Done()
+		return
+	}
 	if s.DialFailed() {
 		logging.Error("Backend TCP dial failed: %v", err)
 	}
@@ -227,7 +332,7 @@ func (f *l4FastServer) Ended(s *relay.TCPSession, err error) {
 		peer := s.Peer()
 		logging.Info("[CONN] Closed %s (Dur: %v, Err: %v)", &net.TCPAddr{IP: peer.Addr().AsSlice(), Port: int(peer.Port())}, dur, err)
 	}
-	status := "no_route"
+	status := l4StatusNoRoute
 	switch {
 	case d.refused != "":
 		status = d.refused

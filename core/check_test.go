@@ -44,10 +44,21 @@ func TestCheck(t *testing.T) {
 		t.Fatalf("a backend_tls CA file that is not there: got %v", err)
 	}
 
-	// TLS to a backend from a tcp listener is not implemented.
+	// TLS to a backend from a tcp listener is supported; server_name "$sni"
+	// requires TLS termination, and udp listeners refuse backend_tls.
 	c = good()
 	c.Backends[0].BackendTLS = config.BackendTLSConfig{Enabled: true, Insecure: true}
-	if err := Check(c); err == nil || !strings.Contains(err.Error(), "not implemented for tcp listeners") {
-		t.Fatalf("backend_tls behind a tcp listener: got %v", err)
+	if err := Check(c); err != nil {
+		t.Fatalf("backend_tls behind a tcp listener: got %v, want nil", err)
+	}
+	c.Backends[0].BackendTLS.ServerName = "$sni"
+	if err := Check(c); err == nil || !strings.Contains(err.Error(), "$sni") {
+		t.Fatalf("backend_tls server_name=$sni without TLS termination: got %v", err)
+	}
+	c = good()
+	c.Listeners[0].Protocol = "udp"
+	c.Backends[0].BackendTLS = config.BackendTLSConfig{Enabled: true, Insecure: true}
+	if err := Check(c); err == nil || !strings.Contains(err.Error(), "not implemented for udp listeners") {
+		t.Fatalf("backend_tls behind a udp listener: got %v", err)
 	}
 }

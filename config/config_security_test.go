@@ -82,8 +82,6 @@ func TestValidation_UnimplementedKeysRejected(t *testing.T) {
 		l    Listener
 		key  string
 	}{
-		{"sni_routes", Listener{Name: "l", Bind: ":443", Protocol: "tcp", Backend: "be",
-			SNIRoutes: []SNIRoute{{ServerName: "a.example.com", Backend: "be"}}}, "sni_routes"},
 		{"throttle read_rate", Listener{Name: "l", Bind: ":80", Protocol: "tcp", Backend: "be",
 			Throttle: ThrottleConfig{ReadRate: "1MB/s"}}, "throttle"},
 		{"throttle write_rate", Listener{Name: "l", Bind: ":80", Protocol: "http", Backend: "be",
@@ -183,19 +181,18 @@ func TestLoad_UnimplementedKeysRejected(t *testing.T) {
 	os.WriteFile(p, []byte(`
 version: "2"
 listeners:
-  - name: passthrough
+  - name: limited
     bind: ":8443"
     protocol: tcp
     backend: be
-    sni_routes:
-      - server_name: "api.example.com"
-        backend: be
+    throttle:
+      read_rate: "1MB/s"
 backends:
   - name: be
     servers: ["10.0.0.1:443"]
 `), 0o600)
 	_, err := Load(p)
-	wantErr(t, err, "listener passthrough", "sni_routes", "not implemented")
+	wantErr(t, err, "listener limited", "throttle", "not implemented")
 }
 
 func TestValidation_L4ListenerRequiresBackend(t *testing.T) {
@@ -389,18 +386,27 @@ func TestValidation_BackendTLS(t *testing.T) {
 	}
 }
 
-// backend_tls is implemented on the HTTP path only: a tcp/udp listener on a
-// backend_tls backend would forward plaintext, so the pairing is refused.
+// backend_tls is supported on http, https, and tcp listeners; a udp listener
+// on a backend_tls backend is still refused.
 func TestValidation_BackendTLSOnL4ListenerRejected(t *testing.T) {
-	for _, proto := range []string{"tcp", "udp"} {
-		cfg := &Config{
-			Version: "2",
-			Backends: []Backend{
-				{Name: "tlsbe", Servers: []string{"10.0.0.1:443"}, BackendTLS: BackendTLSConfig{Enabled: true}},
-			},
-			Listeners: []Listener{{Name: "l4", Bind: ":9000", Protocol: proto, Backend: "tlsbe"}},
-		}
-		wantErr(t, validate(cfg), "listener l4", "backend_tls", "not implemented for "+proto)
+	udpCfg := &Config{
+		Version: "2",
+		Backends: []Backend{
+			{Name: "tlsbe", Servers: []string{"10.0.0.1:443"}, BackendTLS: BackendTLSConfig{Enabled: true}},
+		},
+		Listeners: []Listener{{Name: "l4", Bind: ":9000", Protocol: "udp", Backend: "tlsbe"}},
+	}
+	wantErr(t, validate(udpCfg), "listener l4", "backend_tls", "not implemented for udp")
+
+	tcpCfg := &Config{
+		Version: "2",
+		Backends: []Backend{
+			{Name: "tlsbe", Servers: []string{"10.0.0.1:443"}, BackendTLS: BackendTLSConfig{Enabled: true}},
+		},
+		Listeners: []Listener{{Name: "l4", Bind: ":9000", Protocol: "tcp", Backend: "tlsbe"}},
+	}
+	if err := validate(tcpCfg); err != nil {
+		t.Fatalf("tcp listener with backend_tls should be allowed, got: %v", err)
 	}
 }
 

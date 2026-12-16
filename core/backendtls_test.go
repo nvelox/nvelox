@@ -42,20 +42,30 @@ func TestBackendTLS_BrokenConfigFailsStart(t *testing.T) {
 	}
 }
 
-// An L4 listener on a working backend_tls backend is refused too: backend_tls
-// is implemented on the HTTP path only.
+// A UDP listener on a working backend_tls backend is refused (backend_tls is
+// implemented for http, https, and tcp listeners only), and a plain TCP
+// listener without TLS termination refuses backend_tls server_name: "$sni".
 func TestBackendTLS_L4ListenerOnTLSBackendFailsStart(t *testing.T) {
-	cfg := &config.Config{Version: "2", Backends: []config.Backend{{Name: "secure", Servers: []string{"127.0.0.1:1"},
+	udpCfg := &config.Config{Version: "2", Backends: []config.Backend{{Name: "secure", Servers: []string{"127.0.0.1:1"},
 		BackendTLS: config.BackendTLSConfig{Enabled: true, Insecure: true}}}}
-	for _, proto := range []string{"tcp", "udp"} {
-		e := NewEngine(cfg)
-		e.Listeners = []*ListenerConfig{{Name: "l4", Addr: "127.0.0.1:0", Protocol: proto, Backend: "secure"}}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := e.Start(ctx)
-		cancel()
-		if err == nil || !strings.Contains(err.Error(), "backend_tls") {
-			t.Fatalf("%s: Start: err=%v, want a backend_tls error", proto, err)
-		}
+	e := NewEngine(udpCfg)
+	e.Listeners = []*ListenerConfig{{Name: "l4", Addr: "127.0.0.1:0", Protocol: "udp", Backend: "secure"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := e.Start(ctx)
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), "backend_tls") {
+		t.Fatalf("udp: Start: err=%v, want a backend_tls error", err)
+	}
+
+	sniCfg := &config.Config{Version: "2", Backends: []config.Backend{{Name: "secure", Servers: []string{"127.0.0.1:1"},
+		BackendTLS: config.BackendTLSConfig{Enabled: true, Insecure: true, ServerName: "$sni"}}}}
+	e2 := NewEngine(sniCfg)
+	e2.Listeners = []*ListenerConfig{{Name: "l4", Addr: "127.0.0.1:0", Protocol: "tcp", Backend: "secure"}}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	err2 := e2.Start(ctx2)
+	cancel2()
+	if err2 == nil || !strings.Contains(err2.Error(), "$sni") {
+		t.Fatalf("tcp $sni without TLS termination: Start: err=%v, want $sni error", err2)
 	}
 }
 
@@ -105,14 +115,15 @@ func TestBackendTLS_BrokenConfigFailsReloadAndKeepsRunningConfig(t *testing.T) {
 	}
 }
 
-// A backend switched to backend_tls under a running L4 listener (L4
-// listeners are not reloaded) gets no plaintext connection.
+// A backend with backend_tls enabled whose TLS config is missing in the
+// published backend view fails closed and never sends plaintext to the backend.
 func TestBackendTLS_L4PathRefusesTLSBackend(t *testing.T) {
 	echo, accepted := stTCPEchoBackend(t)
 	cfg := &config.Config{Version: "2", Backends: []config.Backend{{Name: "be", Servers: []string{echo}}}}
 	e := NewEngine(cfg)
 	e.initBackends()
 	e.Backends["be"].BackendTLS = config.BackendTLSConfig{Enabled: true, Insecure: true}
+	e.publishBackends()
 	h := NewProxyEventHandler(e)
 	l := &ListenerConfig{Name: "l4", Protocol: "tcp", Backend: "be"}
 	if err := l.prepare(); err != nil {

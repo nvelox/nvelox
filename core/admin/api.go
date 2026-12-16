@@ -93,6 +93,10 @@ func parseBind(bind string) bindInfo {
 	return b
 }
 
+// ErrListenerNotFound may be returned by a cache purger when the requested
+// listener name does not exist.
+var ErrListenerNotFound = errors.New("listener not found")
+
 // Server provides a REST API for runtime management.
 type Server struct {
 	httpServer *http.Server
@@ -103,6 +107,8 @@ type Server struct {
 	// map a reload never writes again (the engine publishes a fresh one), so
 	// reading it races nothing. It replaces balancers.
 	balancerSource func() map[string]lb.Balancer
+	purgerMu       sync.RWMutex
+	cachePurger    func(listener, prefix string, all bool) (int, error)
 	startTime      time.Time
 	apiKey         string
 	apiKeySum      [sha256.Size]byte // sha256(apiKey): compared without leaking the key length
@@ -116,10 +122,20 @@ type Server struct {
 	lastFullLog  time.Time
 }
 
+// ServerDetail describes a backend server's weight, backup role, and health.
+type ServerDetail struct {
+	Address string `json:"address"`
+	Weight  int    `json:"weight"`
+	Backup  bool   `json:"backup"`
+	Healthy bool   `json:"healthy"`
+}
+
 // BackendStatus represents a backend's status in the API response.
 type BackendStatus struct {
-	Name    string   `json:"name"`
-	Servers []string `json:"servers"`
+	Name          string         `json:"name"`
+	Balance       string         `json:"balance,omitempty"`
+	Servers       []string       `json:"servers"`
+	ServerDetails []ServerDetail `json:"server_details,omitempty"`
 }
 
 // StatsResponse is the response for GET /api/v1/stats.
@@ -151,6 +167,7 @@ func NewServer(bind string, apiKey string, balancers map[string]lb.Balancer, dyn
 	mux.HandleFunc("/api/v1/backends", s.authenticate(s.handleBackends))
 	mux.HandleFunc("/api/v1/backends/", s.authenticate(s.handleBackendAction))
 	mux.HandleFunc("/api/v1/denylist", s.authenticate(s.handleDenylist))
+	mux.HandleFunc("/api/v1/cache/purge", s.authenticate(s.handleCachePurge))
 
 	// Before routing: the peer and Host checks, then the browser cross-origin
 	// (CSRF) check, which refuses a state-changing request that a browser
@@ -417,18 +434,61 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+func balancerAlgorithm(b lb.Balancer) string {
+	switch b.(type) {
+	case *lb.RoundRobin:
+		return "roundrobin"
+	case *lb.LeastConn:
+		return "leastconn"
+	case *lb.Random:
+		return "random"
+	case *lb.P2C:
+		return "p2c"
+	case *lb.ConsistentHash:
+		return "consistent_hash"
+	default:
+		return ""
+	}
+}
+
 func (s *Server) handleBackends(w http.ResponseWriter, r *http.Request) {
 	balancers := s.currentBalancers()
 	backends := make([]BackendStatus, 0, len(balancers))
 	for name, b := range balancers {
 		var servers []string
+		var details []ServerDetail
+		var balance string
 		if b != nil {
 			servers = b.Servers()
+			balance = balancerAlgorithm(b)
+			if sb, ok := b.(lb.SpecBalancer); ok {
+				specs := sb.ServerSpecs()
+				if len(specs) > 0 {
+					details = make([]ServerDetail, len(specs))
+					for i, sp := range specs {
+						wt := sp.Weight
+						if wt <= 0 {
+							wt = 1
+						}
+						details[i] = ServerDetail{
+							Address: sp.Address,
+							Weight:  wt,
+							Backup:  sp.Backup,
+							Healthy: b.IsHealthy(sp.Address),
+						}
+					}
+				}
+			}
 		}
 		if servers == nil {
 			servers = []string{}
 		}
-		backends = append(backends, BackendStatus{Name: name, Servers: servers})
+		backends = append(backends, BackendStatus{
+			Name:          name,
+			Balance:       balance,
+			Servers:       servers,
+			ServerDetails: details,
+		})
 	}
 	sort.Slice(backends, func(i, j int) bool { return backends[i].Name < backends[j].Name })
 	w.Header().Set("Content-Type", "application/json")
@@ -557,6 +617,52 @@ func (s *Server) handleDenylist(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// cachePurgeRequest is the POST body for /api/v1/cache/purge.
+type cachePurgeRequest struct {
+	Listener string `json:"listener"`
+	Prefix   string `json:"prefix"`
+	All      bool   `json:"all"`
+}
+
+// handleCachePurge handles POST /api/v1/cache/purge to evict cached HTTP
+// responses by URL prefix or in full, optionally scoped to one listener.
+func (s *Server) handleCachePurge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req cachePurgeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if !req.All && req.Prefix == "" {
+		http.Error(w, "prefix or all=true is required", http.StatusBadRequest)
+		return
+	}
+
+	purger := s.getCachePurger()
+	purged := 0
+	if purger != nil {
+		var err error
+		purged, err = purger(req.Listener, req.Prefix, req.All)
+		if err != nil {
+			if req.Listener != "" || errors.Is(err, ErrListenerNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	logging.Info("[ADMIN] cache purge listener=%q prefix=%q all=%v purged=%d",
+		logging.SanitizeLogField(req.Listener), logging.SanitizeLogField(req.Prefix), req.All, purged)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "purged": purged})
+}
+
 func splitPath(path string) []string {
 	var parts []string
 	for _, p := range strings.Split(path, "/") {
@@ -573,6 +679,21 @@ func splitPath(path string) []string {
 // writes a map a request is reading.
 func (s *Server) SetBalancerSource(fn func() map[string]lb.Balancer) {
 	s.balancerSource = fn
+}
+
+// SetCachePurger configures the callback invoked by POST /api/v1/cache/purge.
+// Safe for concurrent use across reloads.
+func (s *Server) SetCachePurger(fn func(listener, prefix string, all bool) (int, error)) {
+	s.purgerMu.Lock()
+	s.cachePurger = fn
+	s.purgerMu.Unlock()
+}
+
+func (s *Server) getCachePurger() func(listener, prefix string, all bool) (int, error) {
+	s.purgerMu.RLock()
+	fn := s.cachePurger
+	s.purgerMu.RUnlock()
+	return fn
 }
 
 // currentBalancers is the backend map to read for this request.

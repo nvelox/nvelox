@@ -1,8 +1,10 @@
 package health
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +14,12 @@ import (
 
 	"nvelox/config"
 	"nvelox/core/logging"
+)
+
+const (
+	grpcHealthCheckPath    = "/grpc.health.v1.Health/Check"
+	maxGRPCHealthRespBytes = 64 * 1024
+	grpcStatusServing      = 1
 )
 
 // Checker manages health checks for a backend pool.
@@ -42,6 +50,12 @@ type Checker struct {
 	proxyOnce      sync.Once
 	proxyTransport *http.Transport
 	transportErr   error
+
+	// grpcOnce / grpcTransport: dedicated HTTP/2 transport (h2c or TLS h2)
+	// used for active gRPC health probes.
+	grpcOnce         sync.Once
+	grpcTransport    *http.Transport
+	grpcTransportErr error
 }
 
 // localProxyHeader is a PROXY protocol v2 header with the LOCAL command: the
@@ -119,6 +133,10 @@ func (c *Checker) Stop() {
 		if t := c.proxyTransport; t != nil {
 			t.CloseIdleConnections()
 		}
+		c.grpcOnce.Do(func() {}) // no gRPC transport is made from here on
+		if t := c.grpcTransport; t != nil {
+			t.CloseIdleConnections()
+		}
 	})
 }
 
@@ -170,6 +188,8 @@ func (c *Checker) probe(addr string) bool {
 	switch c.Config.Active.Type {
 	case "http", "https":
 		return c.checkHTTP(addr, timeout)
+	case "grpc":
+		return c.checkGRPC(addr, timeout)
 	default:
 		return c.checkTCP(addr, timeout)
 	}
@@ -287,6 +307,195 @@ func (c *Checker) checkHTTP(addr string, timeout time.Duration) bool {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 400
+}
+
+// grpcHTTPTransport returns the dedicated HTTP/2 transport for gRPC health
+// probes: prior-knowledge h2c when TLS is disabled, or TLS HTTP/2 (h2) when
+// BackendTLS or TLSConfig is set.
+func (c *Checker) grpcHTTPTransport() (http.RoundTripper, bool) {
+	needProxy := c.sendsProxy()
+	needTLS := c.useTLS()
+	c.grpcOnce.Do(func() {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		p := new(http.Protocols)
+		if needTLS {
+			p.SetHTTP2(true)
+			if c.TLSConfig != nil {
+				t.TLSClientConfig = c.TLSConfig.Clone()
+			} else if c.Backend != nil && c.Backend.BackendTLS.Enabled {
+				tlsCfg, err := buildBackendTLS(c.Backend.BackendTLS)
+				if err != nil {
+					c.grpcTransportErr = err
+					logging.Error("[Health] Backend %s gRPC TLS config error: %v", c.backendName(), err)
+					return
+				}
+				t.TLSClientConfig = tlsCfg
+			} else {
+				t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			if len(t.TLSClientConfig.NextProtos) == 0 {
+				t.TLSClientConfig.NextProtos = []string{"h2"}
+			}
+		} else {
+			p.SetUnencryptedHTTP2(true)
+		}
+		t.Protocols = p
+		if needProxy {
+			dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+			t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				if d, ok := ctx.Deadline(); ok {
+					conn.SetWriteDeadline(d)
+				}
+				if _, err := conn.Write(localProxyHeader); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				conn.SetWriteDeadline(time.Time{})
+				return conn, nil
+			}
+		}
+		c.grpcTransport = t
+	})
+	if c.grpcTransportErr != nil || c.grpcTransport == nil {
+		return nil, false
+	}
+	return c.grpcTransport, true
+}
+
+// encodeGRPCHealthRequest encodes a grpc.health.v1.HealthCheckRequest inside
+// an uncompressed 5-byte gRPC Length-Prefixed-Message frame.
+func encodeGRPCHealthRequest(service string) []byte {
+	var msg []byte
+	if service != "" {
+		// field 1 (service), wire type 2 (LEN) => tag 0x0a
+		msg = make([]byte, 0, 1+binary.MaxVarintLen64+len(service))
+		msg = append(msg, 0x0a)
+		msg = binary.AppendUvarint(msg, uint64(len(service)))
+		msg = append(msg, service...)
+	}
+	frame := make([]byte, 5+len(msg))
+	frame[0] = 0 // uncompressed
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(msg)))
+	copy(frame[5:], msg)
+	return frame
+}
+
+// decodeGRPCHealthServing verifies an uncompressed gRPC response frame and
+// decodes protobuf grpc.health.v1.HealthCheckResponse, returning true iff
+// field 1 (status) decodes to SERVING (1). Unknown protobuf fields are skipped
+// cleanly; truncated, compressed, or malformed responses return false.
+func decodeGRPCHealthServing(body []byte) bool {
+	if len(body) < 5 {
+		return false
+	}
+	if body[0] != 0 { // compressed flag
+		return false
+	}
+	msgLen := binary.BigEndian.Uint32(body[1:5])
+	if uint64(len(body)-5) != uint64(msgLen) {
+		return false
+	}
+	msg := body[5 : 5+msgLen]
+
+	var status uint64
+	for len(msg) > 0 {
+		tag, n := binary.Uvarint(msg)
+		if n <= 0 {
+			return false
+		}
+		msg = msg[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		if fieldNum == 0 || fieldNum > (1<<29)-1 {
+			return false
+		}
+		switch wireType {
+		case 0: // varint
+			val, vn := binary.Uvarint(msg)
+			if vn <= 0 {
+				return false
+			}
+			msg = msg[vn:]
+			if fieldNum == 1 {
+				status = val
+			}
+		case 1: // 64-bit
+			if fieldNum == 1 || len(msg) < 8 {
+				return false
+			}
+			msg = msg[8:]
+		case 2: // length-delimited
+			if fieldNum == 1 {
+				return false
+			}
+			l, ln := binary.Uvarint(msg)
+			if ln <= 0 || l > uint64(len(msg)-ln) {
+				return false
+			}
+			msg = msg[ln+int(l):]
+		case 5: // 32-bit
+			if fieldNum == 1 || len(msg) < 4 {
+				return false
+			}
+			msg = msg[4:]
+		default:
+			return false
+		}
+	}
+	return status == grpcStatusServing
+}
+
+func (c *Checker) checkGRPC(addr string, timeout time.Duration) bool {
+	tr, ok := c.grpcHTTPTransport()
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	scheme := "http"
+	if c.useTLS() {
+		scheme = "https"
+	}
+	url := scheme + "://" + addr + grpcHealthCheckPath
+	reqBody := encodeGRPCHealthRequest(c.Config.Active.Service)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+
+	client := http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGRPCHealthRespBytes+1))
+	resp.Body.Close()
+	if readErr != nil || len(body) > maxGRPCHealthRespBytes {
+		return false
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if st := resp.Header.Get("Grpc-Status"); st != "" && st != "0" {
+		return false
+	}
+	if st := resp.Trailer.Get("Grpc-Status"); st != "" && st != "0" {
+		return false
+	}
+	return decodeGRPCHealthServing(body)
 }
 
 func (c *Checker) updateStatus(addr string, healthy bool) {

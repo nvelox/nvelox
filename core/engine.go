@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"nvelox/core/metrics"
 	"nvelox/core/replaystate"
 	"nvelox/core/servegate"
+	"nvelox/core/sni"
 	"nvelox/core/sticky"
 	"nvelox/core/tlsutil"
 	"nvelox/lb"
@@ -41,6 +43,7 @@ type Engine struct {
 	Config          *config.Config
 	Balancers       map[string]lb.Balancer
 	Backends        map[string]*config.Backend
+	BackendTLS      map[string]*tls.Config // keyed by backend name (for L4 TCP upstream TLS & health checks)
 	Checkers        map[string]*health.Checker
 	RateLimiters    map[string]*RateLimiter // keyed by listener name
 	rateLimiters    atomic.Pointer[map[string]*RateLimiter]
@@ -118,6 +121,8 @@ type ListenerConfig struct {
 	Timeouts        config.TimeoutConfig
 	TLS             *config.TLSConfig
 	HTTP3           bool
+	H2C             bool
+	SNIRoutes       []config.SNIRoute
 	Routes          []config.RouteConfig
 	Headers         config.HeadersConfig
 	IPAllowlist     []string
@@ -155,6 +160,9 @@ type ListenerConfig struct {
 	// tlsConfigPtr holds the live *tls.Config for a running L4 TCP-TLS
 	// listener so SIGHUP can swap certificates / ClientCA atomically.
 	tlsConfigPtr *atomic.Pointer[tls.Config]
+	// sniRouter holds the live L4 SNI passthrough router when SNIRoutes is set,
+	// swapped atomically on SIGHUP reload.
+	sniRouter atomic.Pointer[sni.Router]
 	// udpRefusals: the sources whose UDP sessions the listener refused
 	// lately (udpsession.go), shared by its sockets.
 	udpRefusals *udpRefusals
@@ -203,6 +211,7 @@ func NewEngine(cfg *config.Config) *Engine {
 		Config:          cfg,
 		Balancers:       make(map[string]lb.Balancer),
 		Backends:        make(map[string]*config.Backend),
+		BackendTLS:      make(map[string]*tls.Config),
 		Checkers:        make(map[string]*health.Checker),
 		RateLimiters:    make(map[string]*RateLimiter),
 		ConnLimiters:    make(map[string]*ConnLimiter),
@@ -281,15 +290,20 @@ func (e *Engine) reconcileRateLimiters(listeners []*ListenerConfig) {
 }
 
 // preflight checks what Start and Reload must refuse before touching any
-// state: every listener's derived state (access lists, client CA) builds,
-// every TLS version/cipher configuration is valid (and when checkKeyPairs is
-// true, every TLS certificate/key pair loads), every backend_tls config builds
-// (no plaintext fallback), and no tcp/udp listener forwards to a backend_tls
-// backend (TLS to backends exists on the HTTP path only).
+// state: every listener's derived state (access lists, client CA, SNI router)
+// builds, every TLS version/cipher configuration is valid (and when
+// checkKeyPairs is true, every TLS certificate/key pair loads), every
+// backend_tls config builds (no plaintext fallback), udp listeners never use
+// backend_tls, sni_routes is never combined with TLS termination, and
+// backend_tls.server_name "$sni" is only paired with TLS-terminating tcp
+// listeners.
 func preflight(listeners []*ListenerConfig, backends []config.Backend, checkKeyPairs bool) error {
 	for _, l := range listeners {
 		if err := l.prepare(); err != nil {
 			return err
+		}
+		if len(l.SNIRoutes) > 0 && l.TLS != nil {
+			return fmt.Errorf("listener %s: sni_routes (TLS passthrough) cannot be combined with tls termination", l.Name)
 		}
 		if l.TLS != nil {
 			if err := tlsutil.ApplyTLSVersionAndCiphers(&tls.Config{}, *l.TLS); err != nil {
@@ -303,19 +317,43 @@ func preflight(listeners []*ListenerConfig, backends []config.Backend, checkKeyP
 		}
 	}
 	tlsBackends := make(map[string]bool)
+	tlsSNIBackends := make(map[string]bool)
 	for i := range backends {
 		be := &backends[i]
 		if !be.BackendTLS.Enabled {
 			continue
 		}
 		tlsBackends[be.Name] = true
-		if _, err := httpproxy.BuildBackendTLSConfig(be.BackendTLS); err != nil {
+		if be.BackendTLS.ServerName == "$sni" {
+			tlsSNIBackends[be.Name] = true
+		}
+		if _, err := buildBackendTLSConfig(be.BackendTLS); err != nil {
 			return fmt.Errorf("backend %s: backend_tls: %v", be.Name, err)
 		}
 	}
 	for _, l := range listeners {
-		if (l.Protocol == "tcp" || l.Protocol == "udp") && tlsBackends[l.Backend] {
-			return fmt.Errorf("listener %s: backend %s has backend_tls enabled, which is not implemented for %s listeners", l.Name, l.Backend, l.Protocol)
+		if l.Protocol == "udp" && tlsBackends[l.Backend] {
+			return fmt.Errorf("listener %s: backend %s has backend_tls enabled, which is not implemented for udp listeners", l.Name, l.Backend)
+		}
+		if l.Protocol == "tcp" && l.TLS == nil {
+			if l.Backend != "" && tlsSNIBackends[l.Backend] {
+				return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which requires a TLS-terminating tcp listener", l.Name, l.Backend)
+			}
+			for _, r := range l.SNIRoutes {
+				if tlsSNIBackends[r.Backend] {
+					return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which requires a TLS-terminating tcp listener", l.Name, r.Backend)
+				}
+			}
+		}
+		if l.Protocol == "http" || l.Protocol == "https" {
+			if l.Backend != "" && tlsSNIBackends[l.Backend] {
+				return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which is only supported on TLS-terminating tcp listeners", l.Name, l.Backend)
+			}
+			for _, r := range l.Routes {
+				if r.Backend != "" && tlsSNIBackends[r.Backend] {
+					return fmt.Errorf("listener %s: backend %s uses backend_tls.server_name \"$sni\", which is only supported on TLS-terminating tcp listeners", l.Name, r.Backend)
+				}
+			}
 		}
 	}
 	return nil
@@ -481,6 +519,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	if e.Config.Admin.Enabled {
 		e.AdminServer = admin.NewServer(e.Config.Admin.Bind, e.Config.Admin.APIKey, nil, denylist.Default)
 		e.AdminServer.SetBalancerSource(func() map[string]lb.Balancer { return e.backends().Balancers })
+		e.AdminServer.SetCachePurger(e.purgeCaches)
 		e.AdminServer.SetServeGate(e.serveGate, ctx.Done())
 		if err := e.AdminServer.Start(); err != nil {
 			return err
@@ -928,6 +967,24 @@ func (e *Engine) Reload(cfg *config.Config) error {
 		} else if running.Protocol == "tcp" && running.TLS == nil && l.TLS != nil {
 			logging.Warn("[RELOAD] L4 listener %s: enabling tls on a running tcp listener requires a restart to apply", l.Name)
 		}
+		if running.Protocol == "tcp" && running.TLS == nil && l.TLS == nil {
+			if !sniRoutesEqual(running.SNIRoutes, l.SNIRoutes) {
+				hadSNI := len(running.SNIRoutes) > 0
+				hasSNI := len(l.SNIRoutes) > 0
+				if hasSNI {
+					running.sniRouter.Store(sni.NewRouter(l.SNIRoutes))
+					if !hadSNI {
+						logging.Warn("[RELOAD] L4 listener %s: enabled sni_routes live (restart nvelox to run SNI inspection on the epoll fast path)", l.Name)
+					} else {
+						logging.Info("[RELOAD] L4 listener %s: updated sni_routes (%d -> %d routes)", l.Name, len(running.SNIRoutes), len(l.SNIRoutes))
+					}
+				} else {
+					running.sniRouter.Store(nil)
+					logging.Warn("[RELOAD] L4 listener %s: disabled sni_routes live (restart nvelox to return to the epoll fast path)", l.Name)
+				}
+				running.SNIRoutes = slices.Clone(l.SNIRoutes)
+			}
+		}
 		if unapplied := diffUnappliedL4(running, l); len(unapplied) > 0 {
 			logging.Warn("[RELOAD] L4 listener %s: changes to %s require a restart to apply", l.Name, strings.Join(unapplied, ", "))
 		}
@@ -1010,6 +1067,41 @@ func diffUnappliedL4(running, next *ListenerConfig) []string {
 	return out
 }
 
+// purgeCaches evicts cached HTTP responses across active L7 bind groups.
+// When listener is non-empty, only sites matching that listener name are
+// purged, and admin.ErrListenerNotFound is returned if no active site matches.
+func (e *Engine) purgeCaches(listener, prefix string, all bool) (int, error) {
+	e.reloadMu.Lock()
+	groups := append([]*httpproxy.BindGroup(nil), e.BindGroups...)
+	e.reloadMu.Unlock()
+
+	total := 0
+	found := false
+	for _, bg := range groups {
+		n, ok := bg.PurgeCache(listener, prefix, all)
+		total += n
+		if ok {
+			found = true
+		}
+	}
+	if listener != "" && !found {
+		return 0, admin.ErrListenerNotFound
+	}
+	return total, nil
+}
+
+func sniRoutesEqual(a, b []config.SNIRoute) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func aclRulesEqual(a, b []config.ACLRule) bool {
 	if len(a) != len(b) {
 		return false
@@ -1078,22 +1170,14 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 		if l.HTTP3 {
 			g.http3 = true
 		}
-		g.sites = append(g.sites, e.buildL7Site(l))
 		g.l7l = append(g.l7l, l)
 	}
-	closeNewSites := func() {
-		for _, g := range newGroups {
-			for _, s := range g.sites {
-				s.Close()
-			}
-		}
-	}
 
-	// Verify no kept bind group changes protocol (http <-> https).
+	// Verify no kept bind group changes protocol (http <-> https) before
+	// building replacement sites or detaching live caches.
 	for addr, g := range newGroups {
 		if bg, kept := bgByAddr[addr]; kept {
 			if bg.ServesTLS() != (g.protocol == "https") {
-				closeNewSites()
 				return 0, 0, 0, 0, nil, fmt.Errorf("bind %s cannot change protocol on reload (running tls=%t, new protocol=%s)",
 					addr, bg.ServesTLS(), g.protocol)
 			}
@@ -1101,7 +1185,8 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 	}
 
 	// Pre-flight: every NEW addr must be bindable RIGHT NOW (TCP, and UDP if
-	// HTTP/3 is enabled).
+	// HTTP/3 is enabled). Done before building sites or detaching live caches
+	// so a failed reload leaves existing caches completely untouched.
 	var newAddrs []string
 	for addr := range newGroups {
 		if _, kept := bgByAddr[addr]; kept {
@@ -1113,7 +1198,6 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 		probe, perr := net.Listen("tcp", addr)
 		if perr != nil {
 			logging.Error("[RELOAD] cannot bind new addr %s (%v) — aborting L7 reload, keeping current state", addr, perr)
-			closeNewSites()
 			return 0, 0, 0, 0, nil, fmt.Errorf("cannot bind new addr %s: %w", addr, perr)
 		}
 		probe.Close()
@@ -1121,7 +1205,6 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 			uprobe, uerr := net.ListenPacket("udp", addr)
 			if uerr != nil {
 				logging.Error("[RELOAD] cannot bind UDP for new HTTP/3 addr %s (%v) — aborting L7 reload, keeping current state", addr, uerr)
-				closeNewSites()
 				return 0, 0, 0, 0, nil, fmt.Errorf("cannot bind UDP for new HTTP/3 addr %s: %w", addr, uerr)
 			}
 			uprobe.Close()
@@ -1132,15 +1215,36 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 	// swallowing it so Reload() accurately reports failure.
 	var firstErr error
 
-	// 1. ReplaceSites on bind groups present in BOTH old and new.
+	// 1. ReplaceSites on bind groups present in BOTH old and new, transferring
+	// live ResponseCache instances across reload when CacheConfig is unchanged.
 	for addr, g := range newGroups {
 		bg, kept := bgByAddr[addr]
 		if !kept {
 			continue
 		}
+		oldSites := bg.Sites()
+		oldSiteByName := make(map[string]*httpproxy.HTTPServer, len(oldSites))
+		for _, os := range oldSites {
+			if os != nil && os.Listener != nil {
+				oldSiteByName[os.Listener.Name] = os
+			}
+		}
+		g.sites = make([]*httpproxy.HTTPServer, 0, len(g.l7l))
+		for _, l := range g.l7l {
+			var existingCache *httpproxy.Cache
+			if l.Cache.Enabled {
+				if oldSite, ok := oldSiteByName[l.Name]; ok && reflect.DeepEqual(oldSite.CacheConfig(), l.Cache) {
+					existingCache = oldSite.DetachCache()
+				}
+			}
+			g.sites = append(g.sites, e.buildL7SiteWithCache(l, existingCache))
+		}
 		rot, cerr, rerr := bg.ReplaceSitesWithCerts(g.sites)
 		if rerr != nil {
 			logging.Error("[RELOAD] bind group %s ReplaceSites: %v", addr, rerr)
+			for _, s := range g.sites {
+				s.Close()
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("bind group %s ReplaceSites: %w", addr, rerr)
 			}
@@ -1156,6 +1260,10 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 	// 2. Start fresh BindGroup for NEW addrs.
 	for _, addr := range newAddrs {
 		g := newGroups[addr]
+		g.sites = make([]*httpproxy.HTTPServer, 0, len(g.l7l))
+		for _, l := range g.l7l {
+			g.sites = append(g.sites, e.buildL7Site(l))
+		}
 		bg := httpproxy.NewBindGroup(addr, g.protocol)
 		bg.SetServeGate(e.serveGate, e.runDone())
 		for _, s := range g.sites {
@@ -1256,6 +1364,8 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 			Timeouts:        l.Timeouts,
 			TLS:             tlsCfg,
 			HTTP3:           l.HTTP3,
+			H2C:             l.H2C,
+			SNIRoutes:       slices.Clone(l.SNIRoutes),
 			Routes:          l.Routes,
 			Headers:         l.Headers,
 			IPAllowlist:     l.IPAllowlist,
@@ -1281,10 +1391,51 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 			return nil, err
 		}
 
+		// Copy fields explicitly instead of assigning the struct by value so
+		// base.sniRouter (an atomic.Pointer) is never copied by value.
 		mk := func(name, addr string, port int) *ListenerConfig {
-			lc := base
-			lc.Name, lc.Addr, lc.Port = name, addr, port
-			return &lc
+			lc := &ListenerConfig{
+				Name:            name,
+				Addr:            addr,
+				Port:            port,
+				Protocol:        base.Protocol,
+				ZeroCopy:        base.ZeroCopy,
+				Backend:         base.Backend,
+				SendProxyV2:     base.SendProxyV2,
+				RateLimit:       base.RateLimit,
+				Timeouts:        base.Timeouts,
+				TLS:             base.TLS,
+				HTTP3:           base.HTTP3,
+				H2C:             base.H2C,
+				SNIRoutes:       slices.Clone(base.SNIRoutes),
+				Routes:          base.Routes,
+				Headers:         base.Headers,
+				IPAllowlist:     base.IPAllowlist,
+				IPDenylist:      base.IPDenylist,
+				MaxBodySize:     base.MaxBodySize,
+				IPRateLimit:     base.IPRateLimit,
+				ACL:             base.ACL,
+				TrustedProxies:  base.TrustedProxies,
+				AcceptProxyFrom: base.AcceptProxyFrom,
+				proxyTrust:      base.proxyTrust,
+				proxyInterfaces: base.proxyInterfaces,
+				ServerNames:     base.ServerNames,
+				DefaultServer:   base.DefaultServer,
+				Compression:     base.Compression,
+				ErrorPages:      base.ErrorPages,
+				Buffering:       base.Buffering,
+				Cache:           base.Cache,
+				RequestID:       base.RequestID,
+				accessLogOff:    base.accessLogOff,
+				access:          base.access,
+				clientAuth:      base.clientAuth,
+				prepared:        base.prepared,
+				udpRefusals:     base.udpRefusals,
+			}
+			if r := base.sniRouter.Load(); r != nil {
+				lc.sniRouter.Store(r)
+			}
+			return lc
 		}
 
 		if strings.Contains(portStr, "-") {
@@ -1320,6 +1471,10 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 // Always builds against the engine's CURRENT balancers/backends maps —
 // so a reload that adds/changes backends sees the new state.
 func (e *Engine) buildL7Site(l *ListenerConfig) *httpproxy.HTTPServer {
+	return e.buildL7SiteWithCache(l, nil)
+}
+
+func (e *Engine) buildL7SiteWithCache(l *ListenerConfig, existingCache *httpproxy.Cache) *httpproxy.HTTPServer {
 	var rl interface{ Allow() bool }
 	if limiter := e.rateLimiter(l.Name); limiter != nil {
 		rl = limiter
@@ -1333,6 +1488,7 @@ func (e *Engine) buildL7Site(l *ListenerConfig) *httpproxy.HTTPServer {
 		Port:           l.Port,
 		TLS:            l.TLS,
 		HTTP3:          l.HTTP3,
+		H2C:            l.H2C,
 		Routes:         l.Routes,
 		Headers:        l.Headers,
 		IPAllowlist:    l.IPAllowlist,
@@ -1347,6 +1503,7 @@ func (e *Engine) buildL7Site(l *ListenerConfig) *httpproxy.HTTPServer {
 		ErrorPages:     l.ErrorPages,
 		Buffering:      l.Buffering,
 		Cache:          l.Cache,
+		ExistingCache:  existingCache,
 		RequestID:      l.RequestID,
 		Timeouts:       l.Timeouts,
 		ClientAuth:     l.clientAuth,
@@ -1368,15 +1525,98 @@ func (e *Engine) buildL7Site(l *ListenerConfig) *httpproxy.HTTPServer {
 	return httpproxy.NewHTTPServer(httpL, v.Balancers, v.Backends, rl, connLimiters, passiveHealth, v.StickyStores, cbs)
 }
 
-// initBackend wires one backend's balancer, conn limiter, passive health,
-// sticky store, circuit breaker, DNS resolver, and active health checker.
-// Used by initBackends at startup and by reconcileBackends for added
+// backendSpecs converts a backend's resolved server entries into weighted /
+// backup lb.ServerSpecs.
+func backendSpecs(be config.Backend) []lb.ServerSpec {
+	entries := be.ResolvedServers()
+	specs := make([]lb.ServerSpec, len(entries))
+	for i, ent := range entries {
+		w := ent.Weight
+		if w <= 0 {
+			w = 1
+		}
+		specs[i] = lb.ServerSpec{
+			Address: ent.Address,
+			Weight:  w,
+			Backup:  ent.Backup,
+		}
+	}
+	return specs
+}
+
+func addrsFromSpecs(specs []lb.ServerSpec) []string {
+	addrs := make([]string, len(specs))
+	for i, sp := range specs {
+		addrs[i] = sp.Address
+	}
+	return addrs
+}
+
+// buildBackendTLSConfig builds a backend_tls client *tls.Config (CA pool,
+// optional mTLS client cert/key, Insecure, ServerName, TLS >= 1.2).
+func buildBackendTLSConfig(cfg config.BackendTLSConfig) (*tls.Config, error) {
+	return httpproxy.BuildBackendTLSConfig(cfg)
+}
+
+func commonServerHost(entries []config.ServerEntry) (string, bool) {
+	host := ""
+	for _, ent := range entries {
+		s := ent.Address
+		h := s
+		if sh, _, err := net.SplitHostPort(s); err == nil {
+			h = sh
+		}
+		h = strings.Trim(h, "[]")
+		if h == "" || net.ParseIP(h) != nil || (host != "" && !strings.EqualFold(h, host)) {
+			return "", false
+		}
+		if host == "" {
+			host = h
+		}
+	}
+	return host, host != ""
+}
+
+func buildL4BackendTLS(be *config.Backend) (*tls.Config, error) {
+	tlsCfg, err := buildBackendTLSConfig(be.BackendTLS)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg.ServerName == "" && be.ResolveInterval != "" {
+		if host, ok := commonServerHost(be.ResolvedServers()); ok {
+			tlsCfg.ServerName = host
+		}
+	}
+	return tlsCfg, nil
+}
+
+// initBackend wires one backend's balancer, TLS config, conn limiter, passive
+// health, sticky store, circuit breaker, DNS resolver, and active health
+// checker. Used by initBackends at startup and by reconcileBackends for added
 // backends on SIGHUP reload.
 func (e *Engine) initBackend(be *config.Backend) {
-	balancer := lb.NewBalancer(be.Balance, be.Servers)
+	specs := backendSpecs(*be)
+	balancer := lb.NewBalancerSpecs(be.Balance, specs)
+	if ss := be.ResolveSlowStart(); ss > 0 {
+		if sb, ok := balancer.(lb.SpecBalancer); ok {
+			sb.SetSlowStart(ss)
+		}
+	}
 	e.Balancers[be.Name] = balancer
 	e.Backends[be.Name] = be
-	logging.Info("Initialized backend %s with %s balancing", be.Name, be.Balance)
+	logging.Info("Initialized backend %s with %s balancing", be.Name, normalizeBalance(be.Balance))
+
+	if e.BackendTLS == nil {
+		e.BackendTLS = make(map[string]*tls.Config)
+	}
+	if be.BackendTLS.Enabled {
+		if tlsCfg, err := buildL4BackendTLS(be); err != nil {
+			logging.Error("[TLS] backend %s: backend_tls invalid: %v — L4 connections to it will be refused (never plaintext)", be.Name, err)
+			delete(e.BackendTLS, be.Name)
+		} else {
+			e.BackendTLS[be.Name] = tlsCfg
+		}
+	}
 
 	if be.MaxConnections > 0 {
 		e.ConnLimiters[be.Name] = NewConnLimiter(be.MaxConnections)
@@ -1443,16 +1683,27 @@ func (e *Engine) teardownBackend(name string) {
 	}
 	delete(e.Balancers, name)
 	delete(e.Backends, name)
+	delete(e.BackendTLS, name)
 	delete(e.ConnLimiters, name)
 	delete(e.PassiveHealth, name)
 	delete(e.CircuitBreakers, name)
 }
 
 func normalizeBalance(algo string) string {
-	if algo == "" {
+	switch algo {
+	case "", "roundrobin", "round_robin", "wrr", "weighted":
 		return "roundrobin"
+	case "leastconn", "least_conn":
+		return "leastconn"
+	case "random":
+		return "random"
+	case "p2c", "power_of_two":
+		return "p2c"
+	case "consistent_hash", "maglev", "hash", "ip_hash":
+		return "consistent_hash"
+	default:
+		return algo
 	}
-	return algo
 }
 
 func (e *Engine) startBackendResolver(be *config.Backend, balancer lb.Balancer) {
@@ -1461,8 +1712,13 @@ func (e *Engine) startBackendResolver(be *config.Backend, balancer lb.Balancer) 
 	}
 	interval, err := time.ParseDuration(be.ResolveInterval)
 	if err == nil && interval > 0 {
-		resolver := discovery.NewDNSResolver(be.Name, be.Servers, interval, be.AllowPrivateIPs, func(servers []string) {
-			balancer.UpdateServers(servers)
+		specs := backendSpecs(*be)
+		resolver := discovery.NewDNSResolverSpecs(be.Name, specs, interval, be.AllowPrivateIPs, func(resolved []lb.ServerSpec) {
+			if sb, ok := balancer.(lb.SpecBalancer); ok {
+				sb.UpdateServerSpecs(resolved)
+				return
+			}
+			balancer.UpdateServers(addrsFromSpecs(resolved))
 		})
 		resolver.Start()
 		e.DNSResolvers[be.Name] = resolver
@@ -1475,6 +1731,12 @@ func (e *Engine) startBackendChecker(be *config.Backend, balancer lb.Balancer) {
 	}
 	checker := health.NewChecker(be.HealthCheck, be)
 	checker.SetServersFunc(balancer.Servers)
+	hcType := strings.ToLower(be.HealthCheck.Active.Type)
+	if be.BackendTLS.Enabled && (hcType == "https" || hcType == "http" || hcType == "grpc") {
+		if tlsCfg := e.BackendTLS[be.Name]; tlsCfg != nil {
+			checker.SetTLSConfig(tlsCfg.Clone())
+		}
+	}
 	checker.OnStatusChange = func(server string, healthy bool) {
 		log.Printf("Health status change for backend %s, server %s: healthy=%t", be.Name, server, healthy)
 		balancer.UpdateStatus(server, healthy)
@@ -1488,10 +1750,12 @@ func (e *Engine) startBackendChecker(be *config.Backend, balancer lb.Balancer) {
 //
 //   - Backends still present (KEPT): preserve balancer (when Balance is
 //     unchanged), sticky store (when StickySession type/TTL are unchanged),
-//     and circuit breaker (when CBConfig is unchanged); rebuild or restart
-//     Balancers, ConnLimiters, PassiveHealth, StickyStores, CircuitBreakers,
+//     and circuit breaker (when CBConfig is unchanged); update ServerSpecs
+//     and SlowStart in place; rebuild or restart Balancers, BackendTLS,
+//     ConnLimiters, PassiveHealth, StickyStores, CircuitBreakers,
 //     DNSResolvers, and active health Checkers whenever their configuration
-//     changes.
+//     changes (and always reload BackendTLS cert/CA files when enabled so
+//     in-place rotation takes effect on SIGHUP).
 //   - New backends (ADDED): init from scratch via initBackend.
 //   - Backends gone from new config (REMOVED): teardownBackend stops
 //     all goroutines (health checker, DNS resolver, sticky cleanup)
@@ -1499,6 +1763,9 @@ func (e *Engine) startBackendChecker(be *config.Backend, balancer lb.Balancer) {
 //
 // Returns counts (added, removed, updated) for logging.
 func (e *Engine) reconcileBackends(newCfg *config.Config) (added, removed, updated int) {
+	if e.BackendTLS == nil {
+		e.BackendTLS = make(map[string]*tls.Config)
+	}
 	newByName := make(map[string]*config.Backend, len(newCfg.Backends))
 	for i := range newCfg.Backends {
 		newByName[newCfg.Backends[i].Name] = &newCfg.Backends[i]
@@ -1522,23 +1789,69 @@ func (e *Engine) reconcileBackends(newCfg *config.Config) (added, removed, updat
 	for name, be := range newByName {
 		if bal, kept := e.Balancers[name]; kept {
 			// Refresh the cached *config.Backend pointer so per-request reads
-			// (Backend.Retry, Backend.Timeouts.*, etc.) see the new values.
+			// (Backend.Retry, Backend.Timeouts.*, Backend.HashKey, etc.) see the new values.
 			old := e.Backends[name]
 			e.Backends[name] = be
 			changed := false
 
-			serversChanged := !sliceEqual(old.Servers, be.Servers)
+			oldSpecs := backendSpecs(*old)
+			newSpecs := backendSpecs(*be)
+			serversChanged := !slices.Equal(oldSpecs, newSpecs)
 			balanceChanged := normalizeBalance(old.Balance) != normalizeBalance(be.Balance)
+			slowStartChanged := old.ResolveSlowStart() != be.ResolveSlowStart()
 			if balanceChanged {
-				bal = lb.NewBalancer(be.Balance, be.Servers)
+				bal = lb.NewBalancerSpecs(be.Balance, newSpecs)
+				if ss := be.ResolveSlowStart(); ss > 0 {
+					if sb, ok := bal.(lb.SpecBalancer); ok {
+						sb.SetSlowStart(ss)
+					}
+				}
 				e.Balancers[name] = bal
 				changed = true
 				logging.Info("[RELOAD] Rebuilt backend %s balancer (%s → %s)", name, normalizeBalance(old.Balance), normalizeBalance(be.Balance))
-			} else if serversChanged {
-				bal.UpdateServers(be.Servers)
+			} else {
+				if serversChanged {
+					if sb, ok := bal.(lb.SpecBalancer); ok {
+						sb.UpdateServerSpecs(newSpecs)
+					} else {
+						bal.UpdateServers(addrsFromSpecs(newSpecs))
+					}
+					changed = true
+					logging.Info("[RELOAD] Updated backend %s server specs (%d → %d servers)",
+						name, len(oldSpecs), len(newSpecs))
+				}
+				if slowStartChanged {
+					if sb, ok := bal.(lb.SpecBalancer); ok {
+						sb.SetSlowStart(be.ResolveSlowStart())
+					}
+					changed = true
+					logging.Info("[RELOAD] Updated backend %s slow_start (%v → %v)",
+						name, old.ResolveSlowStart(), be.ResolveSlowStart())
+				}
+				if old.Balance != be.Balance || old.SlowStart != be.SlowStart {
+					changed = true
+				}
+			}
+
+			if old.HashKey != be.HashKey || old.ResolvedProtocol() != be.ResolvedProtocol() {
 				changed = true
-				logging.Info("[RELOAD] Updated backend %s server list (%d → %d servers)",
-					name, len(old.Servers), len(be.Servers))
+			}
+
+			// BackendTLS (always rebuild from disk when enabled so SIGHUP picks
+			// up in-place CA / client cert rotations; fail closed on error).
+			tlsConfigChanged := be.BackendTLS != old.BackendTLS
+			if be.BackendTLS.Enabled {
+				if tlsCfg, err := buildL4BackendTLS(be); err != nil {
+					logging.Error("[RELOAD] backend %s: backend_tls invalid: %v — refusing L4 connections (never plaintext)", name, err)
+					delete(e.BackendTLS, name)
+				} else {
+					e.BackendTLS[name] = tlsCfg
+				}
+			} else {
+				delete(e.BackendTLS, name)
+			}
+			if tlsConfigChanged {
+				changed = true
 			}
 
 			// ConnLimiters
@@ -1609,15 +1922,19 @@ func (e *Engine) reconcileBackends(newCfg *config.Config) (added, removed, updat
 				changed = true
 			}
 
-			// Active Health Checkers
-			if serversChanged || balanceChanged || be.HealthCheck.Active != old.HealthCheck.Active ||
-				be.SendProxyV2 != old.SendProxyV2 || be.BackendTLS != old.BackendTLS {
+			// Active Health Checkers (also restart when BackendTLS is enabled so
+			// in-place CA / client cert rotation propagates to HTTPS/gRPC probes).
+			checkerConfigChanged := serversChanged || balanceChanged || be.HealthCheck.Active != old.HealthCheck.Active ||
+				be.SendProxyV2 != old.SendProxyV2 || tlsConfigChanged
+			if checkerConfigChanged || (be.BackendTLS.Enabled && e.Checkers[name] != nil) {
 				if c, ok := e.Checkers[name]; ok {
 					c.Stop()
 					delete(e.Checkers, name)
 				}
 				e.startBackendChecker(be, bal)
-				changed = true
+				if checkerConfigChanged {
+					changed = true
+				}
 			}
 
 			if changed {
@@ -1630,21 +1947,6 @@ func (e *Engine) reconcileBackends(newCfg *config.Config) (added, removed, updat
 		}
 	}
 	return added, removed, updated
-}
-
-// sliceEqual reports whether two string slices have identical contents
-// in the same order. Used to detect backend server-list changes during
-// reconcile.
-func sliceEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // getAddrs returns the bind addresses of the listeners of proto without
@@ -1868,6 +2170,8 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 		}
 	}
 
+	clientSNI := clientConn.ConnectionState().ServerName
+
 	// Select backend (one consistent view for this connection, H6)
 	bv := e.backends()
 	balancer, ok := bv.Balancers[l.Backend]
@@ -1877,13 +2181,14 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 	}
 
 	backend := bv.Backends[l.Backend]
+	var baseTLS *tls.Config
 	if backend != nil && backend.BackendTLS.Enabled {
-		// backend_tls is implemented on the HTTP path only; never send
-		// plaintext to a backend configured for TLS (config load refuses
-		// this pairing; a reload can still change a backend under a running
-		// L4 listener).
-		logging.Error("[CONN] TLS listener %s: backend %s has backend_tls enabled, which L4 listeners do not implement — refusing %s", l.Name, l.Backend, client)
-		return
+		baseTLS = bv.BackendTLS[l.Backend]
+		if baseTLS == nil {
+			// Fail closed: never send plaintext to a backend configured for TLS.
+			logging.Error("[CONN] TLS listener %s: backend %s has backend_tls enabled but TLS config is unavailable — refusing %s", l.Name, l.Backend, client)
+			return
+		}
 	}
 
 	// Backend max_connections: one slot per session, held until it ends.
@@ -1896,7 +2201,7 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 		defer cl.Release()
 	}
 
-	target, err := balancer.Next()
+	target, err := selectL4Server(balancer, ipStrOf(client))
 	if err != nil {
 		logging.Error("Balancer '%s' error: %v", l.Backend, err)
 		return
@@ -1908,25 +2213,31 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
 	}
 
+	var upstreamTLS *tls.Config
+	if backend != nil && backend.BackendTLS.Enabled {
+		upstreamTLS, err = l4BackendTLSConfig(baseTLS, backend.BackendTLS, dialTarget, clientSNI)
+		if err != nil {
+			logging.Error("[CONN] TLS listener %s: backend %s backend_tls error: %v", l.Name, l.Backend, err)
+			return
+		}
+	}
+
 	// Dial backend with configurable timeout
 	connectTimeout := l.Timeouts.ParseConnect()
 	if backend != nil && backend.Timeouts.Connect != "" {
 		connectTimeout = backend.Timeouts.ParseConnect()
 	}
-	backendConn, err := e.dialL4Backend(dialTarget, connectTimeout)
+	rawBackendConn, err := e.dialL4Backend(dialTarget, connectTimeout)
 	if err != nil {
 		logging.Error("TLS backend dial failed: %v", err)
 		return
 	}
-	defer backendConn.Close()
+	var backendConn net.Conn = rawBackendConn
+	defer func() { backendConn.Close() }()
 
-	// Notify balancer
-	balancer.OnConnect(originalTarget)
-	defer balancer.OnDisconnect(originalTarget)
-
-	// PROXY v2 to the backend. Its destination is the address the client
-	// (or its relay) connected to, as on the plain TCP path: that is what
-	// tells a backend which listener port a connection came in on.
+	// Step 1: PROXY v2 in plaintext over raw TCP BEFORE any upstream TLS
+	// handshake. Its destination is the address the client (or its relay)
+	// connected to, as on the plain TCP path.
 	if backend != nil && backend.SendProxyV2 {
 		header, err := proxy.BuildProxyV2Header(client, rawConn.LocalAddr())
 		if err != nil {
@@ -1934,23 +2245,49 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 			return
 		}
 		if len(backend.SendProxyKey) > 0 {
-			if err := proxy.SignHeaderFrom(header, backend.SendProxyKey, time.Now(), proxy.RelayEnds(backendConn.LocalAddr(), backendConn.RemoteAddr())); err != nil {
+			if err := proxy.SignHeaderFrom(header, backend.SendProxyKey, time.Now(), proxy.RelayEnds(rawBackendConn.LocalAddr(), rawBackendConn.RemoteAddr())); err != nil {
 				logging.Error("Failed to sign PROXY v2 header on TLS conn: %v", err)
 				return
 			}
 		}
 		if connectTimeout > 0 {
-			backendConn.SetWriteDeadline(time.Now().Add(connectTimeout))
+			rawBackendConn.SetWriteDeadline(time.Now().Add(connectTimeout))
 		}
-		_, err = header.WriteTo(backendConn)
+		_, err = header.WriteTo(rawBackendConn)
 		if connectTimeout > 0 {
-			backendConn.SetWriteDeadline(time.Time{})
+			rawBackendConn.SetWriteDeadline(time.Time{})
 		}
 		if err != nil {
 			logging.Error("Failed to write PROXY v2 header on TLS conn: %v", err)
 			return
 		}
 	}
+
+	// Step 2: Upstream TLS handshake (strictly after PROXY v2, before relaying).
+	if upstreamTLS != nil {
+		tlsBackend := tls.Client(rawBackendConn, upstreamTLS)
+		hctx := e.runCtx
+		if hctx == nil {
+			hctx = context.Background()
+		}
+		var cancel context.CancelFunc
+		if connectTimeout > 0 {
+			hctx, cancel = context.WithTimeout(hctx, connectTimeout)
+		}
+		err := tlsBackend.HandshakeContext(hctx)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
+			logging.Error("[CONN] TLS listener %s: backend %s TLS handshake failed: %v", l.Name, l.Backend, err)
+			return
+		}
+		backendConn = tlsBackend
+	}
+
+	// Notify balancer
+	balancer.OnConnect(originalTarget)
+	defer balancer.OnDisconnect(originalTarget)
 	status = "ok"
 
 	// Bidirectional relay with half-close semantics (relay.go): a backend that
