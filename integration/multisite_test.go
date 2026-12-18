@@ -84,22 +84,22 @@ func TestMultiSite_HTTPS_SNIDispatch(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "api-site",
-			Addr:           proxyAddr,
-			Protocol:       "https",
-			Backend:         "api-be",
-			Port:           port,
-			ServerNames:    []string{"api.example.test"},
-			TLS:            &config.TLSConfig{Cert: apiCert, Key: apiKey},
+			Name:        "api-site",
+			Addr:        proxyAddr,
+			Protocol:    "https",
+			Backend:     "api-be",
+			Port:        port,
+			ServerNames: []string{"api.example.test"},
+			TLS:         &config.TLSConfig{Cert: apiCert, Key: apiKey},
 		},
 		{
-			Name:           "web-site",
-			Addr:           proxyAddr,
-			Protocol:       "https",
-			Backend:         "web-be",
-			Port:           port,
-			DefaultServer:  true, // catch-all
-			TLS:            &config.TLSConfig{Cert: webCert, Key: webKey},
+			Name:          "web-site",
+			Addr:          proxyAddr,
+			Protocol:      "https",
+			Backend:       "web-be",
+			Port:          port,
+			DefaultServer: true, // catch-all
+			TLS:           &config.TLSConfig{Cert: webCert, Key: webKey},
 		},
 	}
 
@@ -208,23 +208,23 @@ func TestMultiSite_HTTP3_PerSiteAltSvc(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "api-h3",
-			Addr:           proxyAddr,
-			Protocol:       "https",
-			Backend:         "api-be",
-			Port:           port,
-			HTTP3:          true, // only this one
-			ServerNames:    []string{"api.example.test"},
-			TLS:            &config.TLSConfig{Cert: apiCert, Key: apiKey},
+			Name:        "api-h3",
+			Addr:        proxyAddr,
+			Protocol:    "https",
+			Backend:     "api-be",
+			Port:        port,
+			HTTP3:       true, // only this one
+			ServerNames: []string{"api.example.test"},
+			TLS:         &config.TLSConfig{Cert: apiCert, Key: apiKey},
 		},
 		{
-			Name:           "web-no-h3",
-			Addr:           proxyAddr,
-			Protocol:       "https",
-			Backend:         "web-be",
-			Port:           port,
-			DefaultServer:  true,
-			TLS:            &config.TLSConfig{Cert: webCert, Key: webKey},
+			Name:          "web-no-h3",
+			Addr:          proxyAddr,
+			Protocol:      "https",
+			Backend:       "web-be",
+			Port:          port,
+			DefaultServer: true,
+			TLS:           &config.TLSConfig{Cert: webCert, Key: webKey},
 		},
 	}
 
@@ -239,7 +239,7 @@ func TestMultiSite_HTTP3_PerSiteAltSvc(t *testing.T) {
 		pool := x509.NewCertPool()
 		pool.AddCert(leaf)
 		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{ServerName: sni, RootCAs: pool},
+			TLSClientConfig:   &tls.Config{ServerName: sni, RootCAs: pool},
 			ForceAttemptHTTP2: true,
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				d := &net.Dialer{Timeout: 2 * time.Second}

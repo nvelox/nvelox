@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -315,11 +314,7 @@ func (h *ProxyEventHandler) serveTCPOpts(clientConn net.Conn, l *ListenerConfig,
 		logging.Error("Balancer '%s' error: %v", backendName, err)
 		return
 	}
-	dialTarget := target
-	if _, _, err := net.SplitHostPort(dialTarget); err != nil {
-		// No port on the server entry: use the listener port (1:1 mapping).
-		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
-	}
+	dialTarget := joinTargetPort(target, l.Port)
 	var upstreamTLS *tls.Config
 	if backend != nil && backend.BackendTLS.Enabled {
 		upstreamTLS, err = l4BackendTLSConfig(baseTLS, backend.BackendTLS, dialTarget, "")

@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log"
 	"net"
@@ -25,6 +27,7 @@ import (
 	"nvelox/core/httpproxy"
 	"nvelox/core/logging"
 	"nvelox/core/metrics"
+	"nvelox/core/middleware"
 	"nvelox/core/replaystate"
 	"nvelox/core/servegate"
 	"nvelox/core/sni"
@@ -160,12 +163,104 @@ type ListenerConfig struct {
 	// tlsConfigPtr holds the live *tls.Config for a running L4 TCP-TLS
 	// listener so SIGHUP can swap certificates / ClientCA atomically.
 	tlsConfigPtr *atomic.Pointer[tls.Config]
+	// tlsConns tracks active L4 TCP-TLS connections and their verified client
+	// certificates so SIGHUP can close connections that fail reloaded client_auth.
+	tlsConns *l4TLSConns
 	// sniRouter holds the live L4 SNI passthrough router when SNIRoutes is set,
 	// swapped atomically on SIGHUP reload.
 	sniRouter atomic.Pointer[sni.Router]
 	// udpRefusals: the sources whose UDP sessions the listener refused
 	// lately (udpsession.go), shared by its sockets.
 	udpRefusals *udpRefusals
+}
+
+// l4TLSConns tracks active L4 TCP-TLS connections and their peer certificates
+// alongside the listener's current ClientAuth policy so Reload can re-verify
+// live connections race-free without missing handshakes completing concurrently.
+type l4TLSConns struct {
+	mu         sync.Mutex
+	clientAuth *tlsutil.ClientAuth
+	conns      map[net.Conn][]*x509.Certificate
+}
+
+func newL4TLSConns(ca *tlsutil.ClientAuth) *l4TLSConns {
+	return &l4TLSConns{
+		clientAuth: ca,
+		conns:      make(map[net.Conn][]*x509.Certificate),
+	}
+}
+
+func (t *l4TLSConns) register(c net.Conn, peerCerts []*x509.Certificate) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !l4ClientCertOK(t.clientAuth, peerCerts) {
+		return false
+	}
+	t.conns[c] = peerCerts
+	return true
+}
+
+func (t *l4TLSConns) unregister(c net.Conn) {
+	t.mu.Lock()
+	delete(t.conns, c)
+	t.mu.Unlock()
+}
+
+func (t *l4TLSConns) reverify(newCA *tlsutil.ClientAuth) int {
+	t.mu.Lock()
+	t.clientAuth = newCA
+	var toClose []net.Conn
+	for c, certs := range t.conns {
+		if !l4ClientCertOK(newCA, certs) {
+			toClose = append(toClose, c)
+			delete(t.conns, c)
+		}
+	}
+	t.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	return len(toClose)
+}
+
+func l4ClientCertOK(ca *tlsutil.ClientAuth, peerCerts []*x509.Certificate) bool {
+	if ca == nil {
+		return true
+	}
+	if len(peerCerts) == 0 {
+		return !ca.Requires()
+	}
+	if ca.Mode != tls.VerifyClientCertIfGiven && ca.Mode != tls.RequireAndVerifyClientCert {
+		return true
+	}
+	if ca.CAs == nil {
+		return false
+	}
+	leaf := peerCerts[0]
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return false
+	}
+	intermediates := x509.NewCertPool()
+	for _, c := range peerCerts[1:] {
+		intermediates.AddCert(c)
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         ca.CAs,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	return err == nil
+}
+
+// joinTargetPort appends port to target when target does not already carry one,
+// properly bracketing bare IPv6 literals via net.JoinHostPort.
+func joinTargetPort(target string, port int) string {
+	if _, _, err := net.SplitHostPort(target); err == nil {
+		return target
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(target, "]"), "[")
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // l4Key identifies an L4 listener across a reload.
@@ -962,6 +1057,11 @@ func (e *Engine) Reload(cfg *config.Config) error {
 				withoutCert = append(withoutCert, fmt.Errorf("L4 TLS listener %s: %w", l.Name, err))
 			} else {
 				running.tlsConfigPtr.Store(nextTLS)
+				if running.tlsConns != nil {
+					if closed := running.tlsConns.reverify(l.clientAuth); closed > 0 {
+						logging.Info("[RELOAD] L4 TLS listener %s: closed %d active connection(s) failing reloaded client_auth policy", l.Name, closed)
+					}
+				}
 				totalRotated++
 			}
 		} else if running.Protocol == "tcp" && running.TLS == nil && l.TLS != nil {
@@ -1232,12 +1332,17 @@ func (e *Engine) reloadL7Sites(expanded []*ListenerConfig) (swapped, added, remo
 		g.sites = make([]*httpproxy.HTTPServer, 0, len(g.l7l))
 		for _, l := range g.l7l {
 			var existingCache *httpproxy.Cache
-			if l.Cache.Enabled {
-				if oldSite, ok := oldSiteByName[l.Name]; ok && reflect.DeepEqual(oldSite.CacheConfig(), l.Cache) {
+			var existingIPRL *middleware.IPRateLimiter
+			if oldSite, ok := oldSiteByName[l.Name]; ok {
+				if l.Cache.Enabled && reflect.DeepEqual(oldSite.CacheConfig(), l.Cache) {
 					existingCache = oldSite.DetachCache()
 				}
+				if l.IPRateLimit.RequestsPerSecond > 0 && oldSite.IPRateLimitConfig() == l.IPRateLimit {
+					existingIPRL = oldSite.DetachIPRateLimiter()
+				}
 			}
-			g.sites = append(g.sites, e.buildL7SiteWithCache(l, existingCache))
+			site := e.buildL7SiteWithPreserved(l, existingCache, existingIPRL)
+			g.sites = append(g.sites, site)
 		}
 		rot, cerr, rerr := bg.ReplaceSitesWithCerts(g.sites)
 		if rerr != nil {
@@ -1446,7 +1551,7 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 				return nil, fmt.Errorf("listener %s: invalid port range %q", l.Name, portStr)
 			}
 			for p := start; p <= end; p++ {
-				lc := mk(fmt.Sprintf("%s-%d", l.Name, p), fmt.Sprintf("%s:%d", host, p), p)
+				lc := mk(fmt.Sprintf("%s-%d", l.Name, p), net.JoinHostPort(host, strconv.Itoa(p)), p)
 				lc.rangeSize, lc.rangeIndex = end-start+1, p-start
 				expanded = append(expanded, lc)
 			}
@@ -1471,43 +1576,48 @@ func ExpandListeners(listeners []config.Listener) ([]*ListenerConfig, error) {
 // Always builds against the engine's CURRENT balancers/backends maps —
 // so a reload that adds/changes backends sees the new state.
 func (e *Engine) buildL7Site(l *ListenerConfig) *httpproxy.HTTPServer {
-	return e.buildL7SiteWithCache(l, nil)
+	return e.buildL7SiteWithPreserved(l, nil, nil)
 }
 
 func (e *Engine) buildL7SiteWithCache(l *ListenerConfig, existingCache *httpproxy.Cache) *httpproxy.HTTPServer {
+	return e.buildL7SiteWithPreserved(l, existingCache, nil)
+}
+
+func (e *Engine) buildL7SiteWithPreserved(l *ListenerConfig, existingCache *httpproxy.Cache, existingIPRL *middleware.IPRateLimiter) *httpproxy.HTTPServer {
 	var rl interface{ Allow() bool }
 	if limiter := e.rateLimiter(l.Name); limiter != nil {
 		rl = limiter
 	}
 	httpL := &httpproxy.ListenerConfig{
-		ProxyTrust:     l.proxyTrust.shared(),
-		Name:           l.Name,
-		Addr:           l.Addr,
-		Protocol:       l.Protocol,
-		Backend:        l.Backend,
-		Port:           l.Port,
-		TLS:            l.TLS,
-		HTTP3:          l.HTTP3,
-		H2C:            l.H2C,
-		Routes:         l.Routes,
-		Headers:        l.Headers,
-		IPAllowlist:    l.IPAllowlist,
-		IPDenylist:     l.IPDenylist,
-		MaxBodySize:    l.MaxBodySize,
-		IPRateLimit:    l.IPRateLimit,
-		ACL:            l.ACL,
-		TrustedProxies: l.TrustedProxies,
-		ServerNames:    l.ServerNames,
-		DefaultServer:  l.DefaultServer,
-		Compression:    l.Compression,
-		ErrorPages:     l.ErrorPages,
-		Buffering:      l.Buffering,
-		Cache:          l.Cache,
-		ExistingCache:  existingCache,
-		RequestID:      l.RequestID,
-		Timeouts:       l.Timeouts,
-		ClientAuth:     l.clientAuth,
-		AccessLogOff:   !l.logsAccess(),
+		ProxyTrust:            l.proxyTrust.shared(),
+		Name:                  l.Name,
+		Addr:                  l.Addr,
+		Protocol:              l.Protocol,
+		Backend:               l.Backend,
+		Port:                  l.Port,
+		TLS:                   l.TLS,
+		HTTP3:                 l.HTTP3,
+		H2C:                   l.H2C,
+		Routes:                l.Routes,
+		Headers:               l.Headers,
+		IPAllowlist:           l.IPAllowlist,
+		IPDenylist:            l.IPDenylist,
+		MaxBodySize:           l.MaxBodySize,
+		IPRateLimit:           l.IPRateLimit,
+		ACL:                   l.ACL,
+		TrustedProxies:        l.TrustedProxies,
+		ServerNames:           l.ServerNames,
+		DefaultServer:         l.DefaultServer,
+		Compression:           l.Compression,
+		ErrorPages:            l.ErrorPages,
+		Buffering:             l.Buffering,
+		Cache:                 l.Cache,
+		ExistingCache:         existingCache,
+		ExistingIPRateLimiter: existingIPRL,
+		RequestID:             l.RequestID,
+		Timeouts:              l.Timeouts,
+		ClientAuth:            l.clientAuth,
+		AccessLogOff:          !l.logsAccess(),
 	}
 	connLimiters := make(map[string]httpproxy.ConnLimiterI)
 	for k, v := range e.ConnLimiters {
@@ -1925,7 +2035,7 @@ func (e *Engine) reconcileBackends(newCfg *config.Config) (added, removed, updat
 			// Active Health Checkers (also restart when BackendTLS is enabled so
 			// in-place CA / client cert rotation propagates to HTTPS/gRPC probes).
 			checkerConfigChanged := serversChanged || balanceChanged || be.HealthCheck.Active != old.HealthCheck.Active ||
-				be.SendProxyV2 != old.SendProxyV2 || tlsConfigChanged
+				be.SendProxyV2 != old.SendProxyV2 || !bytes.Equal(be.SendProxyKey, old.SendProxyKey) || tlsConfigChanged
 			if checkerConfigChanged || (be.BackendTLS.Enabled && e.Checkers[name] != nil) {
 				if c, ok := e.Checkers[name]; ok {
 					c.Stop()
@@ -2036,6 +2146,7 @@ func (e *Engine) startTLSListener(l *ListenerConfig, handler *ProxyEventHandler)
 	cfgPtr := &atomic.Pointer[tls.Config]{}
 	cfgPtr.Store(innerCfg)
 	l.tlsConfigPtr = cfgPtr
+	l.tlsConns = newL4TLSConns(l.clientAuth)
 
 	// Wrapper config delegates every new handshake to the atomic pointer so
 	// SIGHUP can rotate certificates, ClientCA, and ciphers without dropping
@@ -2170,7 +2281,17 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 		}
 	}
 
-	clientSNI := clientConn.ConnectionState().ServerName
+	state := clientConn.ConnectionState()
+	if l.tlsConns != nil {
+		if !l.tlsConns.register(rawConn, state.PeerCertificates) {
+			logging.Info("[CONN] TLS listener %s: closing %s — client certificate rejected by reloaded client_auth policy", l.Name, client)
+			status = "denied"
+			return
+		}
+		defer l.tlsConns.unregister(rawConn)
+	}
+
+	clientSNI := state.ServerName
 
 	// Select backend (one consistent view for this connection, H6)
 	bv := e.backends()
@@ -2208,10 +2329,7 @@ func (e *Engine) handleTLSConn(rawConn net.Conn, tlsConfig *tls.Config, l *Liste
 	}
 
 	originalTarget := target
-	dialTarget := target
-	if _, _, err := net.SplitHostPort(dialTarget); err != nil {
-		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
-	}
+	dialTarget := joinTargetPort(target, l.Port)
 
 	var upstreamTLS *tls.Config
 	if backend != nil && backend.BackendTLS.Enabled {

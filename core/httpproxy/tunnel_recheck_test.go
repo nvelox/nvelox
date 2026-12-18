@@ -262,7 +262,7 @@ func TestWebSocket_ReloadReverifiesClientCert(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodGet, "https://edge.test/ws", nil)
 			req.RemoteAddr = "127.0.0.1:5555"
-			req.TLS = &tls.ConnectionState{ServerName: "edge.test", PeerCertificates: []*x509.Certificate{leaf},
+			req.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: "edge.test", PeerCertificates: []*x509.Certificate{leaf},
 				VerifiedChains: [][]*x509.Certificate{{leaf, pkiA.cert}}}
 			adm := &tunnelAdmission{req: req, backend: "be", target: server, scheme: "http"}
 			proxySide, client := net.Pipe()

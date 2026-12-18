@@ -104,6 +104,7 @@ type HTTPServer struct {
 	// tests may inject their own. nil disables the dynamic check.
 	DynDenylist      *denylist.Dynamic
 	IPRateLimiter    *middleware.IPRateLimiter
+	ipRLDetached     atomic.Bool
 	CircuitBreakers  map[string]CircuitBreakerI
 	MaxBodySize      int64 // 0 = unlimited
 	Compression      config.CompressionConfig
@@ -131,6 +132,13 @@ type HTTPServer struct {
 	altSvcHeader   string
 	closeOnce      sync.Once // guards Close() against double-invocation
 
+	// inflight tracks active ServeHTTP requests and SWR background refreshes
+	// so Close() drains them before closing h3Transports on SIGHUP reloads.
+	inflightMu sync.Mutex
+	inflight   int64
+	closing    bool
+	h3Closed   bool
+
 	// Upgraded (WebSocket) connections relayed through this site, in the
 	// bind group's shared set, and the group's reload generation this site
 	// instance belongs to (see tunnel.go).
@@ -147,29 +155,30 @@ type HTTPServer struct {
 type ListenerConfig struct {
 	// ProxyTrust is the listener's accept_proxy_from: the relays whose
 	// PROXY v2 header names the real client (nil: none).
-	ProxyTrust     *proxy.Trust
-	Name           string
-	Addr           string
-	Protocol       string
-	Backend        string
-	Port           int
-	TLS            *config.TLSConfig
-	HTTP3          bool
-	H2C            bool
-	Routes         []config.RouteConfig
-	Headers        config.HeadersConfig
-	IPAllowlist    []string
-	IPDenylist     []string
-	MaxBodySize    string
-	IPRateLimit    config.IPRateLimitConfig
-	ACL            []config.ACLRule
-	TrustedProxies []string
-	Compression    config.CompressionConfig
-	ErrorPages     map[int]string
-	Buffering      config.BufferingConfig
-	Cache          config.CacheConfig
-	ExistingCache  *Cache
-	RequestID      config.RequestIDConfig
+	ProxyTrust            *proxy.Trust
+	Name                  string
+	Addr                  string
+	Protocol              string
+	Backend               string
+	Port                  int
+	TLS                   *config.TLSConfig
+	HTTP3                 bool
+	H2C                   bool
+	Routes                []config.RouteConfig
+	Headers               config.HeadersConfig
+	IPAllowlist           []string
+	IPDenylist            []string
+	MaxBodySize           string
+	IPRateLimit           config.IPRateLimitConfig
+	ACL                   []config.ACLRule
+	TrustedProxies        []string
+	Compression           config.CompressionConfig
+	ErrorPages            map[int]string
+	Buffering             config.BufferingConfig
+	Cache                 config.CacheConfig
+	ExistingCache         *Cache
+	ExistingIPRateLimiter *middleware.IPRateLimiter
+	RequestID             config.RequestIDConfig
 	// Multi-server-per-port (nginx-style): SNI / Host names this site
 	// answers to, and whether it's the catch-all default for unknown SNI/Host.
 	ServerNames   []string
@@ -255,25 +264,59 @@ func NewHTTPServer(l *ListenerConfig, balancers map[string]lb.Balancer, backends
 		s.ACLEngine = acl.NewEngine(l.ACL)
 	}
 	if l.IPRateLimit.RequestsPerSecond > 0 {
-		s.IPRateLimiter = middleware.NewIPRateLimiter(l.IPRateLimit.RequestsPerSecond, l.IPRateLimit.Burst)
+		if l.ExistingIPRateLimiter != nil {
+			s.IPRateLimiter = l.ExistingIPRateLimiter
+		} else {
+			s.IPRateLimiter = middleware.NewIPRateLimiter(l.IPRateLimit.RequestsPerSecond, l.IPRateLimit.Burst)
+		}
 	}
 
+	s.buildTransports(l, backends)
+
+	// http.Server / TLS / HTTP/3 setup now lives on BindGroup. Site is
+	// just the handler from here on.
+	return s
+}
+
+// referencedBackends returns the set of backend names actually referenced by
+// listener l (its default backend and any route-level backends).
+func referencedBackends(l *ListenerConfig) map[string]struct{} {
+	if l == nil {
+		return nil
+	}
+	refs := make(map[string]struct{}, 1+len(l.Routes))
+	if l.Backend != "" {
+		refs[l.Backend] = struct{}{}
+	}
+	for i := range l.Routes {
+		if l.Routes[i].Backend != "" {
+			refs[l.Routes[i].Backend] = struct{}{}
+		}
+	}
+	return refs
+}
+
+// buildTransports constructs per-backend transports ONLY for backends
+// referenced by this site (avoiding O(sites x global_backends) transport
+// rebuilds on startup and SIGHUP reloads).
+//
+// A backend requiring TLS (backend_tls.enabled, h2, or h3) whose TLS config
+// fails to build gets NO transport and every request to it is answered 502
+// — never plaintext.
+func (s *HTTPServer) buildTransports(l *ListenerConfig, backends map[string]*config.Backend) {
 	// Backend transports, with connection pooling. Each backend gets its own,
 	// carrying its dial and response-header timeouts (backendTimeouts);
 	// backendTransport serves a backend without a config entry. WebSocket
 	// upgrades go through the same transports.
 	s.backendTransport = newBackendTransport(l, nil, nil)
 	s.plainTransports = make(map[string]*http.Transport)
-
-	// Per-backend transports by protocol (http1, h2, h2c, grpc, h3) and TLS.
-	// A backend requiring TLS (backend_tls.enabled, h2, or h3) whose TLS config
-	// fails to build gets NO transport and every request to it is answered 502
-	// — never plaintext.
 	s.backendTransports = make(map[string]*http.Transport)
 	s.h3Transports = make(map[string]*http3.Transport)
 	s.backendSchemes = make(map[string]string)
 	s.backendFastTLS = make(map[string]*tls.Config)
-	for name, be := range backends {
+
+	for name := range referencedBackends(l) {
+		be := backends[name]
 		if be == nil {
 			continue
 		}
@@ -342,10 +385,6 @@ func NewHTTPServer(l *ListenerConfig, balancers map[string]lb.Balancer, backends
 			s.backendFastTLS[name] = fast
 		}
 	}
-
-	// http.Server / TLS / HTTP/3 setup now lives on BindGroup. Site is
-	// just the handler from here on.
-	return s
 }
 
 // Timeouts of an HTTP backend that sets none (nor its listener, for connect).
@@ -746,6 +785,81 @@ func (s *HTTPServer) CacheConfig() config.CacheConfig {
 	return s.Listener.Cache
 }
 
+// IPRateLimitConfig returns the site's per-IP rate-limit configuration, or the
+// zero value if s.Listener is nil.
+func (s *HTTPServer) IPRateLimitConfig() config.IPRateLimitConfig {
+	if s.Listener == nil {
+		return config.IPRateLimitConfig{}
+	}
+	return s.Listener.IPRateLimit
+}
+
+// DetachIPRateLimiter marks the site's per-IP rate limiter as transferred so
+// s.Close() will not stop its cleanup loop, and returns the limiter. In-flight
+// requests on the replaced site may continue calling Allow() safely without
+// racing reload.
+func (s *HTTPServer) DetachIPRateLimiter() *middleware.IPRateLimiter {
+	rl := s.IPRateLimiter
+	if rl != nil {
+		s.ipRLDetached.Store(true)
+	}
+	return rl
+}
+
+// AdoptIPRateLimiter attaches a detached per-IP rate limiter to s before s
+// begins serving requests, stopping any freshly created limiter s previously
+// held.
+func (s *HTTPServer) AdoptIPRateLimiter(rl *middleware.IPRateLimiter) {
+	if rl == nil || rl == s.IPRateLimiter {
+		return
+	}
+	if s.IPRateLimiter != nil && !s.ipRLDetached.Load() {
+		s.IPRateLimiter.Stop()
+	}
+	s.IPRateLimiter = rl
+	s.ipRLDetached.Store(false)
+}
+
+func (s *HTTPServer) beginInflight() {
+	s.inflightMu.Lock()
+	s.inflight++
+	s.inflightMu.Unlock()
+}
+
+func (s *HTTPServer) endInflight() {
+	s.inflightMu.Lock()
+	s.inflight--
+	closeNow := s.closing && s.inflight == 0 && !s.h3Closed
+	if closeNow {
+		s.h3Closed = true
+	}
+	s.inflightMu.Unlock()
+	if closeNow {
+		s.closeH3Transports()
+	}
+}
+
+func (s *HTTPServer) closeH3Transports() {
+	for _, tr := range s.h3Transports {
+		if tr != nil {
+			_ = tr.Close()
+		}
+	}
+	if s.backendTransport != nil {
+		s.backendTransport.CloseIdleConnections()
+	}
+	for _, tr := range s.plainTransports {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+	for _, tr := range s.backendTransports {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
 // cacheAlgs returns the compression algorithm preference list for cache keying
 // when compression is enabled, or nil (defaulting to gzip/identity) otherwise.
 func (s *HTTPServer) cacheAlgs() []string {
@@ -758,11 +872,6 @@ func (s *HTTPServer) cacheAlgs() []string {
 func (s *HTTPServer) Close() {
 	s.closeOnce.Do(func() {
 		closeFCGIPool(s)
-		for _, tr := range s.h3Transports {
-			if tr != nil {
-				_ = tr.Close()
-			}
-		}
 		if s.backendTransport != nil {
 			s.backendTransport.CloseIdleConnections()
 		}
@@ -776,6 +885,16 @@ func (s *HTTPServer) Close() {
 				tr.CloseIdleConnections()
 			}
 		}
+		s.inflightMu.Lock()
+		s.closing = true
+		closeNow := s.inflight == 0 && !s.h3Closed
+		if closeNow {
+			s.h3Closed = true
+		}
+		s.inflightMu.Unlock()
+		if closeNow {
+			s.closeH3Transports()
+		}
 		s.cacheMu.Lock()
 		c := s.ResponseCache
 		s.ResponseCache = nil
@@ -783,7 +902,7 @@ func (s *HTTPServer) Close() {
 		if c != nil {
 			c.Close()
 		}
-		if s.IPRateLimiter != nil {
+		if s.IPRateLimiter != nil && !s.ipRLDetached.Load() {
 			s.IPRateLimiter.Stop()
 		}
 	})
@@ -796,6 +915,9 @@ func (s *HTTPServer) Close() {
 // with the status the client was actually sent — denials, rate limits,
 // redirects, cache hits and proxy errors included.
 func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.beginInflight()
+	defer s.endInflight()
+
 	start := time.Now()
 	serverW := w // http.MaxBytesReader needs the server's own writer (it closes the connection after a 413)
 	// The listener's read and write limits: how long the client may stall
@@ -865,6 +987,13 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			logging.AccessHTTP(clientIP, r.Host, r.Method, logPath, r.Proto, rec.statusForLog(), rec.bytesForLog(), duration, upstream, userAgent,
 				fetchSite, fetchDest, r.TLS != nil, reqID, s.Listener.Name)
 		}()
+	}
+
+	if r.Host != "" {
+		if _, ok := parseValidHostHeader(r.Host); !ok {
+			s.serveError(w, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// ip_denylist, the dynamic denylist, ip_allowlist.
@@ -1537,6 +1666,11 @@ func dropForwardingAliases(h http.Header) {
 // X-Forwarded-For line the trusted peer sent is kept, joined in order.
 func (s *HTTPServer) applyForwardedHeaders(dst http.Header, in *http.Request) {
 	dropForwardingAliases(dst)
+	// Never forward path-override headers upstream, even from trusted proxies:
+	// downstream frameworks (Symfony, IIS, Express, etc.) may honor them to
+	// bypass ACLs or route restrictions enforced on the request URI.
+	dst.Del("X-Original-URL")
+	dst.Del("X-Rewrite-URL")
 	peer := peerHost(in.RemoteAddr)
 	proto := "http"
 	if in.TLS != nil {

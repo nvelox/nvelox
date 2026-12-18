@@ -2,6 +2,7 @@ package httpproxy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +72,11 @@ type BindGroup struct {
 	// their client-certificate policy, chosen per handshake by SNI.
 	tlsBase *tls.Config
 
+	// tlsReloadMu serializes ReloadCerts / session-ticket rotation and guards
+	// clientCfgCache (cached per-(site, caEpoch) handshake configs).
+	tlsReloadMu    sync.Mutex
+	clientCfgCache map[clientCfgCacheKey]cachedClientCfg
+
 	// serveGate holds serving back until it opens (nil: serve at once);
 	// gateDone ends the wait at shutdown (core/servegate).
 	serveGate *servegate.Gate
@@ -112,6 +119,16 @@ type siteSet struct {
 	wildcard        []*HTTPServer                    // sites with leftmost-wildcard names
 	wildcardEntries []tlsutil.SiteEntry[*HTTPServer] // pre-built for tlsutil.MatchSite
 	defaultSite     *HTTPServer                      // explicit default_server, else first site
+}
+
+type clientCfgCacheKey struct {
+	site  string
+	epoch uint64
+}
+
+type cachedClientCfg struct {
+	ca  *tlsutil.ClientAuth
+	cfg *tls.Config
 }
 
 // tlsState is the immutable snapshot of every site's loaded cert for
@@ -347,6 +364,16 @@ func (g *BindGroup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if r.Host != "" {
+		if _, ok := parseValidHostHeader(r.Host); !ok {
+			if ss.defaultSite != nil {
+				ss.defaultSite.serveError(w, http.StatusBadRequest)
+			} else {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+			}
+			return
+		}
+	}
 	site := g.siteFor(ss, r)
 	if !g.clientAuthOK(ss, site, r) {
 		site.serveError(w, http.StatusMisdirectedRequest)
@@ -367,15 +394,11 @@ func (g *BindGroup) siteForHost(ss *siteSet, host string) *HTTPServer {
 	if len(ss.all) == 1 {
 		return ss.all[0]
 	}
-	// Strip port if present without corrupting portless bracketed IPv6 literals.
-	if strings.HasPrefix(host, "[") {
-		if end := strings.IndexByte(host, ']'); end != -1 {
-			host = host[1:end]
-		}
-	} else if idx := strings.LastIndexByte(host, ':'); idx != -1 && strings.IndexByte(host, ':') == idx {
-		host = host[:idx]
+	parsed, ok := parseValidHostHeader(host)
+	if !ok {
+		return ss.defaultSite
 	}
-	return g.pickSite(ss, host)
+	return g.pickSite(ss, parsed)
 }
 
 // clientAuthOK enforces a site's client_auth on the request, not only on the
@@ -389,9 +412,13 @@ func (g *BindGroup) siteForHost(ss *siteSet, host string) *HTTPServer {
 // is still valid against the site's current CA pool and validity window.
 func (g *BindGroup) clientAuthOK(ss *siteSet, site *HTTPServer, r *http.Request) bool {
 	ca, configured := g.clientAuthOf(site)
-	if configured && ca == nil {
-		// Configured but not found in the TLS snapshot: refuse (fail closed).
-		return r.TLS == nil
+	if configured {
+		// Fail closed whenever client_auth is configured and either the policy
+		// failed to load, the request did not arrive over TLS, or the TLS
+		// handshake has not completed.
+		if ca == nil || r.TLS == nil || !r.TLS.HandshakeComplete {
+			return false
+		}
 	}
 	if ca == nil || r.TLS == nil {
 		return true
@@ -658,7 +685,9 @@ func (g *BindGroup) ReplaceSitesWithCerts(newSites []*HTTPServer) (rotated int, 
 		s.setTunnelSet(&g.tunnels, gen)
 	}
 	g.sites.Store(buildSiteSet(newSites))
-	g.caEpoch.Add(1)
+	if !g.ServesTLS() {
+		g.caEpoch.Add(1)
+	}
 	g.warnH3RelayNeedsRestart()
 	if g.httpServer != nil && g.anyH2C() != g.h2cActive {
 		logging.Warn("[HTTP] bind group %s: h2c setting changed on reload (%v -> %v); restart required for listener protocol change",
@@ -680,16 +709,25 @@ func (g *BindGroup) ReplaceSitesWithCerts(newSites []*HTTPServer) (rotated int, 
 		g.recheckTunnel(t)
 	}
 
-	// Close every old instance that is not part of the new list.
+	// Close every old instance that is not part of the new list, and evict
+	// any replaced fast-path *web.Site instances from ngx/web loop pools so
+	// idle upstream connections and replaced site graphs are freed immediately.
 	if oldSet != nil {
 		kept := make(map[*HTTPServer]struct{}, len(newSites))
 		for _, s := range newSites {
 			kept[s] = struct{}{}
 		}
+		var evicted []*web.Site
 		for _, old := range oldSet.all {
 			if _, ok := kept[old]; !ok {
+				if fs := old.fastCfg.Load(); fs != nil {
+					evicted = append(evicted, fs)
+				}
 				old.Close()
 			}
+		}
+		if g.fast != nil && len(evicted) > 0 {
+			g.fast.EvictSites(evicted)
 		}
 	}
 	return rotated, certErr, nil
@@ -966,6 +1004,49 @@ type siteCert struct {
 	// certificate requested (the shared config is used).
 	clientAuth *tlsutil.ClientAuth
 	clientCfg  *tls.Config
+	isDefault  bool
+}
+
+// clientAuthEqual reports whether two client-certificate policies have the
+// same verification mode and identical CA root sets.
+func clientAuthEqual(a, b *tlsutil.ClientAuth) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Mode != b.Mode {
+		return false
+	}
+	if a.CAs == nil && b.CAs == nil {
+		return true
+	}
+	if a.CAs == nil || b.CAs == nil {
+		return false
+	}
+	return a.CAs.Equal(b.CAs)
+}
+
+// rotateSessionTicketKeys replaces the TLS session ticket encryption keys on
+// the bind group's TLS configs with a fresh random 32-byte key so pre-reload
+// session tickets and 0-RTT resumptions cannot bypass updated mTLS rules.
+func (g *BindGroup) rotateSessionTicketKeys() {
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		logging.Error("[TLS] bind group %s: failed to generate session ticket key: %v", g.addr, err)
+		return
+	}
+	keys := [][32]byte{key}
+	if g.tlsBase != nil {
+		g.tlsBase.SetSessionTicketKeys(keys)
+	}
+	if g.httpServer != nil && g.httpServer.TLSConfig != nil {
+		g.httpServer.TLSConfig.SetSessionTicketKeys(keys)
+	}
+	if g.http3Server != nil && g.http3Server.TLSConfig != nil {
+		g.http3Server.TLSConfig.SetSessionTicketKeys(keys)
+	}
 }
 
 // buildTLSConfig constructs the shared *tls.Config for the group and
@@ -995,14 +1076,16 @@ func (g *BindGroup) buildTLSConfig() (*tls.Config, error) {
 	if err := tlsutil.ApplyTLSVersionAndCiphers(tlsCfg, *g.primary.Listener.TLS); err != nil {
 		return nil, fmt.Errorf("TLS bind group %s: %v", g.addr, err)
 	}
+	g.tlsReloadMu.Lock()
 	g.tlsBase = tlsCfg
-
-	state, err := g.loadCertState()
+	g.clientCfgCache = nil
+	epoch := g.caEpoch.Add(1)
+	state, err := g.loadCertStateLocked(epoch)
+	g.tlsReloadMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	g.tlsState.Store(state)
-	g.caEpoch.Add(1)
 	// Set Certificates to a single-element slice so callers/tooling that
 	// inspect c.Certificates see something sensible. The actual cert
 	// served at handshake time comes from GetCertificate.
@@ -1024,6 +1107,27 @@ func (g *BindGroup) siteClientConfig(ca *tlsutil.ClientAuth) *tls.Config {
 	return c
 }
 
+// cachedSiteClientConfigLocked returns a pre-cached per-(site, caEpoch) client
+// handshake config when available and matching ca, avoiding repeated
+// tls.Config.Clone calls on reloads where client_auth did not change.
+// Caller holds g.tlsReloadMu.
+func (g *BindGroup) cachedSiteClientConfigLocked(siteName string, ca *tlsutil.ClientAuth, epoch uint64) *tls.Config {
+	if ca == nil || g.tlsBase == nil {
+		return nil
+	}
+	key := clientCfgCacheKey{site: siteName, epoch: epoch}
+	if g.clientCfgCache != nil {
+		if entry, ok := g.clientCfgCache[key]; ok && entry.cfg != nil && clientAuthEqual(entry.ca, ca) {
+			return entry.cfg
+		}
+	} else {
+		g.clientCfgCache = make(map[clientCfgCacheKey]cachedClientCfg)
+	}
+	c := g.siteClientConfig(ca)
+	g.clientCfgCache[key] = cachedClientCfg{ca: ca, cfg: c}
+	return c
+}
+
 // loadSiteClientAuth returns a site's client-certificate policy: the one the
 // engine parsed (Listener.ClientAuth), else parsed here from its TLS config.
 func loadSiteClientAuth(s *HTTPServer) (*tlsutil.ClientAuth, error) {
@@ -1038,14 +1142,14 @@ func loadSiteClientAuth(s *HTTPServer) (*tlsutil.ClientAuth, error) {
 // than the site being served without its client check.
 var failClosedClientAuth = &tlsutil.ClientAuth{Mode: tls.RequireAndVerifyClientCert, CAs: x509.NewCertPool()}
 
-// loadCertState walks the group's sites and reads each TLS cert/key from
+// loadCertStateLocked walks the group's sites and reads each TLS cert/key from
 // disk. Returns a fresh tlsState ready to publish, or an error if any
-// site's cert fails to load. Used both at Start and by ReloadCerts.
+// site's cert fails to load. Caller holds g.tlsReloadMu.
 //
 // Note: all-or-nothing during initial Start — if any cert is broken at
 // startup we refuse to listen. ReloadCerts handles partial failure
 // differently (keeps the prior cert for that site).
-func (g *BindGroup) loadCertState() (*tlsState, error) {
+func (g *BindGroup) loadCertStateLocked(epoch uint64) (*tlsState, error) {
 	sites := g.siteList()
 	if len(sites) == 0 {
 		return nil, fmt.Errorf("bind group %s: no sites", g.addr)
@@ -1070,7 +1174,8 @@ func (g *BindGroup) loadCertState() (*tlsState, error) {
 			cert:       &cert,
 			site:       s,
 			clientAuth: ca,
-			clientCfg:  g.siteClientConfig(ca),
+			clientCfg:  g.cachedSiteClientConfigLocked(s.Listener.Name, ca, epoch),
+			isDefault:  s.Listener.DefaultServer,
 		})
 		if s.Listener.DefaultServer || defaultCert == nil {
 			c := certs[len(certs)-1]
@@ -1140,6 +1245,9 @@ func buildTLSState(certs []siteCert, defaultCert *siteCert) *tlsState {
 // Returns the number of certs that were actually rotated (i.e. their
 // raw bytes changed). Zero means no-op; logging.Info can show the count.
 func (g *BindGroup) ReloadCerts() (int, error) {
+	g.tlsReloadMu.Lock()
+	defer g.tlsReloadMu.Unlock()
+
 	prev := g.tlsState.Load()
 	if prev == nil {
 		// No initial snapshot — bind group never started. Caller bug.
@@ -1156,9 +1264,10 @@ func (g *BindGroup) ReloadCerts() (int, error) {
 
 	sites := g.siteList()
 	certs := make([]siteCert, 0, len(sites))
-	var defaultCert *siteCert
+	seenNames := make(map[string]struct{}, len(sites))
 	var without []error // the sites left without a certificate
 	rotated := 0
+	caChanged := false
 	for _, s := range sites {
 		if s.Listener.TLS == nil || s.Listener.TLS.Cert == "" {
 			continue
@@ -1173,48 +1282,79 @@ func (g *BindGroup) ReloadCerts() (int, error) {
 				s.Listener.Name, caErr)
 			ca = failClosedClientAuth
 		}
+		old, hasOld := prevByName[s.Listener.Name]
 		cert, err := config.LoadKeyPair(s.Listener.TLS.Cert, s.Listener.TLS.Key)
+		var loadedCert *tls.Certificate
 		if err != nil {
-			old, ok := prevByName[s.Listener.Name]
-			if !ok {
+			if !hasOld {
 				without = append(without, fmt.Errorf("site %s: cert reload failed and no previous cert to fall back to: %v",
 					s.Listener.Name, err))
 				continue
 			}
 			logging.Warn("[TLS] site %s: cert reload failed, keeping previous cert: %v",
 				s.Listener.Name, err)
-			certs = append(certs, siteCert{
-				patterns:   s.Listener.ServerNames,
-				cert:       old.cert,
-				site:       s,
-				clientAuth: ca,
-				clientCfg:  g.siteClientConfig(ca),
-			})
+			loadedCert = old.cert
 		} else {
-			if old, ok := prevByName[s.Listener.Name]; ok && !certBytesEqual(old.cert, &cert) {
+			if hasOld && !certBytesEqual(old.cert, &cert) {
 				rotated++
-			} else if !ok {
+			} else if !hasOld {
 				rotated++ // new site since last load
 			}
-			certs = append(certs, siteCert{
-				patterns:   s.Listener.ServerNames,
-				cert:       &cert,
-				site:       s,
-				clientAuth: ca,
-				clientCfg:  g.siteClientConfig(ca),
-			})
+			loadedCert = &cert
 		}
-		if s.Listener.DefaultServer || defaultCert == nil {
-			c := certs[len(certs)-1]
-			defaultCert = &c
+		seenNames[s.Listener.Name] = struct{}{}
+		if !hasOld {
+			if ca != nil {
+				caChanged = true
+			}
+		} else {
+			if !clientAuthEqual(old.clientAuth, ca) {
+				caChanged = true
+			} else if (old.clientAuth != nil || ca != nil) &&
+				(!slices.Equal(old.patterns, s.Listener.ServerNames) || old.isDefault != s.Listener.DefaultServer) {
+				caChanged = true
+			}
 		}
+		certs = append(certs, siteCert{
+			patterns:   s.Listener.ServerNames,
+			cert:       loadedCert,
+			site:       s,
+			clientAuth: ca,
+			isDefault:  s.Listener.DefaultServer,
+		})
 	}
 	if len(certs) == 0 {
 		return 0, errors.Join(append(without, fmt.Errorf("bind group %s: no TLS-enabled sites after reload", g.addr))...)
 	}
+	if !caChanged {
+		for _, c := range prev.certs {
+			if c.site == nil || c.clientAuth == nil {
+				continue
+			}
+			if _, ok := seenNames[c.site.Listener.Name]; !ok {
+				caChanged = true
+				break
+			}
+		}
+	}
+
+	epoch := g.caEpoch.Load()
+	if caChanged {
+		epoch = g.caEpoch.Add(1)
+		g.rotateSessionTicketKeys()
+		g.clientCfgCache = nil
+	}
+
+	var defaultCert *siteCert
+	for i := range certs {
+		certs[i].clientCfg = g.cachedSiteClientConfigLocked(certs[i].site.Listener.Name, certs[i].clientAuth, epoch)
+		if certs[i].isDefault || defaultCert == nil {
+			c := certs[i]
+			defaultCert = &c
+		}
+	}
 
 	g.tlsState.Store(buildTLSState(certs, defaultCert))
-	g.caEpoch.Add(1)
 	return rotated, errors.Join(without...)
 }
 

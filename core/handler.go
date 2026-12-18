@@ -53,6 +53,7 @@ type ConnContext struct {
 	Buffer        [][]byte    // Pending datagrams received before backend is connected
 	bufferBytes   int         // Total bytes across Buffer
 	poolKey       string      // Key in engine.UDPPool for removal in OnClose
+	udpSession    *UDPSession // Pooled UDP session linked to this client conn
 	BackendServer string      // Original value from balancer.Next() (matches conns map key)
 	BalancerRef   lb.Balancer // Reference for OnDisconnect in OnClose
 	// L4 access logging (one record per connection at close, via logging.AccessL4):
@@ -311,19 +312,27 @@ func (h *ProxyEventHandler) OnClose(c *udpConn, err error) {
 	slotHeld, sessionIP, limiter := ctx.slotHeld, ctx.sessionIP, ctx.limiter
 	listener := ctx.listener
 	poolKey := ctx.poolKey
+	udpSession := ctx.udpSession
 	ctx.PeerConn = nil // prevent double-close
 	ctx.poolKey = ""
+	ctx.udpSession = nil
 	ctx.Buffer = nil
 	ctx.bufferBytes = 0
 	ctx.closed = true // a late OnData must not charge the released session
 	ctx.limiter = nil
 	ctx.Mu.Unlock()
 
-	if poolKey != "" && h.engine != nil && h.engine.UDPPool != nil {
-		h.engine.UDPPool.Remove(poolKey)
-	}
-	if peer != nil {
-		peer.Close()
+	// Only close the shared pooled backend socket when this udpConn is still
+	// the active owner of udpSession; if a newer client conn already reused
+	// the pooled session via UDPPool.Get, leave its backend socket open.
+	ownsBackend := udpSession == nil || udpSession.clientConn.CompareAndSwap(c, nil)
+	if ownsBackend {
+		if poolKey != "" && h.engine != nil && h.engine.UDPPool != nil {
+			h.engine.UDPPool.Remove(poolKey)
+		}
+		if peer != nil {
+			peer.Close()
+		}
 	}
 
 	// Notify balancer of disconnection (for LeastConn tracking)
@@ -610,12 +619,8 @@ func (h *ProxyEventHandler) connectBackend(clientConn *udpConn, clientCtx *ConnC
 	clientCtx.BalancerRef = balancer
 	clientCtx.Mu.Unlock()
 
-	// Normalize target for dialing
-	dialTarget := target
-	if _, _, err := net.SplitHostPort(dialTarget); err != nil {
-		// Valid assumption: missing port, use listener port (1:1 mapping)
-		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
-	}
+	// Normalize target for dialing (1:1 mapping uses listener port when omitted)
+	dialTarget := joinTargetPort(target, l.Port)
 
 	// These sessions are UDP only; plain TCP runs serveTCP (l4tcp.go).
 	h.connectBackendUDP(clientConn, clientCtx, dialTarget, backend, l)
@@ -685,6 +690,8 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 		}
 		clientCtx.PeerConn, clientCtx.peerSent = session.BackendConn, &session.sent
 		clientCtx.poolKey = poolKey
+		clientCtx.udpSession = session
+		session.clientConn.Store(clientConn)
 		if !acceptInbound {
 			clientCtx.ProxyHeader = proxyHdr // else OnData builds it from the real client
 		}
@@ -752,9 +759,11 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 			Target:      target,
 			LastActive:  time.Now(),
 		}
+		session.clientConn.Store(clientConn)
 		h.engine.UDPPool.Put(poolKey, session)
 		clientCtx.PeerConn, clientCtx.peerSent = backendConn, &session.sent
 		clientCtx.poolKey = poolKey
+		clientCtx.udpSession = session
 		if !acceptInbound {
 			clientCtx.ProxyHeader = proxyHdr // else OnData builds it from the real client
 		}
@@ -794,12 +803,20 @@ func (h *ProxyEventHandler) connectBackendUDP(clientConn *udpConn, clientCtx *Co
 		// responses lost data.
 		timeout := noReply
 		var writeErr error
-		deliver := func(b []byte) { _, writeErr = clientConn.Write(b) }
+		deliver := func(b []byte) {
+			if cc := session.clientConn.Load(); cc != nil {
+				_, writeErr = cc.Write(b)
+			} else {
+				writeErr = net.ErrClosed
+			}
+		}
 		for {
 			backendConn.SetReadDeadline(time.Now().Add(timeout))
 			if err := reader.read(deliver); err != nil || writeErr != nil {
 				h.engine.UDPPool.Remove(poolKey)
-				clientConn.Close()
+				if cc := session.clientConn.Load(); cc != nil {
+					cc.Close()
+				}
 				return
 			}
 			timeout = udpIdleTimeout

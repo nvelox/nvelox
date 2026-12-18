@@ -71,10 +71,10 @@ func TestTLS_EndToEnd(t *testing.T) {
 		Logging: config.LoggingConfig{Level: "debug"},
 		Listeners: []config.Listener{
 			{
-				Name:           "tls-test",
-				Bind:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-				Protocol:       "tcp",
-				Backend:         "tls-pool",
+				Name:     "tls-test",
+				Bind:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+				Protocol: "tcp",
+				Backend:  "tls-pool",
 			},
 		},
 		Backends: []config.Backend{
@@ -89,11 +89,11 @@ func TestTLS_EndToEnd(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "tls-test",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Protocol:       "tcp",
-			Backend:         "tls-pool",
-			Port:           proxyPort,
+			Name:     "tls-test",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Protocol: "tcp",
+			Backend:  "tls-pool",
+			Port:     proxyPort,
 			TLS: &config.TLSConfig{
 				Cert: certFile,
 				Key:  keyFile,
@@ -163,10 +163,10 @@ func TestTLS_PlaintextClientFails(t *testing.T) {
 		Logging: config.LoggingConfig{Level: "debug"},
 		Listeners: []config.Listener{
 			{
-				Name:           "tls-plain-test",
-				Bind:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-				Protocol:       "tcp",
-				Backend:         "tls-pool2",
+				Name:     "tls-plain-test",
+				Bind:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+				Protocol: "tcp",
+				Backend:  "tls-pool2",
 			},
 		},
 		Backends: []config.Backend{
@@ -181,11 +181,11 @@ func TestTLS_PlaintextClientFails(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "tls-plain-test",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Protocol:       "tcp",
-			Backend:         "tls-pool2",
-			Port:           proxyPort,
+			Name:     "tls-plain-test",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Protocol: "tcp",
+			Backend:  "tls-pool2",
+			Port:     proxyPort,
 			TLS: &config.TLSConfig{
 				Cert: certFile,
 				Key:  keyFile,
@@ -236,11 +236,11 @@ func TestTLS_InvalidCertFails(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "bad-tls",
-			Addr:           "127.0.0.1:19999",
-			Protocol:       "tcp",
-			Backend:         "pool",
-			Port:           19999,
+			Name:     "bad-tls",
+			Addr:     "127.0.0.1:19999",
+			Protocol: "tcp",
+			Backend:  "pool",
+			Port:     19999,
 			TLS: &config.TLSConfig{
 				Cert: certFile,
 				Key:  keyFile,

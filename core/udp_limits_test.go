@@ -283,8 +283,8 @@ func TestUDPSessionLimiter(t *testing.T) {
 	if total, forA := s.count(a); total != 0 || forA != 0 {
 		t.Fatalf("after release: total=%d a=%d", total, forA)
 	}
-	if len(s.perIP) != 0 {
-		t.Fatalf("per-IP map not emptied: %v", s.perIP)
+	if n := s.trackedIPs(); n != 0 {
+		t.Fatalf("per-IP shards not emptied: %d entries remaining", n)
 	}
 	// IPv4-mapped addresses fold onto the IPv4 key.
 	if addrKey(net.ParseIP("::ffff:192.0.2.1")) != a || addrKey(nil).IsValid() {

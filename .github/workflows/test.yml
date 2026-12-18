@@ -1,10 +1,16 @@
 name: Test
 
-# main only. A pull request gets no run here: the tests need the private
-# engine, and its read key goes to no branch but main (see the job's
-# environment). Changes are tested in full before they are merged.
+# Push to main runs the full race-enabled test suite with access to the private
+# ngx module (environment: ngx-engine, restricted to main and v* tags). Pull
+# requests run PR-safe format checks without exposing the ngx deploy key.
 on:
   push:
+    branches: [ main ]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+  pull_request:
     branches: [ main ]
     paths:
       - '**.go'
@@ -16,7 +22,29 @@ permissions:
   contents: read
 
 jobs:
+  fmt:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+    - name: Set up Go
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: '1.27.x'
+        check-latest: true
+
+    - name: Check gofmt
+      run: |
+        unformatted=$(gofmt -l .)
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files:"
+          echo "$unformatted"
+          exit 1
+        fi
+
   test:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # The engine's read key is a secret of the environment ngx-engine, which
     # only main and release tags (v*) may use: whoever can push a branch
@@ -53,4 +81,4 @@ jobs:
       run: go build -v ./...
 
     - name: Test
-      run: go test -v ./...
+      run: go test -race -count=1 ./...

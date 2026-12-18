@@ -921,7 +921,8 @@ func TestFastPath_UntrustedForwardingClaimsMatchNetHTTP(t *testing.T) {
 				for _, name := range []string{h, strings.ToLower(h), strings.ToUpper(h)} {
 					exchange(t, addr, "GET /claims HTTP/1.1\r\nHost: h\r\n"+name+": claimed\r\nX-Kept: yes\r\n\r\n", "GET")
 					got := be.last().Header
-					if kept := got.Get(h) == "claimed"; kept != trusted || got.Get("X-Kept") != "yes" {
+					wantKept := trusted && h != "X-Original-URL" && h != "X-Rewrite-URL"
+					if kept := got.Get(h) == "claimed"; kept != wantKept || got.Get("X-Kept") != "yes" {
 						t.Errorf("%s sent as %q, peer trusted %v: the backend got %q (and X-Kept %q)", h, name, trusted, got.Get(h), got.Get("X-Kept"))
 					}
 				}

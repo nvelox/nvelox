@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/andybalholm/brotli v1.3.0
 	github.com/klauspost/compress v1.21.0
-	github.com/nvelox/ngx v0.6.0
+	github.com/nvelox/ngx v0.6.1-0.20261218101626-af9b87c73756
 	github.com/pires/go-proxyproto v0.8.1
 	github.com/quic-go/quic-go v0.59.1
 	github.com/yookoala/gofast v0.8.0

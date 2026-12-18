@@ -470,11 +470,7 @@ func (u *udpFast) Target(s *relay.UDPSession) (relay.UDPTarget, bool) {
 		return relay.UDPTarget{}, false
 	}
 	d.target, d.balancer = target, balancer
-	dialTarget := target
-	if _, _, err := net.SplitHostPort(dialTarget); err != nil {
-		// No port on the server entry: the listener's port (1:1 mapping).
-		dialTarget = fmt.Sprintf("%s:%d", dialTarget, l.Port)
-	}
+	dialTarget := joinTargetPort(target, l.Port)
 	// PROXY v2 with every datagram: the source is the client, the
 	// destination the listener address the client sent to (not the
 	// backend), so one backend socket can serve a whole port range. A

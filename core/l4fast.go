@@ -255,10 +255,7 @@ func (f *l4FastServer) Target(s *relay.TCPSession) (relay.TCPTarget, bool) {
 		return relay.TCPTarget{}, false
 	}
 	d.target, d.balancer = target, balancer
-	t := relay.TCPTarget{Addr: target, ConnectTimeout: l.Timeouts.ParseConnect()}
-	if _, _, err := net.SplitHostPort(t.Addr); err != nil {
-		t.Addr = fmt.Sprintf("%s:%d", t.Addr, l.Port)
-	}
+	t := relay.TCPTarget{Addr: joinTargetPort(target, l.Port), ConnectTimeout: l.Timeouts.ParseConnect()}
 	if backend != nil && backend.Timeouts.Connect != "" {
 		t.ConnectTimeout = backend.Timeouts.ParseConnect()
 	}

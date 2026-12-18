@@ -445,6 +445,12 @@ func packHeaderPartsFromBytes(dst *[37]byte, header []byte) error {
 	tp := proxyproto.AddressFamilyAndProtocol(header[13])
 	dst[0] = byte(tp)
 	switch tp {
+	case proxyproto.UNSPEC:
+		if proxyproto.ProtocolVersionAndCommand(header[12]) != proxyproto.LOCAL {
+			return ErrBadHeader
+		}
+		clear(dst[:])
+		return nil
 	case proxyproto.TCPv4, proxyproto.UDPv4:
 		if len(body) < 12 {
 			return ErrBadHeader
@@ -600,6 +606,11 @@ func signatureMACv2(key []byte, h *proxyproto.Header, ts, counter uint64, ends E
 }
 
 func packHeaderParts(dst *[37]byte, h *proxyproto.Header) error {
+	if h.Command == proxyproto.LOCAL && h.TransportProtocol == proxyproto.UNSPEC {
+		clear(dst[:])
+		dst[0] = byte(h.TransportProtocol)
+		return nil
+	}
 	srcIP, srcPort, err := addrParts(h.SourceAddr)
 	if err != nil {
 		return fmt.Errorf("source: %w", err)

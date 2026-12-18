@@ -22,10 +22,10 @@ func TestRateLimit_RejectsExcess(t *testing.T) {
 		Logging: config.LoggingConfig{Level: "debug"},
 		Listeners: []config.Listener{
 			{
-				Name:           "rl-test",
-				Bind:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-				Protocol:       "tcp",
-				Backend:         "rl-pool",
+				Name:     "rl-test",
+				Bind:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+				Protocol: "tcp",
+				Backend:  "rl-pool",
 				RateLimit: config.RateLimitConfig{
 					ConnectionsPerSecond: 5,
 					Burst:                3,
@@ -44,11 +44,11 @@ func TestRateLimit_RejectsExcess(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "rl-test",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Protocol:       "tcp",
-			Backend:         "rl-pool",
-			Port:           proxyPort,
+			Name:     "rl-test",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Protocol: "tcp",
+			Backend:  "rl-pool",
+			Port:     proxyPort,
 			RateLimit: config.RateLimitConfig{
 				ConnectionsPerSecond: 5,
 				Burst:                3,

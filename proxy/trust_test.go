@@ -47,8 +47,8 @@ func TestParseStreamStrict(t *testing.T) {
 	}
 
 	local := v2Header(t, &proxyproto.Header{Version: 2, Command: proxyproto.LOCAL, TransportProtocol: proxyproto.UNSPEC})
-	if done, h, consumed, err := ParseStreamStrict(local); !done || h != nil || err != nil || consumed != len(local) {
-		t.Fatalf("LOCAL: done=%v h=%v consumed=%d err=%v, want no client and no error", done, h, consumed, err)
+	if done, h, consumed, err := ParseStreamStrict(local); !done || h == nil || h.Command != proxyproto.LOCAL || err != nil || consumed != len(local) {
+		t.Fatalf("LOCAL: done=%v h=%v consumed=%d err=%v, want parsed LOCAL header and no error", done, h, consumed, err)
 	}
 
 	// Anything else at the start is no header, from its first byte on.
@@ -206,6 +206,14 @@ func TestStreamClient(t *testing.T) {
 	}
 	udp := proxyproto.HeaderProxyFromAddrs(2, &net.UDPAddr{IP: net.ParseIP("203.0.113.7"), Port: 4444}, &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443})
 	local := &proxyproto.Header{Version: 2, Command: proxyproto.LOCAL, TransportProtocol: proxyproto.UNSPEC}
+	localSigned := &proxyproto.Header{Version: 2, Command: proxyproto.LOCAL, TransportProtocol: proxyproto.UNSPEC}
+	if err := SignHeader(localSigned, key, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	localSignedV2 := &proxyproto.Header{Version: 2, Command: proxyproto.LOCAL, TransportProtocol: proxyproto.UNSPEC}
+	if err := SignHeaderFrom(localSignedV2, key, time.Now(), testEnds); err != nil {
+		t.Fatal(err)
+	}
 	// Version 2, made for the relay's connection with the ends testEnds.
 	signedV2 := proxyproto.HeaderProxyFromAddrs(2, &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 4444}, &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443})
 	if err := SignHeaderFrom(signedV2, key, time.Now(), testEnds); err != nil {
@@ -223,7 +231,11 @@ func TestStreamClient(t *testing.T) {
 	}{
 		"a client":                  {open, v2Header(t, tcp), nil, "203.0.113.7:4444", ""},
 		"LOCAL":                     {open, v2Header(t, local), nil, "", ""},
-		"LOCAL with keys":           {keyed, v2Header(t, local), nil, "", ""},
+		"LOCAL unsigned with keys":  {keyed, v2Header(t, local), nil, "", RefusedSignature},
+		"LOCAL signed v1 with keys": {keyed, v2Header(t, localSigned), nil, "", ""},
+		"LOCAL signed v2 with keys": {keyed, v2Header(t, localSignedV2), nil, "", ""},
+		"LOCAL signed v2 required":  {required, v2Header(t, localSignedV2), nil, "", ""},
+		"LOCAL signed v1 required":  {required, v2Header(t, localSigned), nil, "", RefusedSignature},
 		"a datagram's header":       {open, v2Header(t, udp), nil, "", RefusedMalformed},
 		"signed, keys set":          {keyed, v2Header(t, signed), nil, "203.0.113.7:4444", ""},
 		"signed, no keys":           {open, v2Header(t, signed), nil, "203.0.113.7:4444", ""},

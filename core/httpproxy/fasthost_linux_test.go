@@ -38,6 +38,13 @@ func TestFastSite_FromTheConfiguration(t *testing.T) {
 			{Match: config.RouteMatch{PathPrefix: "/old/"}, Redirect: config.RedirectConfig{URL: "/new"}},
 			{Match: config.RouteMatch{PathPrefix: "/spa/"}, Backend: "app", TryFiles: config.TryFilesConfig{Files: []string{"$uri"}}},
 			{Match: config.RouteMatch{PathPrefix: "/cached/"}, Backend: "app", Expires: "1h"},
+			{Match: config.RouteMatch{PathPrefix: "/signed/"}, Backend: "signed"},
+			{Match: config.RouteMatch{PathPrefix: "/sticky/"}, Backend: "sticky"},
+			{Match: config.RouteMatch{PathPrefix: "/tls/"}, Backend: "tls"},
+			{Match: config.RouteMatch{PathPrefix: "/badtls/"}, Backend: "badtls"},
+			{Match: config.RouteMatch{PathPrefix: "/orphan/"}, Backend: "orphan"},
+			{Match: config.RouteMatch{PathPrefix: "/default/"}, Backend: "default"},
+			{Match: config.RouteMatch{PathPrefix: "/bare/"}, Backend: "bare"},
 		},
 	}
 	l.RequestID.Enabled, l.RequestID.TrustInbound = true, true
@@ -80,8 +87,8 @@ func TestFastSite_FromTheConfiguration(t *testing.T) {
 	if site.Admit == nil || site.DefaultBackend != "app" || len(site.RequestRules) != 3 || len(site.ResponseRules) != 1 {
 		t.Errorf("admit set %v, default backend %q, %d request and %d response rules", site.Admit != nil, site.DefaultBackend, len(site.RequestRules), len(site.ResponseRules))
 	}
-	if len(site.Routes) != 7 {
-		t.Fatalf("%d routes, want 7", len(site.Routes))
+	if len(site.Routes) != 14 {
+		t.Fatalf("%d routes, want 14", len(site.Routes))
 	}
 	r := site.Routes
 	if r[0].Host != "api.example" || r[0].Backend != "api" || len(r[0].RequestRules) != 1 || r[0].Slow {
