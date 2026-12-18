@@ -81,60 +81,117 @@ const (
 	udpDropBackendLimit = "backend_limit" // the backend's max_connections
 )
 
+const udpLimiterShards = 64
+
+// udpIPShard holds per-IP session counts for one hash bucket, padded to keep
+// adjacent shard mutexes on separate cache lines under multi-core load.
+type udpIPShard struct {
+	mu    sync.Mutex
+	perIP map[netip.Addr]int
+	_     [64]byte
+}
+
 // udpSessionLimiter counts live UDP sessions, globally and per client IP,
 // and apart from them the trusted relays' sessions still waiting for a
 // PROXY header: those hold no session slot (H5), so they get a cap of
 // their own, as large as the session cap.
 type udpSessionLimiter struct {
-	mu       sync.Mutex
-	total    int
-	perIP    map[netip.Addr]int
-	maxTotal int
+	total    atomic.Int64
+	_        [56]byte
+	maxTotal int64
 	maxPerIP int
+	shards   [udpLimiterShards]udpIPShard
 }
 
 func newUDPSessionLimiter(maxTotal, maxPerIP int) *udpSessionLimiter {
-	return &udpSessionLimiter{perIP: make(map[netip.Addr]int), maxTotal: maxTotal, maxPerIP: maxPerIP}
+	s := &udpSessionLimiter{
+		maxTotal: int64(maxTotal),
+		maxPerIP: maxPerIP,
+	}
+	for i := range s.shards {
+		s.shards[i].perIP = make(map[netip.Addr]int)
+	}
+	return s
+}
+
+func (s *udpSessionLimiter) shardFor(ip netip.Addr) *udpIPShard {
+	b := ip.As16()
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return &s.shards[h&(udpLimiterShards-1)]
 }
 
 // acquire reserves a session slot, charged to ip when ip is valid. A trusted
 // relay's session acquires once a valid PROXY header names its client. It
 // returns "" on success, else the drop reason.
 func (s *udpSessionLimiter) acquire(ip netip.Addr) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.total >= s.maxTotal {
-		return udpDropSessionLimit
+	for {
+		cur := s.total.Load()
+		if cur >= s.maxTotal {
+			return udpDropSessionLimit
+		}
+		if s.total.CompareAndSwap(cur, cur+1) {
+			break
+		}
 	}
 	if ip.IsValid() {
-		if s.perIP[ip] >= s.maxPerIP {
+		ip = ip.Unmap()
+		sh := s.shardFor(ip)
+		sh.mu.Lock()
+		if sh.perIP[ip] >= s.maxPerIP {
+			sh.mu.Unlock()
+			s.total.Add(-1)
 			return udpDropSourceLimit
 		}
-		s.perIP[ip]++
+		sh.perIP[ip]++
+		sh.mu.Unlock()
 	}
-	s.total++
 	return ""
 }
 
 // release frees a slot taken by acquire.
 func (s *udpSessionLimiter) release(ip netip.Addr) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.total--
 	if ip.IsValid() {
-		if n := s.perIP[ip] - 1; n > 0 {
-			s.perIP[ip] = n
+		ip = ip.Unmap()
+		sh := s.shardFor(ip)
+		sh.mu.Lock()
+		if n := sh.perIP[ip] - 1; n > 0 {
+			sh.perIP[ip] = n
 		} else {
-			delete(s.perIP, ip)
+			delete(sh.perIP, ip)
 		}
+		sh.mu.Unlock()
 	}
+	s.total.Add(-1)
 }
 
 // count returns the live sessions, in total and for ip.
 func (s *udpSessionLimiter) count(ip netip.Addr) (total, forIP int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.total, s.perIP[ip]
+	total = int(s.total.Load())
+	if ip.IsValid() {
+		ip = ip.Unmap()
+		sh := s.shardFor(ip)
+		sh.mu.Lock()
+		forIP = sh.perIP[ip]
+		sh.mu.Unlock()
+	}
+	return total, forIP
+}
+
+// trackedIPs returns the total number of distinct IPs currently tracked across
+// all shards (used in tests to verify empty-entry cleanup).
+func (s *udpSessionLimiter) trackedIPs() int {
+	n := 0
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		n += len(sh.perIP)
+		sh.mu.Unlock()
+	}
+	return n
 }
 
 // addrKey is ip as a map key (IPv4-mapped IPv6 folded to IPv4); zero for nil.

@@ -929,48 +929,111 @@ func entrySize(key string, e *CacheEntry) int64 {
 // who'd see garbage. Normalized to "gzip" / "identity" (presence-based) so
 // trivially-different Accept-Encoding strings from the same class of client
 // still hit the same cache entry.
+func forwardedCacheKeySuffix(xfHost, xfProto, xfPrefix, forwarded []string) string {
+	if len(xfHost) == 0 && len(xfProto) == 0 && len(xfPrefix) == 0 && len(forwarded) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	writePart := func(tag string, vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		joined := strings.TrimSpace(strings.Join(vals, ","))
+		if joined == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(tag)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(len(joined)))
+		b.WriteByte(':')
+		b.WriteString(joined)
+	}
+	writePart("fh", xfHost)
+	writePart("fp", xfProto)
+	writePart("fx", xfPrefix)
+	writePart("fd", forwarded)
+	if b.Len() == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+func requestForwardedKeySuffix(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	return forwardedCacheKeySuffix(
+		h.Values("X-Forwarded-Host"),
+		h.Values("X-Forwarded-Proto"),
+		h.Values("X-Forwarded-Prefix"),
+		h.Values("Forwarded"),
+	)
+}
+
+func cacheKeyWithEncodingAndForwarded(method, host, path, query, fwd, encoding string) string {
+	if encoding == "" {
+		encoding = "identity"
+	}
+	if fwd == "" {
+		return method + "|" + host + "|" + path + "|" + query + "|" + encoding
+	}
+	return method + "|" + host + "|" + path + "|" + query + "\x00" + fwd + "|" + encoding
+}
+
 func CacheKey(r *http.Request) string {
 	enc := "identity"
 	if acceptsGzip(r) {
 		enc = "gzip"
 	}
-	return CacheKeyWithEncoding(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, enc)
+	return cacheKeyWithEncodingAndForwarded(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, requestForwardedKeySuffix(r.Header), enc)
 }
 
 // CacheKeyWithEncoding builds the canonical cache key for method, host,
 // escaped path, raw query, and negotiated content encoding.
 func CacheKeyWithEncoding(method, host, path, query, encoding string) string {
-	if encoding == "" {
-		encoding = "identity"
-	}
-	return method + "|" + host + "|" + path + "|" + query + "|" + encoding
+	return cacheKeyWithEncodingAndForwarded(method, host, path, query, "", encoding)
 }
 
 // CacheKeyForEncoding builds a cache key from r and an explicit encoding
 // ("identity", "gzip", "br", "zstd").
 func CacheKeyForEncoding(r *http.Request, encoding string) string {
-	return CacheKeyWithEncoding(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, encoding)
+	return cacheKeyWithEncodingAndForwarded(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, requestForwardedKeySuffix(r.Header), encoding)
 }
 
 // CacheKeyForRequest builds the canonical cache key from raw request parts
 // (shared by proxy.go and fasthost.go), negotiating Accept-Encoding against
 // supportedAlgs (defaulting to ["gzip"] when empty).
 func CacheKeyForRequest(method, host, path, query, acceptEncoding string, supportedAlgs []string) string {
+	var ae []string
+	if acceptEncoding != "" {
+		ae = []string{acceptEncoding}
+	}
+	return CacheKeyForRequestValues(method, host, path, query, ae, nil, nil, nil, nil, supportedAlgs)
+}
+
+// CacheKeyForRequestValues builds the canonical cache key from raw request
+// parts and multi-value Accept-Encoding / forwarding headers (used by the
+// Linux ngx/web fast path so multi-line headers match net/http identically).
+func CacheKeyForRequestValues(method, host, path, query string, acceptEncodings, xfHost, xfProto, xfPrefix, forwarded, supportedAlgs []string) string {
 	algs := supportedAlgs
 	if len(algs) == 0 {
 		algs = []string{"gzip"}
 	}
 	enc := "identity"
-	if acceptEncoding != "" {
-		if picked := negotiateEncodingHeader([]string{acceptEncoding}, algs); picked != "" {
+	if len(acceptEncodings) > 0 {
+		if picked := negotiateEncodingHeader(acceptEncodings, algs); picked != "" {
 			enc = picked
 		}
 	}
-	return CacheKeyWithEncoding(method, host, path, query, enc)
+	fwd := forwardedCacheKeySuffix(xfHost, xfProto, xfPrefix, forwarded)
+	return cacheKeyWithEncodingAndForwarded(method, host, path, query, fwd, enc)
 }
 
 // CacheKeyForHTTPRequest builds the canonical cache key from an *http.Request
-// inspecting all Accept-Encoding header lines against supportedAlgs.
+// inspecting all Accept-Encoding and forwarding header lines against supportedAlgs.
 func CacheKeyForHTTPRequest(r *http.Request, supportedAlgs []string) string {
 	algs := supportedAlgs
 	if len(algs) == 0 {
@@ -980,7 +1043,7 @@ func CacheKeyForHTTPRequest(r *http.Request, supportedAlgs []string) string {
 	if picked := negotiateEncodingHeader(r.Header.Values("Accept-Encoding"), algs); picked != "" {
 		enc = picked
 	}
-	return CacheKeyWithEncoding(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, enc)
+	return cacheKeyWithEncodingAndForwarded(r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, requestForwardedKeySuffix(r.Header), enc)
 }
 
 // CacheDirectives holds parsed RFC 9111 Cache-Control and Expires response
@@ -1380,23 +1443,44 @@ func responseContentEncoding(h http.Header) (enc string, ok bool) {
 	return responseContentEncodingFor(h, []string{"gzip"})
 }
 
+// hasPragmaNoCache reports whether any Pragma header line contains the
+// "no-cache" directive (case-insensitive, comma-separated tokens).
+func hasPragmaNoCache(vals []string) bool {
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			tok = trimOWS(tok)
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				tok = trimOWS(tok[:eq])
+			}
+			if strings.EqualFold(tok, "no-cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ShouldSkipCache checks if the request should bypass the cache.
 // Skips caching for authenticated requests, cache-busting headers and
 // range / conditional requests.
 func ShouldSkipCache(r *http.Request) bool {
-	// Never cache authenticated requests
-	if r.Header.Get("Authorization") != "" {
+	// Never cache authenticated requests (check all header lines so an empty
+	// first header cannot hide a subsequent Authorization/Cookie line).
+	if len(r.Header.Values("Authorization")) > 0 {
 		return true
 	}
-	if r.Header.Get("Cookie") != "" {
+	if len(r.Header.Values("Cookie")) > 0 {
 		return true
 	}
 	for _, h := range conditionalRequestHeaders {
-		if r.Header.Get(h) != "" {
+		if len(r.Header.Values(h)) > 0 {
 			return true
 		}
 	}
-	return hasCacheControlDirective(r.Header, "no-cache", "no-store")
+	if hasCacheControlDirective(r.Header, "no-cache", "no-store") {
+		return true
+	}
+	return hasPragmaNoCache(r.Header.Values("Pragma"))
 }
 
 // varyBeyondAcceptEncoding reports whether h carries any Vary token other than

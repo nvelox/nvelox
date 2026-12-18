@@ -1,6 +1,7 @@
 package httpproxy
 
 import (
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -103,34 +104,108 @@ func (r *Router) Match(host, path string) (string, *config.HeadersConfig) {
 	return result.Backend, result.Headers
 }
 
-// stripHostPort strips an optional :port suffix from a Host header value
-// without corrupting portless bracketed IPv6 literals like "[::1]".
-func stripHostPort(host string) string {
-	if strings.HasPrefix(host, "[") {
-		if end := strings.IndexByte(host, ']'); end != -1 {
-			return host[:end+1]
+// parseValidHostHeader validates an HTTP Host / :authority header value and
+// returns the host component (without port or IPv6 brackets).
+//
+// Empty Host is accepted here (valid in HTTP/1.0; HTTP/1.1 framing rejects
+// missing Host upstream). Non-empty values must not contain spaces, control
+// characters, or URI delimiters ('/', '\', '?', '#', '@'). Bracketed hosts
+// must wrap a valid IPv6 literal (netip.ParseAddr + Is6()) with nothing after
+// ']' except an optional valid ":port".
+func parseValidHostHeader(raw string) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f {
+			return "", false
 		}
+		switch c {
+		case '/', '\\', '?', '#', '@':
+			return "", false
+		}
+	}
+	if raw[0] == '[' {
+		end := strings.IndexByte(raw, ']')
+		if end <= 1 {
+			return "", false
+		}
+		inside := raw[1:end]
+		if strings.IndexByte(inside, '[') != -1 {
+			return "", false
+		}
+		addr, err := netip.ParseAddr(inside)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", false
+		}
+		rest := raw[end+1:]
+		if rest == "" {
+			return inside, true
+		}
+		if rest[0] != ':' || !isValidHostPort(rest[1:]) {
+			return "", false
+		}
+		return inside, true
+	}
+	if strings.ContainsAny(raw, "[]") {
+		return "", false
+	}
+	if idx := strings.IndexByte(raw, ':'); idx != -1 {
+		if idx == 0 || strings.IndexByte(raw[idx+1:], ':') != -1 {
+			return "", false
+		}
+		if !isValidHostPort(raw[idx+1:]) {
+			return "", false
+		}
+		return raw[:idx], true
+	}
+	return raw, true
+}
+
+func isValidHostPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	var n int
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n <= 65535
+}
+
+// stripHostPort strips an optional :port suffix from a valid Host header value
+// without corrupting portless bracketed IPv6 literals like "[::1]" or
+// truncating malformed bracketed hosts like "[admin.internal]evil.com".
+func stripHostPort(host string) string {
+	parsed, ok := parseValidHostHeader(host)
+	if !ok {
 		return host
 	}
-	if idx := strings.LastIndexByte(host, ':'); idx != -1 {
-		if strings.IndexByte(host, ':') == idx {
-			return host[:idx]
-		}
+	if strings.Contains(parsed, ":") {
+		return "[" + parsed + "]"
 	}
-	return host
+	return parsed
 }
 
 // MatchFull returns the full route result including rewrite/redirect info.
 func (r *Router) MatchFull(host, path string) *RouteResult {
-	host = stripHostPort(strings.ToLower(host))
-	hostUnbracketed := host
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		hostUnbracketed = host[1 : len(host)-1]
+	parsed, ok := parseValidHostHeader(strings.ToLower(host))
+	if !ok {
+		return nil
+	}
+	hostBracketed := parsed
+	if strings.Contains(parsed, ":") {
+		hostBracketed = "[" + parsed + "]"
 	}
 
 	for i := range r.routes {
 		route := &r.routes[i]
-		hostMatch := route.host == "" || route.host == host || route.host == hostUnbracketed
+		hostMatch := route.host == "" || route.host == hostBracketed || route.host == parsed
 
 		if !hostMatch {
 			continue

@@ -293,7 +293,15 @@ func (p *Trust) signed() *trustState {
 // verify is VerifyFrom against the state s, at the time now of the
 // system's clock.
 func (p *Trust) verify(s *trustState, h *proxyproto.Header, payload []byte, datagram bool, ends Ends, now time.Time) (Count, error) {
-	if datagram && !h.TransportProtocol.IsDatagram() || !datagram && !h.TransportProtocol.IsStream() {
+	if datagram {
+		if !h.TransportProtocol.IsDatagram() {
+			return Count{}, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
+		}
+	} else if h.Command == proxyproto.LOCAL {
+		if h.TransportProtocol != proxyproto.UNSPEC {
+			return Count{}, fmt.Errorf("%w: signed LOCAL header must use UNSPEC transport", ErrSignatureMalformed)
+		}
+	} else if !h.TransportProtocol.IsStream() {
 		return Count{}, fmt.Errorf("%w: its transport protocol is not the connection's", ErrSignatureMalformed)
 	}
 	var notBefore []int64
@@ -416,7 +424,18 @@ func (p *Trust) StreamClient(hdr *proxyproto.Header, err error, ends Ends) (clie
 		return nil, RefusedMalformed, err
 	}
 	if hdr == nil {
+		if p.signed() != nil {
+			return nil, RefusedSignature, ErrSignatureMissing
+		}
 		return nil, "", nil // LOCAL
+	}
+	if hdr.Command == proxyproto.LOCAL {
+		if p.signed() != nil {
+			if _, verr := p.VerifyFrom(hdr, nil, false, ends); verr != nil {
+				return nil, RefusedSignature, verr
+			}
+		}
+		return nil, "", nil
 	}
 	ta, ok := hdr.SourceAddr.(*net.TCPAddr)
 	if !ok || ta.IP == nil {
@@ -585,10 +604,10 @@ func parseV2Direct(data []byte) (*proxyproto.Header, error) {
 // ParseStreamStrict parses a PROXY v2 header at the start of buf, the bytes
 // read so far from a trusted relay, for listeners that require one. It
 // returns done=false while more bytes are needed. Once done: consumed is
-// the header's length; hdr is nil for a LOCAL header (the relay speaks for
-// itself: its own address is the client); err is ErrNoHeader when the
-// stream starts with anything else and ErrBadHeader for a header that does
-// not parse or names no source.
+// the header's length; hdr is the parsed header (including for LOCAL so
+// callers can verify HMAC TLVs when signing keys are configured); err is
+// ErrNoHeader when the stream starts with anything else and ErrBadHeader for
+// a header that does not parse or names no source.
 func ParseStreamStrict(buf []byte) (done bool, hdr *proxyproto.Header, consumed int, err error) {
 	n := min(len(buf), len(V2Signature))
 	if !bytes.Equal(buf[:n], V2Signature[:n]) {
@@ -606,7 +625,7 @@ func ParseStreamStrict(buf []byte) (done bool, hdr *proxyproto.Header, consumed 
 		return true, nil, total, ErrBadHeader
 	}
 	if h.Command == proxyproto.LOCAL {
-		return true, nil, total, nil
+		return true, h, total, nil
 	}
 	if h.SourceAddr == nil {
 		return true, nil, total, ErrBadHeader

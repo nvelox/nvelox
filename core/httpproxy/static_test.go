@@ -232,8 +232,8 @@ func TestHasDotfileSegment(t *testing.T) {
 		{"/foo/bar", false},
 		{"/", false},
 		{"", false},
-		{"/..", false},                  // "." and ".." resolved by filepath.Clean
-		{"/path\\.env/file", true},      // backslash treated as separator
+		{"/..", false},             // "." and ".." resolved by filepath.Clean
+		{"/path\\.env/file", true}, // backslash treated as separator
 	}
 	for _, c := range cases {
 		if got := hasDotfileSegment(c.p); got != c.want {

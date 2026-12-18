@@ -144,6 +144,11 @@ func (h fastHost) Site(host string) *web.Site {
 	if ss == nil || len(ss.all) == 0 {
 		return nil
 	}
+	if host != "" {
+		if _, ok := parseValidHostHeader(host); !ok {
+			return nil
+		}
+	}
 	site := h.g.siteForHost(ss, host)
 	if site.fastIneligible() {
 		return nil
@@ -333,10 +338,18 @@ func (s *HTTPServer) buildFastSite() *web.Site {
 			})
 		}
 	}
-	// Every name a request can be sent to has a balancer. (A name without
-	// one is answered 502 on either path, whatever else is known of it.)
-	for name := range s.Balancers {
-		fs.Backends[name] = s.fastBackend(name)
+	// Every name a request of this site can be sent to has a balancer. (A name
+	// without one is answered 502 on either path, whatever else is known of it.)
+	if refs := referencedBackends(s.Listener); len(refs) > 0 {
+		for name := range refs {
+			if _, ok := s.Balancers[name]; ok {
+				fs.Backends[name] = s.fastBackend(name)
+			}
+		}
+	} else {
+		for name := range s.Balancers {
+			fs.Backends[name] = s.fastBackend(name)
+		}
 	}
 	if s.getCache() != nil || (s.Listener != nil && s.Listener.Cache.Enabled) {
 		hasRespAdd := s.hasAnyResponseAdd()
@@ -362,7 +375,15 @@ func (s *HTTPServer) buildFastSite() *web.Site {
 			if !strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, "/.") || strings.Contains(rawPath, "//") {
 				return web.CacheHit{}, web.CacheMissHandOff
 			}
-			key := CacheKeyForRequest(r.Method, r.Host, rawPath, query, r.Get("Accept-Encoding"), s.cacheAlgs())
+			key := CacheKeyForRequestValues(
+				r.Method, r.Host, rawPath, query,
+				r.Values("Accept-Encoding"),
+				r.Values("X-Forwarded-Host"),
+				r.Values("X-Forwarded-Proto"),
+				r.Values("X-Forwarded-Prefix"),
+				r.Values("Forwarded"),
+				s.cacheAlgs(),
+			)
 			if len(key) > maxCacheKeyLen {
 				return web.CacheHit{}, web.CachePass
 			}
@@ -420,16 +441,21 @@ func (s *HTTPServer) hasAnyResponseAdd() bool {
 }
 
 func fastShouldSkipCache(r *web.Request) bool {
-	if r.Get("Authorization") != "" || r.Get("Cookie") != "" {
+	if len(r.Values("Authorization")) > 0 || len(r.Values("Cookie")) > 0 {
 		return true
 	}
 	for _, h := range conditionalRequestHeaders {
-		if r.Get(h) != "" {
+		if len(r.Values(h)) > 0 {
 			return true
 		}
 	}
-	if cc := r.Get("Cache-Control"); cc != "" {
-		if hasCacheControlDirective(http.Header{"Cache-Control": {cc}}, "no-cache", "no-store") {
+	if cc := r.Values("Cache-Control"); len(cc) > 0 {
+		if hasCacheControlDirective(http.Header{"Cache-Control": cc}, "no-cache", "no-store") {
+			return true
+		}
+	}
+	if pragma := r.Values("Pragma"); len(pragma) > 0 {
+		if hasPragmaNoCache(pragma) {
 			return true
 		}
 	}

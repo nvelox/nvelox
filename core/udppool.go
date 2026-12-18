@@ -16,11 +16,15 @@ type UDPPool struct {
 	sessions map[string]*UDPSession // key: "clientAddr|backendName"
 	ttl      time.Duration
 	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 // UDPSession represents an active UDP client-to-backend mapping.
 type UDPSession struct {
 	BackendConn net.Conn
+	// clientConn is the currently active client-side *udpConn receiving
+	// backend replies for this pooled session (updated on UDPPool.Get hit).
+	clientConn atomic.Pointer[udpConn]
 	// sent is the counter of the last header signed to the backend on
 	// BackendConn (proxy.NextCounter), shared by the sessions that use the
 	// socket in turn.
@@ -87,18 +91,21 @@ func (p *UDPPool) Remove(key string) {
 	}
 }
 
-// Stop shuts down the cleanup goroutine and closes all sessions.
+// Stop shuts down the cleanup goroutine and closes all sessions. Safe to call
+// multiple times.
 func (p *UDPPool) Stop() {
-	close(p.stopCh)
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
 
-	p.mu.Lock()
-	for k, s := range p.sessions {
-		if s.BackendConn != nil {
-			s.BackendConn.Close()
+		p.mu.Lock()
+		for k, s := range p.sessions {
+			if s.BackendConn != nil {
+				s.BackendConn.Close()
+			}
+			delete(p.sessions, k)
 		}
-		delete(p.sessions, k)
-	}
-	p.mu.Unlock()
+		p.mu.Unlock()
+	})
 }
 
 // Len returns the number of active sessions.

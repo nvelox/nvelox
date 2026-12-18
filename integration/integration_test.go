@@ -92,11 +92,11 @@ func TestEndToEndTCP(t *testing.T) {
 	// Manually populate Listeners as main.go does
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "tcp-test",
-			Protocol:       "tcp",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Port:           proxyPort,
-			Backend:         "backend1",
+			Name:     "tcp-test",
+			Protocol: "tcp",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Port:     proxyPort,
+			Backend:  "backend1",
 		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -195,11 +195,11 @@ func TestEndToEndUDP(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "udp-test",
-			Protocol:       "udp",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Port:           proxyPort,
-			Backend:         "backend-udp",
+			Name:     "udp-test",
+			Protocol: "udp",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Port:     proxyPort,
+			Backend:  "backend-udp",
 		},
 	}
 
@@ -258,8 +258,8 @@ func TestEndToEndMixed(t *testing.T) {
 	}
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
-		{Name: "mix-tcp", Protocol: "tcp", Addr: fmt.Sprintf("127.0.0.1:%d", tcpPort), Port: tcpPort, Backend:         "backend-tcp"},
-		{Name: "mix-udp", Protocol: "udp", Addr: fmt.Sprintf("127.0.0.1:%d", udpPort), Port: udpPort, Backend:         "backend-udp"},
+		{Name: "mix-tcp", Protocol: "tcp", Addr: fmt.Sprintf("127.0.0.1:%d", tcpPort), Port: tcpPort, Backend: "backend-tcp"},
+		{Name: "mix-udp", Protocol: "udp", Addr: fmt.Sprintf("127.0.0.1:%d", udpPort), Port: udpPort, Backend: "backend-udp"},
 	}
 
 	// 4. Start

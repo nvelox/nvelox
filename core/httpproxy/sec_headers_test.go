@@ -140,8 +140,12 @@ func TestForwarded_TrustedClaimsKept(t *testing.T) {
 	secRaw(t, addr, secGet("/", secClaimHeaders()), 2*time.Second)
 	got := last()
 	for k, v := range secForwardingClaims {
-		if got.Get(k) != v {
-			t.Errorf("trusted proxy's %s = %q, want %q", k, got.Get(k), v)
+		want := v
+		if k == "X-Original-URL" || k == "X-Rewrite-URL" {
+			want = ""
+		}
+		if got.Get(k) != want {
+			t.Errorf("trusted proxy's %s = %q, want %q", k, got.Get(k), want)
 		}
 	}
 }

@@ -14,6 +14,9 @@ import (
 
 	"nvelox/config"
 	"nvelox/core/logging"
+	"nvelox/proxy"
+
+	"github.com/pires/go-proxyproto"
 )
 
 const (
@@ -72,6 +75,33 @@ type Checker struct {
 // session for each check: a backend connection and an access record,
 // every interval.
 var localProxyHeader = []byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x20, 0x00, 0x00, 0x00}
+
+// writeLocalProxyHeader writes a PROXY protocol v2 LOCAL header to conn,
+// signing it with Backend.SendProxyKey (v2 connection-bound HMAC) when set.
+func (c *Checker) writeLocalProxyHeader(ctx context.Context, conn net.Conn) error {
+	hdrBytes := localProxyHeader
+	if c.Backend != nil && len(c.Backend.SendProxyKey) > 0 {
+		hdr := &proxyproto.Header{
+			Version:           2,
+			Command:           proxyproto.LOCAL,
+			TransportProtocol: proxyproto.UNSPEC,
+		}
+		if err := proxy.SignHeaderFrom(hdr, c.Backend.SendProxyKey, time.Now(), proxy.RelayEnds(conn.LocalAddr(), conn.RemoteAddr())); err != nil {
+			return err
+		}
+		formatted, err := hdr.Format()
+		if err != nil {
+			return err
+		}
+		hdrBytes = formatted
+	}
+	if d, ok := ctx.Deadline(); ok {
+		conn.SetWriteDeadline(d)
+	}
+	_, err := conn.Write(hdrBytes)
+	conn.SetWriteDeadline(time.Time{})
+	return err
+}
 
 // sendsProxy reports whether the backend's connections start with a PROXY
 // header.
@@ -264,14 +294,10 @@ func (c *Checker) httpTransport() (http.RoundTripper, bool) {
 				if err != nil {
 					return nil, err
 				}
-				if d, ok := ctx.Deadline(); ok {
-					conn.SetWriteDeadline(d)
-				}
-				if _, err := conn.Write(localProxyHeader); err != nil {
+				if err := c.writeLocalProxyHeader(ctx, conn); err != nil {
 					conn.Close()
 					return nil, err
 				}
-				conn.SetWriteDeadline(time.Time{})
 				return conn, nil
 			}
 		}
@@ -347,14 +373,10 @@ func (c *Checker) grpcHTTPTransport() (http.RoundTripper, bool) {
 				if err != nil {
 					return nil, err
 				}
-				if d, ok := ctx.Deadline(); ok {
-					conn.SetWriteDeadline(d)
-				}
-				if _, err := conn.Write(localProxyHeader); err != nil {
+				if err := c.writeLocalProxyHeader(ctx, conn); err != nil {
 					conn.Close()
 					return nil, err
 				}
-				conn.SetWriteDeadline(time.Time{})
 				return conn, nil
 			}
 		}

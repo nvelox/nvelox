@@ -658,7 +658,9 @@ func (s *HTTPServer) startBackgroundRefresh(r *http.Request, cache *Cache, cache
 	bgReq.GetBody = nil
 	bgReq.RequestURI = ""
 
+	s.beginInflight()
 	go func() {
+		defer s.endInflight()
 		defer done()
 		ctx, cancel := context.WithTimeout(cache.Context(), 30*time.Second)
 		defer cancel()
@@ -701,6 +703,25 @@ func (s *HTTPServer) startBackgroundRefresh(r *http.Request, cache *Cache, cache
 		if !ok {
 			return
 		}
+
+		// Enforce backend connection limits and circuit breaker on SWR
+		// background refreshes just like foreground proxy requests.
+		if cl, ok := s.ConnLimiters[backendName]; ok {
+			if !cl.Acquire() {
+				return
+			}
+			defer cl.Release()
+		}
+		cb := s.CircuitBreakers[backendName]
+		if cb != nil && !cb.Allow() {
+			return
+		}
+		cbReported := false
+		defer func() {
+			if !cbReported && cb != nil {
+				cb.Release()
+			}
+		}()
 
 		u := &upstreamRequest{
 			backendName:       backendName,
@@ -750,8 +771,14 @@ func (s *HTTPServer) startBackgroundRefresh(r *http.Request, cache *Cache, cache
 
 		resp, err := rt.RoundTrip(upReq)
 		if err != nil {
-			if ph := s.PassiveHealth[backendName]; ph != nil {
-				ph.RecordFailure(target)
+			if cache.Context().Err() == nil {
+				if ph := s.PassiveHealth[backendName]; ph != nil {
+					ph.RecordFailure(target)
+				}
+				if cb != nil {
+					cb.RecordFailure()
+					cbReported = true
+				}
 			}
 			return
 		}
@@ -759,6 +786,10 @@ func (s *HTTPServer) startBackgroundRefresh(r *http.Request, cache *Cache, cache
 
 		if ph := s.PassiveHealth[backendName]; ph != nil {
 			ph.RecordSuccess(target)
+		}
+		if cb != nil {
+			cb.RecordSuccess()
+			cbReported = true
 		}
 
 		if resp.StatusCode == http.StatusNotModified && entry != nil {

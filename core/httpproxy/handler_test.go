@@ -248,8 +248,8 @@ func TestServeHTTP_Denylist_ResolvesClientBehindTrustedProxy(t *testing.T) {
 	s.IPDenylist = acl.ParseCIDRList([]string{"1.2.3.4/32"})
 
 	r := httptest.NewRequest("GET", "/", nil)
-	r.RemoteAddr = "10.0.0.2:1234"               // trusted proxy peer (itself NOT denied)
-	r.Header.Set("X-Forwarded-For", "1.2.3.4")   // real client, on the denylist
+	r.RemoteAddr = "10.0.0.2:1234"             // trusted proxy peer (itself NOT denied)
+	r.Header.Set("X-Forwarded-For", "1.2.3.4") // real client, on the denylist
 
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
@@ -268,8 +268,8 @@ func TestServeHTTP_Allowlist_IgnoresForgedXFFFromUntrustedPeer(t *testing.T) {
 	s.IPAllowlist = acl.ParseCIDRList([]string{"9.9.9.9/32"})
 
 	r := httptest.NewRequest("GET", "/", nil)
-	r.RemoteAddr = "203.0.113.5:443"            // untrusted direct peer
-	r.Header.Set("X-Forwarded-For", "9.9.9.9")  // forged claim of an allowlisted IP
+	r.RemoteAddr = "203.0.113.5:443"           // untrusted direct peer
+	r.Header.Set("X-Forwarded-For", "9.9.9.9") // forged claim of an allowlisted IP
 
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
@@ -385,7 +385,15 @@ func TestNewHTTPServer_BackendTLSWiring(t *testing.T) {
 			BackendTLS: config.BackendTLSConfig{Enabled: true, Insecure: true},
 		},
 	}
-	l := &ListenerConfig{Name: "test", Addr: ":0", Protocol: "http"}
+	l := &ListenerConfig{
+		Name:     "test",
+		Addr:     ":0",
+		Protocol: "http",
+		Backend:  "plain",
+		Routes: []config.RouteConfig{
+			{Match: config.RouteMatch{PathPrefix: "/tls"}, Backend: "tls"},
+		},
+	}
 	s := NewHTTPServer(l, nil, backends, nil, nil, nil, nil, nil)
 
 	if _, ok := s.backendTransports["plain"]; ok {
@@ -411,8 +419,8 @@ func TestParseByteSize_Overflow(t *testing.T) {
 		{"10KB", 10 * 1024},
 		{"1MB", 1024 * 1024},
 		{"1GB", 1024 * 1024 * 1024},
-		{"-5MB", 0},                       // negative → 0
-		{"99999999999999999999GB", 0},     // Sscanf fails to parse, n=0
+		{"-5MB", 0},                   // negative → 0
+		{"99999999999999999999GB", 0}, // Sscanf fails to parse, n=0
 		// Exact overflow: math.MaxInt64 / (1024*1024*1024) ≈ 8_589_934_591
 		// so (math.MaxInt64/1GB + 1) GB overflows — must clamp, not wrap negative.
 		{"9999999999GB", 9223372036854775807}, // math.MaxInt64

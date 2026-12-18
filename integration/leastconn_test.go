@@ -23,10 +23,10 @@ func TestLeastConn_EvenDistribution(t *testing.T) {
 		Logging: config.LoggingConfig{Level: "debug"},
 		Listeners: []config.Listener{
 			{
-				Name:           "lc-test",
-				Bind:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-				Protocol:       "tcp",
-				Backend:         "lc-pool",
+				Name:     "lc-test",
+				Bind:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+				Protocol: "tcp",
+				Backend:  "lc-pool",
 			},
 		},
 		Backends: []config.Backend{
@@ -41,11 +41,11 @@ func TestLeastConn_EvenDistribution(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "lc-test",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Protocol:       "tcp",
-			Backend:         "lc-pool",
-			Port:           proxyPort,
+			Name:     "lc-test",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Protocol: "tcp",
+			Backend:  "lc-pool",
+			Port:     proxyPort,
 		},
 	}
 
@@ -118,10 +118,10 @@ func TestLeastConn_FailedDial_NoDoubleDecrement(t *testing.T) {
 		Logging: config.LoggingConfig{Level: "debug"},
 		Listeners: []config.Listener{
 			{
-				Name:           "lc-fail-test",
-				Bind:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-				Protocol:       "tcp",
-				Backend:         "lc-fail-pool",
+				Name:     "lc-fail-test",
+				Bind:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+				Protocol: "tcp",
+				Backend:  "lc-fail-pool",
 			},
 		},
 		Backends: []config.Backend{
@@ -136,11 +136,11 @@ func TestLeastConn_FailedDial_NoDoubleDecrement(t *testing.T) {
 	engine := core.NewEngine(cfg)
 	engine.Listeners = []*core.ListenerConfig{
 		{
-			Name:           "lc-fail-test",
-			Addr:           fmt.Sprintf("127.0.0.1:%d", proxyPort),
-			Protocol:       "tcp",
-			Backend:         "lc-fail-pool",
-			Port:           proxyPort,
+			Name:     "lc-fail-test",
+			Addr:     fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			Protocol: "tcp",
+			Backend:  "lc-fail-pool",
+			Port:     proxyPort,
 		},
 	}
 
