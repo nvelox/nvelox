@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -993,5 +994,274 @@ func TestAdminAPI_CachePurge(t *testing.T) {
 	w = post(testAPIKey, "application/json", `{"listener":"unknown","all":true}`)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown listener: expected 404, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestMatchesETag(t *testing.T) {
+	cases := []struct {
+		hdr, cur string
+		want     bool
+	}{
+		{`"abc"`, "abc", true},
+		{`W/"abc"`, "abc", true},
+		{`abc`, "abc", true},
+		{`"one", "abc", "two"`, "abc", true},
+		{`"one", W/"abc"`, "abc", true},
+		{` "abc" `, "abc", true},
+		{`"a,b", "c"`, "a,b", true},
+		{`"other"`, "abc", false},
+		{`W/abc`, "abc", false},
+		{`"abc`, "abc", false},
+		{`*`, "abc", false},
+		{``, "abc", false},
+		{`"abc"`, "", false},
+	}
+	for _, tc := range cases {
+		if got := matchesETag(tc.hdr, tc.cur); got != tc.want {
+			t.Errorf("matchesETag(%q, %q) = %v, want %v", tc.hdr, tc.cur, got, tc.want)
+		}
+	}
+}
+
+func TestAdminAPI_DenylistSync(t *testing.T) {
+	srv := newTestServer(map[string]lb.Balancer{})
+
+	doSync := func(method, key, ctype, body string, hdrs map[string]string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1/api/v1/denylist/sync", rd)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if key != "" {
+			req.Header.Set("X-API-Key", key)
+		}
+		if ctype != "" {
+			req.Header.Set("Content-Type", ctype)
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		return serve(srv, req)
+	}
+
+	// 1. Auth required.
+	if w := doSync(http.MethodHead, "", "", "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed HEAD: expected 401, got %d", w.Code)
+	}
+	if w := doSync(http.MethodPut, "wrong-key", "application/json", `{"entries":[]}`, nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong key PUT: expected 401, got %d", w.Code)
+	}
+
+	// 2. Content-Type: HEAD allowed without Content-Type; PUT requires application/json.
+	if w := doSync(http.MethodPut, testAPIKey, "text/plain", `{"entries":[]}`, nil); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("PUT text/plain: expected 415, got %d", w.Code)
+	}
+	if w := doSync(http.MethodPut, testAPIKey, "", `{"entries":[]}`, nil); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("PUT empty Content-Type: expected 415, got %d", w.Code)
+	}
+
+	// 3. Disallowed methods return 405 with Allow: HEAD, PUT.
+	for _, m := range []struct{ method, ctype string }{
+		{http.MethodGet, ""},
+		{http.MethodPost, "application/json"},
+		{http.MethodDelete, ""},
+	} {
+		w := doSync(m.method, testAPIKey, m.ctype, "", nil)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /sync: expected 405, got %d", m.method, w.Code)
+		}
+		if allow := w.Header().Get("Allow"); allow != "HEAD, PUT" {
+			t.Errorf("%s /sync: Allow = %q, want %q", m.method, allow, "HEAD, PUT")
+		}
+	}
+
+	// 4. HEAD on boot (no ETag yet) -> 200 OK, no ETag header, empty body.
+	w := doSync(http.MethodHead, testAPIKey, "", "", map[string]string{"If-None-Match": `"rev-1"`})
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != "" || w.Body.Len() != 0 {
+		t.Fatalf("initial HEAD: code=%d etag=%q body=%q", w.Code, w.Header().Get("ETag"), w.Body.String())
+	}
+
+	// Track OnAdd invocations.
+	var onAddCalls atomic.Int32
+	removeSub := srv.dynDeny.OnAdd(func() { onAddCalls.Add(1) })
+	defer removeSub()
+
+	// 5. Initial PUT sync.
+	w = doSync(http.MethodPut, testAPIKey, "application/json",
+		`{"revision":"rev-1","entries":[{"ip":"203.0.113.1","ttl_seconds":300},{"ip":"198.51.100.0/24","ttl_seconds":600}]}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("initial PUT sync: expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("ETag"); got != `"rev-1"` {
+		t.Fatalf("PUT ETag header = %q, want %q", got, `"rev-1"`)
+	}
+	var syncResp struct {
+		Status  string `json:"status"`
+		Total   int    `json:"total"`
+		Added   int    `json:"added"`
+		Updated int    `json:"updated"`
+		Removed int    `json:"removed"`
+		ETag    string `json:"etag"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &syncResp); err != nil {
+		t.Fatalf("decode sync response: %v", err)
+	}
+	if syncResp.Status != "synced" || syncResp.Total != 2 || syncResp.Added != 2 || syncResp.Updated != 0 || syncResp.Removed != 0 || syncResp.ETag != "rev-1" {
+		t.Fatalf("unexpected sync response: %+v", syncResp)
+	}
+	if onAddCalls.Load() != 1 {
+		t.Fatalf("OnAdd calls = %d, want 1", onAddCalls.Load())
+	}
+
+	// 6. HEAD without match -> 200 OK with ETag, no body.
+	w = doSync(http.MethodHead, testAPIKey, "", "", nil)
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != `"rev-1"` || w.Body.Len() != 0 {
+		t.Fatalf("HEAD after sync: code=%d etag=%q body=%q", w.Code, w.Header().Get("ETag"), w.Body.String())
+	}
+	// HEAD with non-matching If-None-Match -> 200 OK with current ETag.
+	w = doSync(http.MethodHead, testAPIKey, "", "", map[string]string{"If-None-Match": `"other"`})
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != `"rev-1"` || w.Body.Len() != 0 {
+		t.Fatalf("HEAD miss: code=%d etag=%q body=%q", w.Code, w.Header().Get("ETag"), w.Body.String())
+	}
+
+	// 7. HEAD 304 Not Modified via quoted, weak, comma-list If-None-Match and X-Denylist-ETag.
+	for _, hdrs := range []map[string]string{
+		{"If-None-Match": `"rev-1"`},
+		{"If-None-Match": `W/"rev-1"`},
+		{"If-None-Match": `"old", "rev-1", "other"`},
+		{"X-Denylist-ETag": `rev-1`},
+		{"X-Denylist-ETag": `"rev-1"`},
+	} {
+		w = doSync(http.MethodHead, testAPIKey, "", "", hdrs)
+		if w.Code != http.StatusNotModified || w.Header().Get("ETag") != `"rev-1"` || w.Body.Len() != 0 {
+			t.Errorf("HEAD %v: expected 304 ETag=\"rev-1\", got code=%d etag=%q body=%q", hdrs, w.Code, w.Header().Get("ETag"), w.Body.String())
+		}
+	}
+
+	// 8. PUT 304 Not Modified short-circuits without decoding/mutating.
+	for _, hdrs := range []map[string]string{
+		{"If-None-Match": `"rev-1"`},
+		{"X-Denylist-ETag": `rev-1`},
+	} {
+		w = doSync(http.MethodPut, testAPIKey, "application/json", `{"revision":"rev-2","entries":[]}`, hdrs)
+		if w.Code != http.StatusNotModified || w.Header().Get("ETag") != `"rev-1"` || w.Body.Len() != 0 {
+			t.Errorf("PUT %v: expected 304, got code=%d etag=%q body=%q", hdrs, w.Code, w.Header().Get("ETag"), w.Body.String())
+		}
+	}
+	if !srv.dynDeny.Blocked(net.ParseIP("203.0.113.1")) || srv.dynDeny.Count() != 2 {
+		t.Fatal("304 PUT must not modify existing denylist")
+	}
+
+	// 9. PUT with non-matching If-None-Match replaces atomically and prunes omitted entries.
+	w = doSync(http.MethodPut, testAPIKey, "application/json",
+		`{"revision":"rev-2","entries":[{"ip":"203.0.113.1","ttl_seconds":600}]}`,
+		map[string]string{"If-None-Match": `"rev-stale"`})
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != `"rev-2"` {
+		t.Fatalf("PUT replace: code=%d etag=%q body=%s", w.Code, w.Header().Get("ETag"), w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncResp.Total != 1 || syncResp.Added != 0 || syncResp.Updated != 1 || syncResp.Removed != 1 {
+		t.Fatalf("PUT replace counts = %+v, want total=1 added=0 updated=1 removed=1", syncResp)
+	}
+	if onAddCalls.Load() != 1 {
+		t.Fatalf("OnAdd must not fire when added==0; calls=%d", onAddCalls.Load())
+	}
+	if srv.dynDeny.Blocked(net.ParseIP("198.51.100.7")) {
+		t.Error("198.51.100.0/24 must be pruned after replacement sync")
+	}
+
+	// 10. Invalid entry rejects atomically (400) without mutating denylist or ETag.
+	w = doSync(http.MethodPut, testAPIKey, "application/json",
+		`{"revision":"rev-bad","entries":[{"ip":"203.0.113.99","ttl_seconds":60},{"ip":"0.0.0.0/0","ttl_seconds":60}]}`, nil)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid entry PUT: expected 400, got %d (%s)", w.Code, w.Body.String())
+	}
+	if srv.dynDeny.ETag() != "rev-2" || !srv.dynDeny.Blocked(net.ParseIP("203.0.113.1")) || srv.dynDeny.Blocked(net.ParseIP("203.0.113.99")) {
+		t.Fatal("rejected PUT mutated denylist or ETag")
+	}
+
+	// 11. Out-of-band POST /api/v1/denylist invalidates ETag -> HEAD returns 200 with no ETag.
+	postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/denylist", strings.NewReader(`{"ip":"203.0.113.2","ttl_seconds":60}`))
+	postReq.RemoteAddr = "127.0.0.1:12345"
+	postReq.Header.Set("X-API-Key", testAPIKey)
+	postReq.Header.Set("Content-Type", "application/json")
+	if pw := serve(srv, postReq); pw.Code != http.StatusOK {
+		t.Fatalf("out-of-band POST: expected 200, got %d", pw.Code)
+	}
+	w = doSync(http.MethodHead, testAPIKey, "", "", map[string]string{"If-None-Match": `"rev-2"`})
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != "" {
+		t.Fatalf("HEAD after out-of-band POST: code=%d etag=%q, want 200 with empty ETag", w.Code, w.Header().Get("ETag"))
+	}
+
+	// Re-establish ETag, then verify out-of-band DELETE also invalidates ETag.
+	if w := doSync(http.MethodPut, testAPIKey, "application/json", `{"revision":"rev-3","entries":[{"ip":"203.0.113.1","ttl_seconds":600},{"ip":"203.0.113.2","ttl_seconds":600}]}`, nil); w.Code != http.StatusOK {
+		t.Fatalf("re-sync rev-3: expected 200, got %d", w.Code)
+	}
+	delReq := authedRequest(http.MethodDelete, "http://127.0.0.1/api/v1/denylist?cidr=203.0.113.2")
+	if dw := serve(srv, delReq); dw.Code != http.StatusOK {
+		t.Fatalf("out-of-band DELETE: expected 200, got %d", dw.Code)
+	}
+	w = doSync(http.MethodHead, testAPIKey, "", "", map[string]string{"If-None-Match": `"rev-3"`})
+	if w.Code != http.StatusOK || w.Header().Get("ETag") != "" {
+		t.Fatalf("HEAD after out-of-band DELETE: code=%d etag=%q, want 200 with empty ETag", w.Code, w.Header().Get("ETag"))
+	}
+
+	// 12. Large payload (> 4 KiB, e.g., 500 entries) succeeds and fires OnAdd once.
+	entries := make([]denylist.SyncItem, 500)
+	for i := range entries {
+		entries[i] = denylist.SyncItem{
+			IP:         fmt.Sprintf("198.18.%d.%d", i/250, (i%250)+1),
+			TTLSeconds: 600,
+		}
+	}
+	bigPayload, err := json.Marshal(map[string]any{"entries": entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigPayload) <= maxBodyBytes {
+		t.Fatalf("test payload len=%d must exceed maxBodyBytes (%d)", len(bigPayload), maxBodyBytes)
+	}
+	beforeCalls := onAddCalls.Load()
+	w = doSync(http.MethodPut, testAPIKey, "application/json", string(bigPayload), nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("500-entry PUT (%d bytes): expected 200, got %d (%s)", len(bigPayload), w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncResp.Total != 500 || syncResp.Added != 500 || syncResp.Removed != 1 || len(syncResp.ETag) != 32 {
+		t.Fatalf("500-entry sync result = %+v", syncResp)
+	}
+	if onAddCalls.Load() != beforeCalls+1 {
+		t.Fatalf("OnAdd calls delta = %d, want 1", onAddCalls.Load()-beforeCalls)
+	}
+
+	// 13. ErrDenylistFull -> 429 Too Many Requests without mutating existing denylist.
+	srv.dynDeny.SetMaxEntries(500)
+	tooMany := append(entries, denylist.SyncItem{IP: "203.0.113.250", TTLSeconds: 60})
+	tooManyPayload, _ := json.Marshal(map[string]any{"revision": "rev-full", "entries": tooMany})
+	w = doSync(http.MethodPut, testAPIKey, "application/json", string(tooManyPayload), nil)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("ErrDenylistFull PUT: expected 429, got %d (%s)", w.Code, w.Body.String())
+	}
+	if srv.dynDeny.Count() != 500 || srv.dynDeny.ETag() != syncResp.ETag {
+		t.Fatal("429 PUT mutated denylist or ETag")
+	}
+
+	// 14. Body exceeding maxSyncBodyBytes -> 413 Request Entity Too Large.
+	oversized := `{"revision":"` + strings.Repeat("a", maxSyncBodyBytes+64) + `","entries":[]}`
+	w = doSync(http.MethodPut, testAPIKey, "application/json", oversized, nil)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized PUT: expected 413, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// 15. Disabled denylist (dynDeny == nil) -> 503 Service Unavailable.
+	nilSrv := NewServer("127.0.0.1:0", testAPIKey, map[string]lb.Balancer{}, nil)
+	nilReq := authedRequest(http.MethodHead, "http://127.0.0.1/api/v1/denylist/sync")
+	if w := serve(nilSrv, nilReq); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil dynDeny HEAD: expected 503, got %d", w.Code)
 	}
 }
