@@ -15,11 +15,14 @@
 package denylist
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,8 +70,15 @@ func checkWidth(n *net.IPNet) error {
 // before rejecting new additions.
 const MaxEntries = 100000
 
-// ErrDenylistFull is returned by Add when the denylist has reached its max
-// entry cap even after sweeping expired entries.
+// MaxTTLSeconds caps finite denylist TTLs to 10 years so multiplying by
+// time.Second can never overflow int64 nanoseconds and wrap negative into
+// a permanent ban.
+const MaxTTLSeconds = 315360000
+
+const maxRevisionLen = 128
+
+// ErrDenylistFull is returned by Add or Sync when the denylist would exceed
+// its max entry cap.
 var ErrDenylistFull = errors.New("denylist is at maximum capacity")
 
 func ipToAddr(ip net.IP) (netip.Addr, bool) {
@@ -85,12 +95,17 @@ type entry struct {
 	expiresAt time.Time  // zero = never expires
 }
 
+func (e entry) active(now time.Time) bool {
+	return e.expiresAt.IsZero() || now.Before(e.expiresAt)
+}
+
 // Dynamic is a thread-safe, TTL-aware IP/CIDR denylist.
 type Dynamic struct {
 	mu         sync.RWMutex
 	exact      map[netip.Addr]entry // key: unmapped netip.Addr (zero-alloc lookup)
 	ranges     map[string]entry     // key: canonical CIDR (net.IPNet.String()) for multi-host blocks
 	maxEntries int                  // 0 defaults to MaxEntries
+	etag       string               // version tag set by Sync; cleared on out-of-band mutations
 
 	subMu   sync.Mutex
 	subs    map[int]func() // OnAdd callbacks
@@ -126,6 +141,30 @@ func (d *Dynamic) Empty() bool { return d.size.Load() == 0 }
 type Entry struct {
 	CIDR      string     `json:"cidr"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// SyncItem is a single IP/CIDR directive in an atomic Sync payload.
+type SyncItem struct {
+	IP         string `json:"ip"`
+	TTLSeconds int64  `json:"ttl_seconds"`
+}
+
+// SyncResult summarizes the outcome of an atomic Sync operation.
+type SyncResult struct {
+	Total   int    `json:"total"`
+	Added   int    `json:"added"`
+	Updated int    `json:"updated"`
+	Removed int    `json:"removed"`
+	ETag    string `json:"etag"`
+}
+
+// ETag returns the current version tag set by the last successful Sync, or ""
+// on boot or after any out-of-band mutation (Add, Remove, or Sweep removing
+// entries).
+func (d *Dynamic) ETag() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.etag
 }
 
 // New returns an empty Dynamic denylist.
@@ -171,10 +210,39 @@ func (d *Dynamic) ensureCapacityLocked(now time.Time) error {
 	return nil
 }
 
-func (d *Dynamic) add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
+func parseEntry(ipOrCIDR string) (isRange bool, addr netip.Addr, cidr string, ipnet *net.IPNet, err error) {
 	ipOrCIDR = strings.TrimSpace(ipOrCIDR)
 	if ipOrCIDR == "" {
-		return Entry{}, fmt.Errorf("empty ip/cidr")
+		return false, netip.Addr{}, "", nil, fmt.Errorf("empty ip/cidr")
+	}
+	if ip, n, parseErr := net.ParseCIDR(ipOrCIDR); parseErr == nil {
+		if err := checkWidth(n); err != nil {
+			return false, netip.Addr{}, "", nil, err
+		}
+		ones, bits := n.Mask.Size()
+		if ones == bits { // /32 or /128 → single host
+			a, ok := ipToAddr(ip)
+			if !ok {
+				return false, netip.Addr{}, "", nil, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+			}
+			return false, a, ip.String(), nil, nil
+		}
+		return true, netip.Addr{}, n.String(), n, nil
+	}
+	if ip := net.ParseIP(ipOrCIDR); ip != nil {
+		a, ok := ipToAddr(ip)
+		if !ok {
+			return false, netip.Addr{}, "", nil, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+		}
+		return false, a, ip.String(), nil, nil
+	}
+	return false, netip.Addr{}, "", nil, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+}
+
+func (d *Dynamic) add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
+	isRange, addr, key, ipnet, err := parseEntry(ipOrCIDR)
+	if err != nil {
+		return Entry{}, err
 	}
 	now := time.Now()
 	var exp time.Time
@@ -182,57 +250,203 @@ func (d *Dynamic) add(ipOrCIDR string, ttl time.Duration) (Entry, error) {
 		exp = now.Add(ttl)
 	}
 
-	if ip, ipnet, err := net.ParseCIDR(ipOrCIDR); err == nil {
-		if err := checkWidth(ipnet); err != nil {
-			return Entry{}, err
-		}
-		ones, bits := ipnet.Mask.Size()
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		defer d.syncSize()
-		if ones == bits { // /32 or /128 → single host
-			addr, ok := ipToAddr(ip)
-			if !ok {
-				return Entry{}, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
-			}
-			if _, exists := d.exact[addr]; !exists {
-				if err := d.ensureCapacityLocked(now); err != nil {
-					return Entry{}, err
-				}
-			}
-			key := ip.String()
-			d.exact[addr] = entry{cidr: key, expiresAt: exp}
-			return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
-		}
-		key := ipnet.String()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer d.syncSize()
+
+	if isRange {
 		if _, exists := d.ranges[key]; !exists {
 			if err := d.ensureCapacityLocked(now); err != nil {
 				return Entry{}, err
 			}
 		}
 		d.ranges[key] = entry{cidr: key, ipnet: ipnet, expiresAt: exp}
+		d.etag = ""
 		return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
 	}
 
-	if ip := net.ParseIP(ipOrCIDR); ip != nil {
-		addr, ok := ipToAddr(ip)
-		if !ok {
-			return Entry{}, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+	if _, exists := d.exact[addr]; !exists {
+		if err := d.ensureCapacityLocked(now); err != nil {
+			return Entry{}, err
 		}
-		key := ip.String()
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		defer d.syncSize()
-		if _, exists := d.exact[addr]; !exists {
-			if err := d.ensureCapacityLocked(now); err != nil {
-				return Entry{}, err
+	}
+	d.exact[addr] = entry{cidr: key, expiresAt: exp}
+	d.etag = ""
+	return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
+}
+
+// longerTTL reports whether candidateTTL represents a strictly later expiry
+// than existingTTL (0 means permanent / infinite expiry).
+func longerTTL(existingTTL, candidateTTL int64) bool {
+	if existingTTL == 0 {
+		return false
+	}
+	if candidateTTL == 0 {
+		return true
+	}
+	return candidateTTL > existingTTL
+}
+
+// sanitizeRevision validates a caller-supplied Sync revision as printable
+// ASCII without quotes, backslashes, or spaces and at most maxRevisionLen
+// bytes. Returns "" if empty or invalid, causing Sync to derive a SHA-256 ETag.
+func sanitizeRevision(rev string) string {
+	rev = strings.TrimSpace(rev)
+	if rev == "" || len(rev) > maxRevisionLen {
+		return ""
+	}
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		if c < 0x21 || c > 0x7e || c == '"' || c == '\\' {
+			return ""
+		}
+	}
+	return rev
+}
+
+// Sync atomically replaces the entire dynamic denylist with items and records
+// an ETag (from revision if valid, otherwise a 32-hex SHA-256 over the sorted
+// canonical entries). Every item is validated and deduplicated before taking
+// the write lock; if any item is invalid or the unique count exceeds the entry
+// cap, Sync returns an error without mutating the existing denylist.
+//
+// OnAdd callbacks are invoked at most once after the swap, and only when at
+// least one previously-inactive key was added.
+func (d *Dynamic) Sync(items []SyncItem, revision string) (SyncResult, error) {
+	d.mu.RLock()
+	capLimit := d.maxCap()
+	d.mu.RUnlock()
+
+	initCap := len(items)
+	if initCap > capLimit {
+		initCap = capLimit
+	}
+	newExact := make(map[netip.Addr]entry, initCap)
+	newRanges := make(map[string]entry)
+	exactTTL := make(map[netip.Addr]int64, initCap)
+	rangeTTL := make(map[string]int64)
+
+	now := time.Now()
+	for i, item := range items {
+		if item.TTLSeconds < 0 || item.TTLSeconds > MaxTTLSeconds {
+			return SyncResult{}, fmt.Errorf("item %d (%q): ttl_seconds %d out of range [0, %d]", i, strings.TrimSpace(item.IP), item.TTLSeconds, MaxTTLSeconds)
+		}
+		isRange, addr, key, ipnet, err := parseEntry(item.IP)
+		if err != nil {
+			return SyncResult{}, fmt.Errorf("item %d: %w", i, err)
+		}
+		var exp time.Time
+		if item.TTLSeconds > 0 {
+			exp = now.Add(time.Duration(item.TTLSeconds) * time.Second)
+		}
+		if isRange {
+			if prevTTL, exists := rangeTTL[key]; exists {
+				if !longerTTL(prevTTL, item.TTLSeconds) {
+					continue
+				}
+			} else if len(newExact)+len(newRanges) >= capLimit {
+				return SyncResult{}, fmt.Errorf("%w: entries exceed maximum %d", ErrDenylistFull, capLimit)
+			}
+			rangeTTL[key] = item.TTLSeconds
+			newRanges[key] = entry{cidr: key, ipnet: ipnet, expiresAt: exp}
+		} else {
+			if prevTTL, exists := exactTTL[addr]; exists {
+				if !longerTTL(prevTTL, item.TTLSeconds) {
+					continue
+				}
+			} else if len(newExact)+len(newRanges) >= capLimit {
+				return SyncResult{}, fmt.Errorf("%w: entries exceed maximum %d", ErrDenylistFull, capLimit)
+			}
+			exactTTL[addr] = item.TTLSeconds
+			newExact[addr] = entry{cidr: key, expiresAt: exp}
+		}
+	}
+
+	total := len(newExact) + len(newRanges)
+	if total > capLimit {
+		return SyncResult{}, fmt.Errorf("%w: %d entries exceed maximum %d", ErrDenylistFull, total, capLimit)
+	}
+
+	etag := sanitizeRevision(revision)
+	if etag == "" {
+		type digestRow struct {
+			cidr string
+			ttl  int64
+		}
+		rows := make([]digestRow, 0, total)
+		for addr, e := range newExact {
+			rows = append(rows, digestRow{cidr: e.cidr, ttl: exactTTL[addr]})
+		}
+		for k, e := range newRanges {
+			rows = append(rows, digestRow{cidr: e.cidr, ttl: rangeTTL[k]})
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].cidr < rows[j].cidr })
+		h := sha256.New()
+		var numBuf [24]byte
+		for _, row := range rows {
+			h.Write([]byte(row.cidr))
+			h.Write([]byte{':'})
+			h.Write(strconv.AppendInt(numBuf[:0], row.ttl, 10))
+			h.Write([]byte{'\n'})
+		}
+		sum := h.Sum(nil)
+		etag = hex.EncodeToString(sum[:16])
+	}
+
+	var res SyncResult
+	d.mu.Lock()
+	if curCap := d.maxCap(); total > curCap {
+		d.mu.Unlock()
+		return SyncResult{}, fmt.Errorf("%w: %d entries exceed maximum %d", ErrDenylistFull, total, curCap)
+	}
+	checkNow := time.Now()
+	added, updated, removed := 0, 0, 0
+	for addr := range newExact {
+		if old, ok := d.exact[addr]; ok && old.active(checkNow) {
+			updated++
+		} else {
+			added++
+		}
+	}
+	for k := range newRanges {
+		if old, ok := d.ranges[k]; ok && old.active(checkNow) {
+			updated++
+		} else {
+			added++
+		}
+	}
+	for addr, old := range d.exact {
+		if old.active(checkNow) {
+			if _, ok := newExact[addr]; !ok {
+				removed++
 			}
 		}
-		d.exact[addr] = entry{cidr: key, expiresAt: exp}
-		return Entry{CIDR: key, ExpiresAt: expPtr(exp)}, nil
+	}
+	for k, old := range d.ranges {
+		if old.active(checkNow) {
+			if _, ok := newRanges[k]; !ok {
+				removed++
+			}
+		}
 	}
 
-	return Entry{}, fmt.Errorf("invalid ip/cidr: %q", ipOrCIDR)
+	d.exact = newExact
+	d.ranges = newRanges
+	d.syncSize()
+	d.etag = etag
+	d.mu.Unlock()
+
+	res = SyncResult{
+		Total:   total,
+		Added:   added,
+		Updated: updated,
+		Removed: removed,
+		ETag:    etag,
+	}
+	if res.Added > 0 {
+		d.notifyAdd()
+	}
+	return res, nil
 }
 
 // OnAdd registers fn to run after every successful Add, on the caller's
@@ -305,6 +519,7 @@ func (d *Dynamic) Remove(ipOrCIDR string) bool {
 			if addr, ok := ipToAddr(ip); ok {
 				if _, exists := d.exact[addr]; exists {
 					delete(d.exact, addr)
+					d.etag = ""
 					return true
 				}
 			}
@@ -313,6 +528,7 @@ func (d *Dynamic) Remove(ipOrCIDR string) bool {
 		key := ipnet.String()
 		if _, ok := d.ranges[key]; ok {
 			delete(d.ranges, key)
+			d.etag = ""
 			return true
 		}
 		return false
@@ -321,6 +537,7 @@ func (d *Dynamic) Remove(ipOrCIDR string) bool {
 		if addr, ok := ipToAddr(ip); ok {
 			if _, exists := d.exact[addr]; exists {
 				delete(d.exact, addr)
+				d.etag = ""
 				return true
 			}
 		}
@@ -379,6 +596,9 @@ func (d *Dynamic) sweepLocked(now time.Time) int {
 			delete(d.ranges, k)
 			removed++
 		}
+	}
+	if removed > 0 {
+		d.etag = ""
 	}
 	return removed
 }

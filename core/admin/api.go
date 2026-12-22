@@ -47,13 +47,16 @@ const (
 	authPruneInterval = time.Minute
 )
 
-// maxBodyBytes bounds a JSON request body.
+// maxBodyBytes bounds a standard JSON request body.
 const maxBodyBytes = 4096
+
+// maxSyncBodyBytes bounds the atomic denylist sync payload (up to 16 MiB).
+const maxSyncBodyBytes = 16 << 20
 
 // MaxDenylistTTLSeconds caps finite denylist TTLs to 10 years so multiplying
 // by time.Second can never overflow int64 nanoseconds and wrap negative into
 // a permanent ban.
-const MaxDenylistTTLSeconds = 315360000
+const MaxDenylistTTLSeconds = denylist.MaxTTLSeconds
 
 type authAttempt struct {
 	failures    int
@@ -167,6 +170,7 @@ func NewServer(bind string, apiKey string, balancers map[string]lb.Balancer, dyn
 	mux.HandleFunc("/api/v1/backends", s.authenticate(s.handleBackends))
 	mux.HandleFunc("/api/v1/backends/", s.authenticate(s.handleBackendAction))
 	mux.HandleFunc("/api/v1/denylist", s.authenticate(s.handleDenylist))
+	mux.HandleFunc("/api/v1/denylist/sync", s.authenticate(s.handleDenylistSync))
 	mux.HandleFunc("/api/v1/cache/purge", s.authenticate(s.handleCachePurge))
 
 	// Before routing: the peer and Host checks, then the browser cross-origin
@@ -615,6 +619,140 @@ func (s *Server) handleDenylist(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// denylistSyncRequest is the PUT body for /api/v1/denylist/sync.
+type denylistSyncRequest struct {
+	Revision string              `json:"revision"`
+	Entries  []denylist.SyncItem `json:"entries"`
+}
+
+// splitETagList splits a comma-separated HTTP ETag header value while keeping
+// commas inside quoted opaque-tags intact.
+func splitETagList(hdr string) []string {
+	var parts []string
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(hdr); i++ {
+		switch hdr[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				parts = append(parts, hdr[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, hdr[start:])
+	return parts
+}
+
+// matchesETag reports whether an HTTP ETag header (If-None-Match or
+// X-Denylist-ETag) contains an entity-tag matching cur. Accepts strong quoted
+// tags ("abc"), weak tags (W/"abc"), unquoted tags (abc), and comma-separated
+// lists of tags.
+func matchesETag(hdr, cur string) bool {
+	if cur == "" || hdr == "" {
+		return false
+	}
+	for _, part := range splitETagList(hdr) {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, `W/"`) && len(tok) >= 4 && tok[len(tok)-1] == '"' {
+			tok = tok[3 : len(tok)-1]
+		} else if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
+			tok = tok[1 : len(tok)-1]
+		}
+		if tok == cur {
+			return true
+		}
+	}
+	return false
+}
+
+func requestMatchesETag(r *http.Request, cur string) bool {
+	if cur == "" {
+		return false
+	}
+	for _, v := range r.Header.Values("If-None-Match") {
+		if matchesETag(v, cur) {
+			return true
+		}
+	}
+	for _, v := range r.Header.Values("X-Denylist-ETag") {
+		if matchesETag(v, cur) {
+			return true
+		}
+	}
+	return false
+}
+
+// handleDenylistSync handles atomic versioned denylist synchronization:
+//
+//	HEAD /api/v1/denylist/sync  → return current ETag (or 304 if matched)
+//	PUT  /api/v1/denylist/sync  → atomically replace denylist (or 304 if matched)
+func (s *Server) handleDenylistSync(w http.ResponseWriter, r *http.Request) {
+	if s.dynDeny == nil {
+		http.Error(w, "denylist unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodHead && r.Method != http.MethodPut {
+		w.Header().Set("Allow", "HEAD, PUT")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	cur := s.dynDeny.ETag()
+	if cur != "" && requestMatchesETag(r, cur) {
+		w.Header().Set("ETag", `"`+cur+`"`)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		if cur != "" {
+			w.Header().Set("ETag", `"`+cur+`"`)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	var req denylistSyncRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSyncBodyBytes)).Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	res, err := s.dynDeny.Sync(req.Entries, req.Revision)
+	if err != nil {
+		if errors.Is(err, denylist.ErrDenylistFull) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	logging.Info("[ADMIN] denylist sync total=%d added=%d updated=%d removed=%d etag=%s",
+		res.Total, res.Added, res.Updated, res.Removed, logging.SanitizeLogField(res.ETag))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", `"`+res.ETag+`"`)
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":  "synced",
+		"total":   res.Total,
+		"added":   res.Added,
+		"updated": res.Updated,
+		"removed": res.Removed,
+		"etag":    res.ETag,
+	})
 }
 
 // cachePurgeRequest is the POST body for /api/v1/cache/purge.
