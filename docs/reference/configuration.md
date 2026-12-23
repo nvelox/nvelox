@@ -8,7 +8,7 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`server`** (section): Settings of the process: the user it runs as, its event loops, how it stops, the limits of HTTP/3.
 - **`logging`** (section): Where the access log and the error log go, and how much the error log says.
 - **`metrics`** (section): The Prometheus metrics endpoint.
-- **`admin`** (section): The admin API: statistics, the backends and their servers, and the denylist, changed at run time.
+- **`admin`** (section): The admin API: statistics, backends and their servers, cache purge, and the runtime denylist (including atomic ETag sync via `HEAD`/`PUT /api/v1/denylist/sync`), changed at run time.
 - **`tracing`** (section): Not built yet: a configuration that sets any of its keys is refused at load.
 - **`include`** (text): More configuration files whose listeners and backends are added to this file's, as a file pattern such as "conf.d/*.yaml". The pattern is read from this file's directory, and every file it matches must lie under that directory: a pattern with ".." is refused. An included file holds listeners, backends and version only (the same version as this file's); any other key in it is refused.
 - **`listeners`** (list of sections): The ports nvelox listens on, and what it does with what comes in.
@@ -54,6 +54,8 @@ Every setting nvelox reads from its configuration file, under the key it is writ
 - **`path`** (text): The path the metrics are served at. Default /metrics.
 
 ## `admin`
+
+Exposes the runtime management REST API for statistics (`GET /api/v1/stats`), backend inspection and drain/enable/disable actions (`/api/v1/backends`), response cache purge (`POST /api/v1/cache/purge`), single-entry dynamic denylist management (`GET`/`POST`/`DELETE /api/v1/denylist`), and atomic versioned ETag denylist sync (`HEAD`/`PUT /api/v1/denylist/sync`).
 
 - **`enabled`** (true or false): Turns the admin API on. It needs api_key: without one nvelox does not start.
 - **`bind`** (text): The address the admin API listens on. Default 127.0.0.1:9091: the loopback interface only.

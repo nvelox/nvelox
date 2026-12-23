@@ -2,36 +2,228 @@
 ![Go Version](https://img.shields.io/github/go-mod/go-version/nvelox/nvelox)
 ![Latest Release](https://img.shields.io/github/v/release/nvelox/nvelox?include_prereleases&label=latest%20release&color=blue)
 ![Build Status](https://github.com/nvelox/nvelox/actions/workflows/release.yml/badge.svg)
+[![Docs](https://img.shields.io/badge/docs-ngris.com%2Fnvelox-blue)](https://ngris.com/nvelox/docs)
 
 # Nvelox
 
 ![logo](image.png)
 
-**High-Performance L4/L7 Load Balancer, Reverse Proxy & Web Server**
+**High-Performance L4/L7 Load Balancer, Reverse Proxy & Web Server (`v2.0` / `v2.0.0-rc.7`)**
 
-Nvelox is a lightweight, high-performance load balancer and reverse proxy written in Go. It handles TCP/UDP (L4) and HTTP/HTTPS (L7) traffic with features comparable to nginx and HAProxy — in a single static binary with simple YAML configuration.
+[Documentation](https://ngris.com/nvelox/docs) · [Benchmarks](#performance--benchmarks) · [Proxy Comparison](#nvelox-vs-other-proxies) · [Configuration Reference](docs/reference/configuration.md) · [Architecture](docs/ARCHITECTURE.md) · [Examples](examples/)
+
+Nvelox is a lightweight, high-performance load balancer, reverse proxy, and web server written in Go. Built as a single static binary (`CGO_ENABLED=0`) with strict YAML configuration, it delivers L4 TCP/TLS/UDP proxying, L7 HTTP/1.1, HTTP/2, `h2c`, gRPC, and HTTP/3 (QUIC) reverse proxying, static file serving, and FastCGI (PHP-FPM) — powered on Linux by the `ngx` per-core `epoll` engine.
 
 ## Why Nvelox?
 
-* **L4 + L7 in one binary** — TCP/UDP proxy, HTTP reverse proxy, static file server, FastCGI (PHP-FPM)
-* **ngx engine** — on Linux, HTTP/1.1, HTTP/2, HTTP/3, TCP and UDP traffic run on the ngx engine, one epoll loop per core, with a zero-allocation HTTP parser and nvelox's own QUIC transport ([benchmark](docs/PERFORMANCE.md))
-* **Massive Scale** — Bind 10,000+ ports with a single config line (port ranges)
-* **HTTP/1.1 + HTTP/2 + HTTP/3** — Full protocol support including QUIC
-* **nginx-compatible features** — try_files, expires, FastCGI, regex routes, URL rewrite
-* **Simple YAML config** — No complex directive syntax
+* **Single Static Go Binary (`CGO_ENABLED=0`)** — Zero runtime library dependencies, `4.2 MiB` idle RAM, and at most `64 MiB` under peak 128-connection load across all 11 benchmark tests
+* **`ngx` Per-Core Linux `epoll` Engine** — One thread-pinned `epoll` event loop per core with `EPOLLEXCLUSIVE` accept distribution, a zero-allocation HTTP/1.1 parser, coalesced single-write-per-pass HTTP/2 framing, batched UDP and HTTP/3 datagram I/O, and Nvelox's own userspace QUIC/HTTP/3 transport (CUBIC with pacing, optional ECN, dynamic QPACK, path MTU discovery, connection migration, and Retry under load)
+* **L4 + L7 + Static + FastCGI in One Binary** — Plain TCP with half-close relay, L4 TLS SNI passthrough (`sni_routes`), upstream L4 TLS (`$sni`), batched L4 UDP, HTTP/1.1 + HTTP/2 + `h2c` + HTTP/3 + gRPC reverse proxy, RFC 9111 response caching, Zstd/Brotli/Gzip compression, static files (`try_files`, `expires`, pre-compressed sidecars), and pooled FastCGI (PHP-FPM)
+* **Massive Port Scale** — Bind `:10000-20000` with 1:1 port mapping in a single config line for gaming, VoIP, and relay workloads
+* **Signed, Replay-Proof PROXY Protocol v2** — HMAC-SHA256 signed v2 headers bound to both connection/datagram endpoints with monotonic replay windows, persistent across restarts via `server.state_dir`, plus Linux interface-bound trust (`accept_proxy_interfaces`)
+* **Atomic Versioned ETag Denylist Sync (`v2.0.0-rc.7`)** — Single-lock full-table replacement via `HEAD`/`PUT /api/v1/denylist/sync` with canonical SHA-256 `ETag`, `If-None-Match` `304 Not Modified` short-circuiting, up to 16 MiB payloads, and instant teardown of active L4 TCP/TLS/UDP & WebSocket sessions for newly blocked CIDRs
+* **Strict Typo-Checking YAML Config (`--check`)** — Refuses unknown or unimplemented keys at load time with file, line, and nearest-key suggestions, preventing silent misconfiguration
+* **Hitless `SIGHUP` Hot Reloads** — Reloads TLS certificates, sites, routes, ACLs, headers, response caches, and backend pools (preserving sticky, circuit-breaker, and least-connection state) with pre-flight port verification and live WebSocket tunnel re-validation
 
-## Performance
+## Performance & Benchmarks
 
-nvelox 2.0.0-rc.3 against nginx 1.31.8, HAProxy 3.4.7, Envoy 1.40.2, Traefik 3.7.18, Caddy 2.11.9 and nvelox 1.3.0, each as a reverse proxy on the same 4 CPU cores (2026-11-18):
+> **Measured release note:** The benchmark results below are exact, unmodified medians from [`bench/results/v2.0.0-rc.3`](bench/results/v2.0.0-rc.3/REPORT.md), measured on **2026-11-18** comparing **`nvelox 2.0.0-rc.3`** against **`nginx 1.31.8`**, **`HAProxy 3.4.7`**, **`Envoy 1.40.2`**, **`Traefik 3.7.18`**, **`Caddy 2.11.9`**, and **`nvelox 1.3.0`**. The feature and configuration sections below cover everything up to **`v2.0.0-rc.7`**.
+
+### Test Environment
+
+* **Machine:** 20-vCPU VM, Intel Xeon Gold 6242R 3.1 GHz (VMware), 15.6 GiB RAM, Linux 6.8 (every process in its own Docker container with host networking over `127.0.0.1`)
+* **CPU Isolation:** 4 vCPUs pinned (`cpuset`) to the proxy under test, 4 vCPUs for the `nginx 1.31.8` origin (plus UDP echo server / upload sink), and 8 vCPUs for load generation (`wrk` for HTTP/1.1, HTTPS, and TCP; `h2load` nghttp2+ngtcp2 for HTTP/2 and HTTP/3; 128 connections/flows for request & UDP tests; Go client with 2–64 connections for large objects)
+* **TLS:** TLS 1.3 with AES-128-GCM and an ECDSA P-256 certificate for every proxy
+* **Protocol & Rounds:** 3 s warm-up + 10 s measured; **12 paired back-to-back rounds** for `nvelox 2.0.0-rc.3` vs `nginx 1.31.8`, and **5 rounds** across all 7 proxies; large objects measured for 12 s across 3 rounds; all tables report medians
+* **Full Report & Raw Data:** [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) · [`bench/results/v2.0.0-rc.3/REPORT.md`](bench/results/v2.0.0-rc.3/REPORT.md) · [`bench/`](bench/)
+
+### Overview: Nvelox vs. the Fastest Other Proxy
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/lead-dark.svg"><img alt="nvelox and the fastest other proxy, per test" src="bench/results/v2.0.0-rc.3/charts/lead.svg"></picture>
 
-- **Against nginx:** faster in all 11 tests (nvelox / nginx: 1.05x to 1.85x) and in 130 of the 132 rounds; 5% to 46% less CPU per request.
-- **Against every proxy:** the most requests per second in all 11 tests, and the least CPU per request in all 11 tests.
-- **Memory:** 4 MiB idle and at most 64 MiB under load.
-- **Large files:** 1 GiB downloads at 5.70 GB/s and uploads at 3.53 GB/s; a client that reads slowly makes nvelox hold 6 MiB, not the file.
+* **Against `nginx 1.31.8`:** Faster in **all 11 tests** (`1.05×` to `1.85×`) and in **130 of 132** paired rounds, using **5% to 46% less CPU per request** and lower median latency in all 11 tests (lower p99 latency in 8 of 11).
+* **Against all 7 proxies:** Highest throughput and lowest CPU per request in **all 11 tests** — peaking at **218,186 req/s** on HTTP/2 (10× mux), **180,223 req/s** on HTTP/3 (10× mux), and **309,362 replies/s** on 64-byte UDP (5-round medians; **220,503** H2 and **180,615** H3 in the 12-round head-to-head).
+* **Memory:** **4.2 MiB** idle (vs `37.1 MiB` for `nginx 1.31.8`) and **27 to 64 MiB** under load (vs `60–374 MiB` for the other proxies).
+* **Large objects & slow clients:** Downloads at **7.91 GB/s** (`1 MiB`), **6.17 GB/s** (`16 MiB`), and **5.70 GB/s** (`1 GiB`); uploads at **6.73 GB/s** (`16 MiB`) and **3.53 GB/s** (`1 GiB`). Under a `20 MiB/s` slow reader on a `1 GiB` file, Nvelox lets the origin get at most **6 MiB** ahead using **3.7 MiB** of own RAM (default `nginx 1.31.8` buffers **981 MiB** into **1,019 MiB** of temp files).
 
-Every table and chart, latency, CPU and memory of each proxy, the setup and how to run it yourself: [docs/PERFORMANCE.md](docs/PERFORMANCE.md). The scripts and the raw results: [bench/](bench/).
+### Head-to-Head: `nvelox 2.0.0-rc.3` vs `nginx 1.31.8` (12 Paired Rounds)
+
+Both proxies are measured back-to-back in each of the 12 rounds. *Ratio* is the median of per-round ratios; *Faster in* counts rounds won by `nvelox 2.0.0-rc.3` (**130 of 132** total).
+
+| Test | nvelox 2.0.0-rc.3 | nginx 1.31.8 | Ratio | Faster in | 99th percentile, ms | CPU per request, µs |
+|---|---:|---:|---:|---:|---:|---:|
+| HTTP, 1 KiB | 152,541 | 137,351 | 1.12× | 12 of 12 | 1.26 vs 1.48 | 26.0 vs 28.9 |
+| HTTP, 64 KiB | 64,618 | 37,977 | 1.69× | 12 of 12 | 38.20 vs 36.39 | 61.4 vs 104.6 |
+| HTTPS, 1 KiB | 136,272 | 105,101 | 1.32× | 12 of 12 | 1.45 vs 1.98 | 29.0 vs 37.7 |
+| TCP relay, 1 KiB | 195,829 | 187,289 | 1.05× | 10 of 12 | 1.08 vs 1.10 | 20.2 vs 21.2 |
+| HTTP, 1 KiB, access log written | 152,337 | 131,836 | 1.15× | 12 of 12 | 1.28 vs 1.55 | 26.0 vs 30.1 |
+| HTTP/2, one request at a time | 137,823 | 99,955 | 1.39× | 12 of 12 | 1.52 vs 2.15 | 28.9 vs 40.0 |
+| HTTP/2, ten requests at a time | 220,503 | 119,960 | 1.85× | 12 of 12 | 9.43 vs 16.20 | 18.1 vs 33.3 |
+| HTTP/3, one request at a time | 117,297 | 87,243 | 1.35× | 12 of 12 | 2.04 vs 2.50 | 33.9 vs 45.7 |
+| HTTP/3, ten requests at a time | 180,615 | 116,114 | 1.53× | 12 of 12 | 12.90 vs 61.42 | 22.1 vs 34.4 |
+| UDP, 1,024-byte datagrams | 280,727 | 260,011 | 1.12× | 12 of 12 | 3.57 vs 2.08 | 12.3 vs 14.5 |
+| UDP, 64-byte datagrams | 308,865 | 282,793 | 1.11× | 12 of 12 | 3.51 vs 2.36 | 11.0 vs 13.2 |
+
+*Rates are requests per second (UDP: replies per second); latency and CPU are `nvelox` vs `nginx`; all values are medians across 12 rounds.*
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/ratio-dark.svg"><img alt="nvelox against nginx: the ratio of every round, per test" src="bench/results/v2.0.0-rc.3/charts/ratio.svg"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/latency-dark.svg"><img alt="99th percentile latency of nvelox and nginx per test" src="bench/results/v2.0.0-rc.3/charts/latency.svg"></picture>
+
+### Multi-Proxy Throughput (All 7 Proxies, Median of 5 Rounds)
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/requests-dark.svg"><img alt="Requests per second of every proxy, per test" src="bench/results/v2.0.0-rc.3/charts/requests.svg"></picture>
+
+**HTTP/1.1, HTTPS, and TCP** (requests per second; best in each column is bold):
+
+| Proxy | HTTP 1 KiB | HTTP 64 KiB | HTTPS 1 KiB | TCP relay | HTTP, log written |
+|---|---:|---:|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | **153,005** | **63,779** | **133,417** | **195,647** | **153,141** |
+| nginx 1.31.8 | 133,795 | 37,706 | 101,255 | 186,627 | 130,543 |
+| HAProxy 3.4.7 | 108,897 | 41,695 | 87,851 | 168,009 | 97,547 |
+| Envoy 1.40.2 | 37,217 | 23,221 | 34,637 | 128,969 | 35,333 |
+| Traefik 3.7.18 | 30,866 | 19,349 | 29,507 | 124,601 | 22,766 |
+| Caddy 2.11.9 | 21,790 | 15,662 | 20,505 | n/a | 20,267 |
+| nvelox 1.3.0 | 19,588 | 13,129 | 18,875 | 113,252 | 19,421 |
+
+**HTTP/2 and HTTP/3** (requests per second; best in each column is bold):
+
+| Proxy | HTTP/2, one at a time | HTTP/2, ten at a time | HTTP/3, one at a time | HTTP/3, ten at a time |
+|---|---:|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | **136,183** | **218,186** | **116,137** | **180,223** |
+| nginx 1.31.8 | 96,176 | 116,469 | 86,834 | 115,882 |
+| HAProxy 3.4.7 | 85,805 | 86,313 | 68,015 | 74,604 |
+| Envoy 1.40.2 | 30,166 | 34,050 | 15,382 | 15,504 |
+| Traefik 3.7.18 | 19,804 | 15,064 | 16,618 | 12,867 |
+| Caddy 2.11.9 | 15,280 | 13,743 | 12,881 | 12,058 |
+| nvelox 1.3.0 | 13,059 | 12,446 | 11,602 | 11,967 |
+
+**UDP** (replies per second; HAProxy and Caddy's stock image have no UDP proxy):
+
+| Proxy | UDP 1,024 B | UDP 64 B |
+|---|---:|---:|
+| **nvelox 2.0.0-rc.3** | **276,401** | **309,362** |
+| nginx 1.31.8 | 259,510 | 282,358 |
+| Envoy 1.40.2 | 203,783 | 220,420 |
+| Traefik 3.7.18 | 109,581 (0.33% lost) | 120,843 |
+| nvelox 1.3.0 | 91,548 (0.59% lost) | 99,515 |
+
+### CPU Efficiency & Memory Footprint
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/cpu-all-dark.svg"><img alt="CPU time per request of every proxy, per test" src="bench/results/v2.0.0-rc.3/charts/cpu-all.svg"></picture>
+
+**CPU per request — HTTP/1.1, HTTPS, and TCP** (µs, user + kernel, median of 5 rounds; lowest is bold):
+
+| Proxy | HTTP 1 KiB | HTTP 64 KiB | HTTPS 1 KiB | TCP relay | HTTP, log written |
+|---|---:|---:|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | **25.9** | **62.1** | **29.6** | **20.2** | **25.9** |
+| nginx 1.31.8 | 29.7 | 105.3 | 39.1 | 21.3 | 30.4 |
+| HAProxy 3.4.7 | 36.5 | 95.2 | 45.0 | 23.6 | 40.7 |
+| Envoy 1.40.2 | 106.8 | 171.1 | 114.5 | 30.8 | 112.5 |
+| Traefik 3.7.18 | 121.0 | 194.2 | 126.6 | 30.0 | 167.1 |
+| Caddy 2.11.9 | 166.3 | 226.1 | 175.7 | n/a | 176.1 |
+| nvelox 1.3.0 | 182.9 | 261.4 | 191.4 | 33.4 | 183.9 |
+
+**CPU per request — HTTP/2 and HTTP/3** (µs, median of 5 rounds; lowest is bold):
+
+| Proxy | HTTP/2, one at a time | HTTP/2, ten at a time | HTTP/3, one at a time | HTTP/3, ten at a time |
+|---|---:|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | **29.2** | **18.3** | **34.2** | **22.1** |
+| nginx 1.31.8 | 41.5 | 34.3 | 45.9 | 34.5 |
+| HAProxy 3.4.7 | 46.5 | 46.2 | 58.6 | 53.5 |
+| Envoy 1.40.2 | 132.6 | 117.4 | 259.9 | 257.8 |
+| Traefik 3.7.18 | 191.6 | 253.2 | 232.4 | 299.2 |
+| Caddy 2.11.9 | 238.0 | 279.9 | 297.1 | 318.0 |
+| nvelox 1.3.0 | 273.0 | 300.7 | 322.1 | 313.8 |
+
+**CPU per reply — UDP** (µs, median of 5 rounds; lowest is bold):
+
+| Proxy | UDP 1,024 B | UDP 64 B |
+|---|---:|---:|
+| **nvelox 2.0.0-rc.3** | **12.5** | **11.2** |
+| nginx 1.31.8 | 14.5 | 13.2 |
+| Envoy 1.40.2 | 19.5 | 18.0 |
+| nvelox 1.3.0 | 24.3 | 22.8 |
+| Traefik 3.7.18 | 26.8 | 23.9 |
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/memory-dark.svg"><img alt="Memory of every proxy, idle and under load" src="bench/results/v2.0.0-rc.3/charts/memory.svg"></picture>
+
+**Memory & Threads** (cgroup anonymous memory peak across tests, and 10 s idle):
+
+| Proxy | Memory under load, MiB | Idle memory, MiB | Idle CPU, % of one core | Threads or processes under load |
+|---|---:|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | 27 to 64 | 4.2 | 0.03 | 19 |
+| nginx 1.31.8 | 84 to 95 | 37.1 | 0.00 | 5 |
+| HAProxy 3.4.7 | 60 to 73 | 19.4 | 0.00 | 5 |
+| Envoy 1.40.2 | 98 to 99 | 16.7 | 0.33 | 14 |
+| Traefik 3.7.18 | 58 to 374 | 15.8 | 0.00 | 12 |
+| Caddy 2.11.9 | 57 to 169 | 10.2 | 0.01 | 11 |
+| nvelox 1.3.0 | 25 to 110 | 3.9 | 0.00 | 14 |
+
+### Large-Object Streaming & Slow-Client Backpressure
+
+Plain HTTP/1.1, median of 3 rounds (12 s each). Values are **GB/s** with proxy **CPU seconds per GB** in parentheses.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/large-dark.svg"><img alt="Large downloads and uploads: gigabytes per second of every proxy" src="bench/results/v2.0.0-rc.3/charts/large.svg"></picture>
+
+| Downloads | 1 MiB, 64 connections | 16 MiB, 16 connections | 1 GiB, 4 connections |
+|---|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | **7.91 (0.50)** | **6.17 (0.65)** | 5.70 (0.70) |
+| HAProxy 3.4.7 | 5.52 (0.72) | 5.22 (0.77) | 4.35 (0.92) |
+| Traefik 3.7.18 | 5.16 (0.75) | 4.83 (0.78) | 3.77 (0.86) |
+| Caddy 2.11.9 | 4.49 (0.82) | 4.49 (0.83) | 3.76 (0.86) |
+| nginx 1.31.8, tuned for large files | 4.37 (0.91) | 5.69 (0.70) | **6.38 (0.61)** |
+| Envoy 1.40.2 | 4.25 (0.94) | 4.52 (0.88) | 3.85 (0.72) |
+| nvelox 1.3.0 | 4.16 (0.83) | 4.51 (0.83) | 3.43 (0.95) |
+| nginx 1.31.8, defaults | 2.95 (1.35) | 2.70 (1.48) | 1.40 (1.42) |
+| *the origin alone* | *21.22* | *22.56* | *12.91* |
+
+| Uploads | 16 MiB, 16 connections | 1 GiB, 2 connections |
+|---|---:|---:|
+| **nvelox 2.0.0-rc.3** | **6.73 (0.59)** | **3.53 (0.55)** |
+| Traefik 3.7.18 | 5.41 (0.70) | 2.88 (0.70) |
+| Caddy 2.11.9 | 5.29 (0.71) | 2.87 (0.71) |
+| nvelox 1.3.0 | 5.25 (0.72) | 2.82 (0.72) |
+| Envoy 1.40.2 | 5.11 (0.78) | 3.35 (0.59) |
+| HAProxy 3.4.7 | 3.86 (1.04) | 2.30 (0.87) |
+| nginx 1.31.8, streaming | 3.00 (1.33) | 1.63 (1.23) |
+| nginx 1.31.8, buffering (its default) | 2.41 (1.66) | 0.52 (2.02) |
+| *the sink alone* | *13.18* | *4.44* |
+
+**Memory, Socket Buffers & Temp Files during Large-Object Transfers** (highest test median per proxy):
+
+| Proxy | Own memory, MiB | Kernel socket buffers, MiB | Temp files (in memory here), MiB |
+|---|---:|---:|---:|
+| **nvelox 2.0.0-rc.3** | 5 | 60 | none |
+| nginx 1.31.8 (the four setups) | 52 | 71 | 2029 |
+| HAProxy 3.4.7 | 20 | 46 | none |
+| Envoy 1.40.2 | 69 | 92 | none |
+| Traefik 3.7.18 | 47 | 50 | none |
+| Caddy 2.11.9 | 25 | 73 | none |
+| nvelox 1.3.0 | 14 | 50 | none |
+
+**Slow-Client Backpressure** — one client reading a `1 GiB` file at `20 MiB/s`:
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="bench/results/v2.0.0-rc.3/charts/slow-dark.svg"><img alt="A slow client: what each proxy holds ahead of the client" src="bench/results/v2.0.0-rc.3/charts/slow.svg"></picture>
+
+| Proxy | Origin ahead of the client, at most | Own memory, at most | Temp files, at most | CPU for the whole download |
+|---|---:|---:|---:|---:|
+| Caddy 2.11.9 | 5 MiB | 12.5 MiB | none | 1.03 s |
+| nvelox 1.3.0 | 5 MiB | 2.2 MiB | none | 1.00 s |
+| HAProxy 3.4.7 | 5 MiB | 19.1 MiB | none | 0.96 s |
+| **nvelox 2.0.0-rc.3** | 6 MiB | 3.7 MiB | none | 1.23 s |
+| nginx 1.31.8, tuned for large files | 7 MiB | 37.5 MiB | none | 2.18 s |
+| Traefik 3.7.18 | 7 MiB | 14.1 MiB | none | 1.13 s |
+| Envoy 1.40.2 | 8 MiB | 17.8 MiB | none | 1.30 s |
+| nginx 1.31.8, defaults | 981 MiB (the whole file after 2 s) | 36.4 MiB | 1,019 MiB | 3.10 s |
+
+**Reproduce it yourself:**
+
+```bash
+cd bench && ./bench.sh setup && ./bench.sh run && ./bench.sh report results/<name>
+```
+
+See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for full methodology, proxy configs, and measurement notes, and [`bench/`](bench/) for all scripts and raw data.
 
 ## Features
 
@@ -39,7 +231,7 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 - **L4 TCP/UDP Proxy** — TCP relay (on the event loops on Linux) with standard half-close semantics (back-pressured; when either side closes first, everything already read is delivered before the FIN is passed on), **L4 SNI passthrough** (`sni_routes` routes encrypted TLS connections by ClientHello SNI without terminating TLS, exact names before leftmost wildcards, optional fallback `backend`), **upstream L4 TLS** (`backend_tls` on `tcp` listeners, with `server_name: "$sni"` on TLS-terminating TCP listeners), and UDP on the event loops on Linux (one socket per loop on a port, datagrams read and replies sent in batches) with bounded sessions (at most 16,384, and 512 per client IP; a session its backend never answers ends after 10 s)
 - **L7 HTTP Reverse Proxy** — HTTP/1.1, HTTP/2 and HTTP/3 run on the event loops on Linux (strict zero-allocation parser, per-loop keep-alive pools to HTTP/1.1 backends, event-loop fast-path response cache HITs across H1/H2/H3, one write per loop pass for all of a connection's HTTP/2 streams); cache misses, compression, WebSocket, static files, FastCGI and non-HTTP/1.1 upstream protocols (`h2`, `h2c`, `grpc`, `h3`) run through Go's `net/http`. Both paths apply the same routing, access rules, headers and access-log format
 - **HTTP/1.1 + HTTP/2 + h2c + gRPC + Upstream H2/H3** — automatic HTTP/2 via ALPN on HTTPS listeners, opt-in prior-knowledge cleartext HTTP/2 (`h2c: true`) on HTTP listeners, and configurable upstream `backends[].protocol`: `http1` (default), `h2` (HTTP/2 over TLS), `h2c` (cleartext HTTP/2), `grpc` (gRPC over HTTP/2 with or without TLS) and `h3` (HTTP/3 over QUIC and TLS)
-- **HTTP/3 (QUIC)** — on Linux served by the event loops on nvelox's own QUIC transport (CUBIC with pacing, optional ECN, dynamic QPACK header table, path MTU discovery, clients that change address or network, Retry under load); via quic-go on other platforms. Alt-Svc header advertisement. 0-RTT is off by default; `server.http3.zero_rtt: true` opts in to early data for idempotent methods (`GET`, `HEAD`, `OPTIONS`) and answers non-idempotent early requests with `425 Too Early`. A request header section above `server.http3.max_header_size` (64 KiB default) is answered 431 (HTTP/1.1 and HTTP/2 keep their 1 MiB limit), and one that is not complete within the header timeout is answered 408
+- **HTTP/3 (QUIC)** — on Linux served by the event loops on Nvelox's own QUIC transport (CUBIC with pacing, optional ECN, dynamic QPACK header table, path MTU discovery, clients that change address or network, Retry under load); via `quic-go` on other platforms. `Alt-Svc` header advertisement. 0-RTT is off by default; `server.http3.zero_rtt: true` opts in to early data for idempotent methods (`GET`, `HEAD`, `OPTIONS`) and answers non-idempotent early requests with `425 Too Early`. A request header section above `server.http3.max_header_size` (64 KiB default) is answered `431` (HTTP/1.1 and HTTP/2 keep their 1 MiB limit), and one that is not complete within the header timeout is answered `408`
 - **WebSocket Proxying** — transparent upgrade detection and bidirectional relay
 - **Port Ranges** — bind `:10000-20000` with 1:1 port mapping for gaming/VoIP
 
@@ -51,10 +243,10 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 - **Random** — random server selection
 - **Sticky Sessions** — cookie, header, or IP-hash based session persistence
 - **Connection Draining** — mark servers as draining (no new connections, existing continue)
-- **Max Connections** — per-backend concurrency limit: 503 on HTTP when full, new TCP connections / UDP sessions refused
+- **Max Connections** — per-backend concurrency limit: `503` on HTTP when full, new TCP connections / UDP sessions refused
 
 ### Routing (L7)
-- **Multi-server-per-port** — multiple HTTPS sites share one bind address (nginx-style); each picks its own TLS cert via SNI and dispatches by Host header. `server_names` + `default_server` control matching, leftmost wildcards (`*.foo.com`) supported.
+- **Multi-server-per-port** — multiple HTTPS sites share one bind address (nginx-style); each picks its own TLS cert via SNI and dispatches by `Host` header. `server_names` + `default_server` control matching, leftmost wildcards (`*.foo.com`) supported
 - **Host-based routing** — route by `Host` header (first-match-wins)
 - **Path prefix routing** — route by URL path prefix
 - **Regex routing** — regex path matching with capture groups
@@ -64,14 +256,15 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 ### Static Files & PHP
 - **Static File Serving** — serve from document root with directory index support, optional directory listings (`autoindex`), and pre-compressed `.zst` / `.br` / `.gz` sidecar files (`compression.static_precompressed`)
 - **try_files** — nginx-style `$uri`, `$uri/`, `/fallback$is_args$args`
-- **expires** — `1y`, `30d`, `1h`, `-1` (no-cache), sets Cache-Control/Expires headers
+- **expires** — `1y`, `30d`, `1h`, `-1` (no-cache), sets `Cache-Control`/`Expires` headers
 - **FastCGI (PHP-FPM)** — forward to PHP-FPM via TCP or Unix socket with `split_path_info`, custom params, and persistent connection pooling (`keepalive`, `keepalive_timeout`)
 
 ### Security
 - **TLS Termination** — on any TCP or HTTPS listener
 - **Client Certificate Auth (mTLS)** — `client_auth: require` / `request` with `client_ca` verification on TLS-terminating TCP, HTTPS and HTTP/3 listeners; per site (by SNI) when sites share a port
 - **ACLs** — match by source IP/CIDR, HTTP method, path, headers; allow/deny actions (TCP/UDP listeners: source IP only)
-- **IP Allowlist/Denylist** — CIDR-based per-listener filtering on HTTP, TCP and UDP listeners (behind a trusted PROXY v2 relay, on the client it names)
+- **IP Allowlist/Denylist & Runtime Dynamic Denylist** — static CIDR-based per-listener filtering on HTTP, TCP and UDP listeners (behind a trusted PROXY v2 relay, on the client it names), plus a process-wide TTL-aware dynamic IP/CIDR denylist (`MaxEntries = 100,000`, finite TTL cap `MaxDenylistTTLSeconds = 315,360,000` / 10 years, `0` = permanent until restart) that survives `SIGHUP` reloads and immediately closes open WebSocket tunnels and L4 TCP/TLS/UDP sessions for newly blocked clients
+- **Atomic Versioned Denylist Sync (`v2.0.0-rc.7`)** — `HEAD` and `PUT /api/v1/denylist/sync` let external security controllers push full denylist snapshots atomically (up to `16 MiB` JSON body) with a canonical 32-hex SHA-256 `ETag` (or sanitized `revision`), conditional `If-None-Match` / `X-Denylist-ETag` short-circuiting with `304 Not Modified`, pre-lock validation and deduplication (keeping the longest TTL), zero-gap single-lock replacement, active L4/WebSocket teardown triggered only for newly added CIDRs (`added > 0`), and structured delta reporting (`{"status":"synced","total":...,"added":...,"updated":...,"removed":...,"etag":"..."}`)
 - **Signed PROXY v2 headers** — relays and receivers share a key so a forged header (a spoofed UDP source) cannot name a client; each header is bound to both ends of its connection or datagram and numbered, so a copy of a datagram, or a header sent from or to another address, is dropped (`accept_proxy_replay_window: required` takes numbered headers only; no address translation between a relay and nvelox), across a restart of nvelox too with `server.state_dir`; keys rotate on reload
 - **Interface-bound relay trust** — for UDP relays that cannot sign: trust their PROXY headers only on datagrams that arrived on chosen network interfaces (`accept_proxy_interfaces`, Linux)
 - **Per-IP Rate Limiting** — token bucket per client IP with LRU cleanup
@@ -84,29 +277,29 @@ Every table and chart, latency, CPU and memory of each proxy, the setup and how 
 - **Passive Health Checks** — mark down after N consecutive failures
 - **Retries / Failover** — retry on connect failure, 502, 503; skip failed servers
 - **Circuit Breaker** — closed/open/half-open state machine per backend
-- **Configurable Timeouts** — per listener: `read_header`, `idle`, and `read` / `write`, which limit how long a client may stall, not how long a transfer may take (a quiet event stream, or a long upload or download that keeps moving, is never cut); applied per request after Host-based routing, so sites sharing a bind port can differ. Per backend: `connect`, `response_header` (time to start answering, else 504) and `read` (longest silence once answering); per `fastcgi` route: `connect` and `response_header`, as on a backend
-- **Graceful Shutdown** — on `SIGINT` or `SIGTERM` nvelox accepts nothing new and answers the HTTP requests in flight (HTTP/1.1, HTTP/2 and HTTP/3) before it exits; `server.shutdown_timeout` sets how long it waits for them (default 10 s)
+- **Configurable Timeouts** — per listener: `read_header`, `idle`, and `read` / `write`, which limit how long a client may stall, not how long a transfer may take (a quiet event stream, or a long upload or download that keeps moving, is never cut); applied per request after Host-based routing, so sites sharing a bind port can differ. Per backend: `connect`, `response_header` (time to start answering, else `504`) and `read` (longest silence once answering); per `fastcgi` route: `connect`, `send`, and `response_header`
+- **Graceful Shutdown** — on `SIGINT` or `SIGTERM` nvelox accepts nothing new and answers the HTTP requests in flight (HTTP/1.1, HTTP/2 and HTTP/3) before it exits; `server.shutdown_timeout` sets how long it waits for them (default `10s`)
 
 ### Response Processing
 - **Header Manipulation** — add/set/remove on request and response (per-listener and per-route)
-- **X-Forwarded-For/X-Real-IP** — automatic proxy header injection
-- **Zstd, Brotli & Gzip Compression** — configurable `algorithms` preference order (`zstd`, `br`, `gzip`), compression `level` (0–11), `static_precompressed` sidecars (`.zst`/`.br`/`.gz`), content types, and minimum size
-- **Response Caching (RFC 9111)** — 64-shard memory cache with event-loop fast-path HITs (HTTP/1.1, HTTP/2 and HTTP/3), origin `Cache-Control`/`Expires` support (`respect_origin_headers`, `max_entry_size`, `max_ttl`), singleflight stampede `lock`, `stale_while_revalidate`, `stale_if_error`, `X-Cache-Status` (`status_header`), optional disk tier (`dir`, `max_disk_size`), and hot SIGHUP survival
-- **Request/Response Buffering** — sync.Pool-based buffer pool for reverse proxy
+- **X-Forwarded-For / X-Real-IP** — automatic proxy header injection
+- **Zstd, Brotli & Gzip Compression** — configurable `algorithms` preference order (`zstd`, `br`, `gzip`), compression `level` (`0`–`11`), `static_precompressed` sidecars (`.zst`/`.br`/`.gz`), content types, and minimum size
+- **Response Caching (RFC 9111)** — 64-shard memory cache with event-loop fast-path HITs (HTTP/1.1, HTTP/2 and HTTP/3), origin `Cache-Control`/`Expires` support (`respect_origin_headers`, `max_entry_size`, `max_ttl`), singleflight stampede `lock`, `stale_while_revalidate`, `stale_if_error`, `X-Cache-Status` (`status_header`), optional disk tier (`dir`, `max_disk_size`), API purge (`POST /api/v1/cache/purge`), and hot `SIGHUP` survival
+- **Request/Response Buffering** — `sync.Pool`-based buffer pool for reverse proxy
 - **Custom Error Pages** — styled HTML error pages (403, 404, 429, 502, 503, etc.)
 
 ### Observability & Management
-- **Per-Request Access Logging** — method, path, status, bytes, latency, backend in CLF format
+- **Per-Request Access Logging** — method, path, status, bytes, latency, backend, and gateway ID in CLF format (HTTP and L4 records)
 - **Prometheus Metrics** — `/metrics` endpoint with counters, gauges, histograms
-- **Admin REST API** — runtime stats, backend inspection (`balance`, `server_details`), drain/enable/disable servers, dynamic IP denylist, and cache purge (`POST /api/v1/cache/purge`)
-- **Hot Reload** — SIGHUP reloads the whole config without dropping in-flight connections: backends (with sticky / CB / LeastConn state preserved, and balancers reconciled on algorithm/weight changes), hot response caches (preserved when cache settings are unchanged), per-listener routes / ACL / headers / error pages, TLS certs (Let's Encrypt rotation), and bind addresses (added or removed with 10s graceful drain). Pre-flight port-availability check ensures all-or-nothing apply. Open WebSocket tunnels are checked against the new rules: a tunnel the new config would refuse (IP lists, ACL, route, backend server) is closed, the others keep running.
+- **Admin REST API** — runtime stats, backend inspection (`balance`, `server_details`), drain/enable/disable servers, single-entry dynamic IP denylist (`GET`/`POST`/`DELETE /api/v1/denylist`), atomic versioned ETag denylist sync (`HEAD`/`PUT /api/v1/denylist/sync`), and JSON cache purge (`POST /api/v1/cache/purge`)
+- **Hot Reload** — `SIGHUP` reloads the whole config without dropping in-flight connections: backends (with sticky / CB / LeastConn state preserved, and balancers reconciled on algorithm/weight changes), hot response caches (preserved when cache settings are unchanged), per-listener routes / ACL / headers / error pages, TLS certs (Let's Encrypt rotation), and bind addresses (added or removed with 10s graceful drain). Pre-flight port-availability check ensures all-or-nothing apply. Open WebSocket tunnels are checked against the new rules: a tunnel the new config would refuse (IP lists, ACL, route, backend server) is closed, the others keep running
 
 ### Extensibility
 - **PROXY Protocol v2** — pass client IP to TCP, UDP and HTTP backends in HAProxy format (`send_proxy_v2`; for HTTP, every backend connection serves one client connection); accept it from trusted relays (`accept_proxy_from`) on TCP, UDP, HTTP and HTTPS listeners (HTTP/1.1, HTTP/2 and HTTP/3); a listed relay must send it, and is never taken for the client of what it relays
 - **DNS Service Discovery** — periodic hostname resolution with auto-update
 - **Modular Config** — split configs via `include` glob patterns
-- **Config Validation** — comprehensive validation at load time. A key that no setting reads is refused with the file, the line and the nearest real key (`nvelox.yaml:42:5: unknown setting "ip_denylst" in listeners[0] (did you mean "ip_denylist"?)`), in the main file and in every included one, so a misspelled setting cannot start and quietly do nothing. Keys that are parsed but not implemented (`tracing`, and on a listener `zero_copy`, `grpc`, `root`, `tls.auto_cert`, `tls.ocsp_stapling`, `throttle`, `buffering.request_body_buffer`, `routes[].scripts`, `routes[].fastcgi.index`) are rejected with an error naming the key, and so are the settings only http and https listeners read when a tcp or udp listener sets them, and `timeouts` on a udp listener. Started as root with `server.user` / `group`, nvelox binds its ports, writes `server.pid_file` when one is set, and then switches to that user
-- **Config Check** — `nvelox --check --config FILE` prints `FILE: configuration is valid` and exits 0, or prints what a start would refuse and exits 1; it binds no port and writes nothing
+- **Config Validation** — comprehensive validation at load time. A key that no setting reads is refused with the file, the line and the nearest real key (`nvelox.yaml:42:5: unknown setting "ip_denylst" in listeners[0] (did you mean "ip_denylist"?)`), in the main file and in every included one, so a misspelled setting cannot start and quietly do nothing. Keys that are parsed but not implemented (`tracing`, and on a listener `zero_copy`, `grpc`, `root`, `tls.auto_cert`, `tls.ocsp_stapling`, `throttle`, `buffering.request_body_buffer`, `routes[].scripts`, `routes[].fastcgi.index`) are rejected with an error naming the key, and so are the settings only `http` and `https` listeners read when a `tcp` or `udp` listener sets them, and `timeouts` on a `udp` listener. Started as root with `server.user` / `group`, nvelox binds its ports, writes `server.pid_file` when one is set, and then switches to that user
+- **Config Check** — `nvelox --check --config FILE` prints `FILE: configuration is valid` and exits `0`, or prints what a start would refuse and exits `1`; it binds no port and writes nothing
 - **Workers** — `server.workers` sets how many event loops run (default: one per CPU core the process may use), so nvelox can share a machine; the start log names the count
 
 ## Architecture
@@ -118,9 +311,9 @@ graph TD
         Listeners -->|IP Filter| ACL{ACL + Rate Limit}
         ACL -->|L4 TCP| L4Relay[TCP relay on the event loops, half-close]
         ACL -->|L4 UDP| UDPSessions[UDP sessions on the event loops]
-        ACL -->|HTTP/1.1, HTTP/2| FastPath[HTTP/1.1 and HTTP/2 on the event loops]
+        ACL -->|HTTP/1.1, HTTP/2, HTTP/3| FastPath[HTTP/1.1, HTTP/2 & HTTP/3 on the event loops]
         ACL -->|L7| HTTPServer[net/http Server]
-        FastPath -->|hand-over: upgrades, static, cache...| HTTPServer
+        FastPath -->|hand-over: upgrades, static, cache miss...| HTTPServer
         FastPath -->|per-loop keep-alive| BackendPool
         ACL -->|FastCGI| FCGIClient[FastCGI Client]
         HTTPServer -->|Route Match| Router
@@ -135,23 +328,40 @@ graph TD
     BackendPool -->|Connection Pool| Backends(Backend Servers)
 ```
 
-## Nvelox vs. nginx vs. HAProxy
+For deep-dive internals, concurrency model, timeouts, and failure modes, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-| Feature | Nvelox | HAProxy | Nginx |
-| :--- | :--- | :--- | :--- |
-| **L4 + L7** | Both (+ SNI passthrough, upstream L4 TLS) | Both | Both |
-| **HTTP/3** | Yes (own QUIC transport on Linux; upstream `h3`) | Yes (quictls) | Yes (quic) |
-| **Load Balancing** | RR, SWRR, LeastConn, P2C, Maglev, backup, slow_start | RR, LeastConn, Hash, backup | RR, Weighted, LeastConn, Hash, backup |
-| **Compression & Cache** | Zstd/Brotli/Gzip + RFC 9111 memory/disk cache | Gzip + small cache | Gzip (+ modules) + disk cache |
-| **FastCGI (PHP)** | Yes (with keepalive pool) | No | Yes |
-| **Static Files** | Yes | No | Yes |
-| **try_files** | Yes | No | Yes |
-| **Lua Scripting** | No | Yes (SPOE) | Yes |
-| **Port Ranges** | `:10000-20000` | Individual | Individual |
-| **Config Format** | YAML | Custom | Directives |
-| **Binary** | Static (Go) | Dynamic (C) | Dynamic (C) |
-| **Hot Reload** | SIGHUP | Hitless | SIGHUP |
-| **Memory (10k)** | ~40MB | ~150MB | ~100MB |
+## Nvelox vs. Other Proxies
+
+| Capability | Nvelox 2.0 | nginx 1.31 | HAProxy 3.4 | Envoy 1.40 | Traefik 3.7 | Caddy 2.11 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Runtime & Packaging** | Single static Go binary (`CGO_ENABLED=0`) | C binary (dynamic libs) | C binary (dynamic libs) | C++ binary | Single static Go binary | Single static Go binary |
+| **Linux Data-Plane Engine** | `ngx` per-core `epoll` (`EPOLLEXCLUSIVE`, zero-alloc H1, custom QUIC) | Multi-process `epoll` workers | Multi-threaded `epoll` event loop | Multi-worker `libevent` / `epoll` | Go `net/http` + `quic-go` (goroutine/conn) | Go `net/http` + `quic-go` (goroutine/conn) |
+| **Config Format & Typo Validation** | YAML + strict unknown-key & suggestion check (`--check`) | Directive DSL (`nginx -t`) | Custom DSL (`haproxy -c`) | YAML / JSON / xDS (`--mode validate`) | YAML / TOML + dynamic providers | Caddyfile / JSON (`caddy validate`) |
+| **L4 TCP Proxy & Half-Close Relay** | Yes (event-loop relay + half-close) | Yes (`stream` module) | Yes (`mode tcp`, half-close) | Yes (`tcp_proxy`, half-close) | Yes (TCP routers) | Plugin (`caddy-l4`) |
+| **L4 TLS SNI Passthrough & Upstream L4 TLS** | Yes (`sni_routes` + `backend_tls` with `$sni`) | Yes (`ssl_preread` + `proxy_ssl`) | Yes (`tcp-request` + `ssl`) | Yes (`tls_inspector` + upstream TLS) | Yes (`HostSNI` + `serversTransport`) | Plugin (`caddy-l4`) |
+| **L4 UDP Proxy** | Yes (event-loop batched sessions) | Yes (`stream` UDP) | No (QUIC/H3 only) | Yes (`udp_proxy`) | Yes (UDP routers) | Plugin (`caddy-l4`) |
+| **Port Ranges (`:10000-20000`)** | Yes (1:1 mapping in one bind line) | No (per-port `listen`) | Yes (`bind` port range) | No (per-port listener) | No (per-port `entryPoints`) | Yes (address port ranges) |
+| **Downstream HTTP/1.1, HTTP/2 & `h2c`** | Yes (H1, H2 ALPN, opt-in `h2c`) | Yes (H1, H2, plain `http2`) | Yes (H1, H2, `h2c`) | Yes (H1, H2, `h2c`) | Yes (H1, H2, `h2c`) | Yes (H1, H2, `h2c`) |
+| **Downstream HTTP/3 (QUIC)** | Yes (own QUIC transport on Linux: CUBIC, ECN, QPACK, PMTUD, Retry, 0-RTT) | Yes (built-in QUIC) | Yes (built-in QUIC) | Yes (QUICHE) | Yes (`quic-go`) | Yes (`quic-go`) |
+| **Upstream Protocols** | `http1`, `h2`, `h2c`, `grpc`, `h3` | `http1`, `grpc` (no upstream `h3`) | `http1`, `h2`, `h2c`, `grpc` | `http1`, `h2`, `h2c`, `grpc`, `h3` | `http1`, `h2`, `h2c`, `grpc` | `http1`, `h2`, `h2c`, `grpc`, `h3` |
+| **Load Balancing Algorithms** | RR, SWRR, LeastConn, P2C, Maglev, Random, `backup`, `slow_start` | RR, SWRR, LeastConn, Hash, Random Two, `backup` (`slow_start` Plus) | RR, Weighted, LeastConn, Random (P2C), Hash, `backup`, `slowstart` | RR, Weighted, LeastRequest (P2C), Maglev, Ring Hash, `slow_start` | WRR, P2C, HRW | RR, Weighted, LeastConn, Random, P2C, Hash |
+| **Health Checks & Circuit Breaker** | Active TCP/HTTP/HTTPS/gRPC + passive + circuit breaker | Passive (active checks in nginx Plus / modules) | Active TCP/HTTP/HTTPS/gRPC + passive | Active TCP/HTTP/HTTPS/gRPC + outlier detection + circuit breakers | Active HTTP/gRPC + passive + circuit breaker | Active HTTP + passive (CB via plugin) |
+| **RFC 9111 Response Cache** | Built-in 64-shard RAM + disk tier, event-loop HITs, lock, stale, API purge | Disk `proxy_cache` (lock, stale; purge via Plus / module) | Small in-memory cache (no disk tier) | Experimental HTTP cache filter | Plugin | Plugin (e.g. Souin) |
+| **Compression (`zstd`, `br`, `gzip` + sidecars)** | Built-in `zstd`, `br`, `gzip` + `.zst`/`.br`/`.gz` sidecars | Built-in `gzip` + `gzip_static` (`br`/`zstd` via modules) | `gzip` (and `br`/`zstd` if compiled with libs); no sidecars | `gzip`, `br`, `zstd` filters; no sidecars | `gzip`, `br`, `zstd` middleware; no sidecars | `zstd`, `gzip` (`br` plugin) + pre-compressed sidecars |
+| **Static Files, `try_files` & `expires`** | Yes (`static`, `try_files`, `expires`, `autoindex`) | Yes | No | No | No | Yes (`file_server`, `try_files`) |
+| **Native FastCGI / PHP-FPM** | Yes (TCP/Unix + `keepalive` pool) | Yes (`fastcgi_pass` + `fastcgi_keep_conn`) | Yes (`fcgi-app`) | No | No | Yes (`php_fastcgi`) |
+| **Mutual TLS (Downstream per-SNI + Upstream)** | Yes (TCP, HTTPS, H3 per-SNI + upstream mTLS) | Yes | Yes | Yes | Yes | Yes |
+| **PROXY Protocol v2** | Accept & send across TCP, UDP, HTTP/1.1, H2, H3 | Accept TCP/UDP/HTTP; send TCP/UDP stream | Accept & send TCP, HTTP/1.1, H2, H3 (no generic UDP) | Accept & send TCP/HTTP/H2 (limited UDP) | Accept TCP/HTTP only (no send) | Plugin |
+| **Signed Replay-Proof PROXY v2** | Yes (HMAC-SHA256 v2, replay windows, `server.state_dir`, `accept_proxy_interfaces`) | No | No | No | No | No |
+| **Admin API & Atomic ETag Denylist Sync** | Built-in REST API + `HEAD`/`PUT /api/v1/denylist/sync` with ETag `304` & live L4/WS teardown | Commercial API (nginx Plus); no atomic ETag denylist sync | CLI socket / Data Plane API sidecar; no HTTP ETag sync | Admin API + xDS RBAC; no ETag denylist sync | Read-only API; dynamic providers | JSON Config Admin API; no ETag denylist sync |
+| **Embedded Lua / Wasm Scripting** | No | Via OpenResty / `njs` / modules | Yes (Lua + SPOE) | Yes (Lua + Proxy-Wasm) | Yes (Yaegi / Wasm plugins) | Go plugins (`xcaddy`) / Wasm |
+| **Automatic ACME Client** | No (external `certbot` / `cert-manager` + `SIGHUP`) | External (`certbot`) or module | Built-in (3.2+) / external | No (external / `cert-manager` + SDS) | Yes (built-in) | Yes (built-in) |
+| **Hitless Hot Reload (`SIGHUP`)** | Yes (`SIGHUP`, pre-flight checks, cache & LB state preserved) | Yes (`SIGHUP`) | Yes (seamless reload `-sf`) | Hot restart + live xDS | Dynamic reload (binds need restart) | Yes (`caddy reload` / Admin API) |
+| **Prometheus Metrics & Kubernetes Ingress** | Built-in `/metrics` + Nvelox Ingress Controller | Exporter module + Ingress controllers | Built-in exporter + Ingress controller | Built-in `/stats/prometheus` + Envoy Gateway / Contour | Built-in Prometheus + native Ingress / Gateway API | Built-in `/metrics` + community Ingress |
+| **Measured Idle / Loaded Memory (4 vCPUs, 128 conns)¹** | **4.2 MiB** / **27–64 MiB** | 37.1 MiB / 84–95 MiB | 19.4 MiB / 60–73 MiB | 16.7 MiB / 98–99 MiB | 15.8 MiB / 58–374 MiB | 10.2 MiB / 57–169 MiB |
+| **Measured Peak H2 / H3 Throughput (4 vCPUs, 10× mux)¹** | **218,186** / **180,223** req/s | 116,469 / 115,882 req/s | 86,313 / 74,604 req/s | 34,050 / 15,504 req/s | 15,064 / 12,867 req/s | 13,743 / 12,058 req/s |
+
+*¹ Measured medians (5-round all-proxy run, 2026-11-18) on exact versions `nvelox 2.0.0-rc.3`, `nginx 1.31.8`, `HAProxy 3.4.7`, `Envoy 1.40.2`, `Traefik 3.7.18`, and `Caddy 2.11.9` — see [Performance & Benchmarks](#performance--benchmarks) and [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).*
 
 ## Quick Start
 
@@ -161,6 +371,9 @@ graph TD
 # that access, take a binary from https://github.com/nvelox/nvelox/releases
 # or the image ghcr.io/nvelox/nvelox.
 GOPRIVATE=github.com/nvelox/ngx go build -o nvelox main.go
+
+# Validate a configuration file without binding ports
+./nvelox --check --config examples/01-basic-tcp-proxy.yaml
 
 # Run with example config
 ./nvelox -config examples/01-basic-tcp-proxy.yaml
@@ -423,7 +636,7 @@ server:
     zero_rtt: false                        # opt-in 0-RTT early data for GET/HEAD/OPTIONS (others get 425 Too Early)
 ```
 
-The two totals default to an eighth of the memory nvelox may use (64 MiB at the least). `handshakes_per_source` counts an IPv4 address, or an IPv6 /64, and behind a trusted relay the client it names: the first packets of further clients are dropped (they send them again) and counted in `nvelox_h3_handshakes_refused_total{reason="per_source"}`, and clients behind one address, a company's NAT say, share it. It counts the clients that proved their address (they came back with the token of the server's Retry packet), so first packets with a made-up source cannot keep an address out. A reload applies changes: the totals and `handshakes_per_source` at once, `socket_buffer` to bind addresses started after it, and the connection settings to connections opened after it. `nvelox.example.yaml` says what each one costs and gains.
+The two totals default to an eighth of the memory nvelox may use (64 MiB at the least). `handshakes_per_source` counts an IPv4 address, or an IPv6 `/64`, and behind a trusted relay the client it names: the first packets of further clients are dropped (they send them again) and counted in `nvelox_h3_handshakes_refused_total{reason="per_source"}`, and clients behind one address, a company's NAT say, share it. It counts the clients that proved their address (they came back with the token of the server's Retry packet), so first packets with a made-up source cannot keep an address out. A reload applies changes: the totals and `handshakes_per_source` at once, `socket_buffer` to bind addresses started after it, and the connection settings to connections opened after it. `nvelox.example.yaml` says what each one costs and gains.
 
 The kernel grants a socket buffer up to `net.core.rmem_max` and `net.core.wmem_max` (208 KiB each by default), and all of it to a process started with `CAP_NET_ADMIN`. With a small receive buffer a fast upload loses datagrams before nvelox reads them. A listener whose sockets got less than `socket_buffer` says so in a startup warning; raising the two kernel limits to the value of `socket_buffer` or more settles it.
 
@@ -432,22 +645,40 @@ The kernel grants a socket buffer up to `net.core.rmem_max` and `net.core.wmem_m
 ### Admin API
 - `admin.api_key` is **required** when `admin.enabled` is true: nvelox refuses to start without it. Clients send it as the `X-API-Key` header; it is compared in constant time. Use a long random key (`openssl rand -hex 32`).
 - An empty `admin.bind` means `127.0.0.1:9091`. On a loopback bind only loopback clients are served. On any other bind, firewall the port to the hosts that manage nvelox.
-- Call the API by its bind address: a request whose `Host` header is not the bind IP (or hostname) is refused with 403, so a DNS-rebinding web page cannot reach it. `localhost` also works on a loopback bind; a wildcard bind (`:9091`) accepts any IP literal.
-- `POST` requests need `Content-Type: application/json` (the body-less backend actions too), and browser cross-site requests (`Sec-Fetch-Site` / `Origin`) are refused with 403.
+- Call the API by its bind address: a request whose `Host` header is not the bind IP (or hostname) is refused with `403`, so a DNS-rebinding web page cannot reach it. `localhost` also works on a loopback bind; a wildcard bind (`:9091`) accepts any IP literal.
+- State-changing requests (`POST`, `PUT`, and `DELETE` with a body) require `Content-Type: application/json` (the body-less backend actions too), and browser cross-site requests (`Sec-Fetch-Site` / `Origin`) are refused with `403`. Standard JSON bodies are capped at `4 KiB`; `PUT /api/v1/denylist/sync` allows up to `16 MiB`.
 - A valid key is always served. After 10 failed attempts from one IP within 10 minutes, that IP's further *failures* get `429` (with `Retry-After`) for 15 minutes.
-- The denylist refuses ranges wider than an IPv4 `/8` or an IPv6 `/16` (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`, …). `ttl_seconds` ≤ 0 keeps an entry until restart.
-- Adding an entry also closes what that client has open: WebSocket tunnels, L4 TCP and TLS connections and UDP sessions.
+- The denylist refuses ranges wider than an IPv4 `/8` or an IPv6 `/16` (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`, …). `ttl_seconds: 0` (or `<= 0` on `POST /api/v1/denylist`) keeps an entry until restart; finite TTLs are capped at `MaxDenylistTTLSeconds` (`315360000`, 10 years).
+- Adding an entry closes what that client has open: WebSocket tunnels, L4 TCP and TLS connections, and UDP sessions.
+- **Atomic Versioned Denylist Sync (`HEAD` & `PUT /api/v1/denylist/sync`):**
+  - `HEAD /api/v1/denylist/sync` returns the current `ETag` header (`200 OK`), or `304 Not Modified` when `If-None-Match` or `X-Denylist-ETag` matches.
+  - `PUT /api/v1/denylist/sync` validates and deduplicates the entire snapshot before acquiring the write lock, performs a zero-gap single-lock swap, triggers live L4/WebSocket teardown only when `added > 0`, and responds with `ETag` plus `{"status":"synced","total":...,"added":...,"updated":...,"removed":...,"etag":"..."}` (or `304 Not Modified` if the request's `If-None-Match` / `X-Denylist-ETag` matches the active ETag).
 
 ```bash
 KEY=...   # admin.api_key
+
+# Runtime stats & backend draining
 curl -H "X-API-Key: $KEY" http://127.0.0.1:9091/api/v1/stats
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   "http://127.0.0.1:9091/api/v1/backends/web/drain?server=10.0.0.1:8080"
+
+# Single-entry dynamic denylist add / remove
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   -d '{"ip":"203.0.113.7","ttl_seconds":3600}' http://127.0.0.1:9091/api/v1/denylist
 curl -X DELETE -H "X-API-Key: $KEY" "http://127.0.0.1:9091/api/v1/denylist?cidr=203.0.113.7"
+
+# Atomic versioned denylist sync (ETag check + full-table swap)
+curl -I -H "X-API-Key: $KEY" -H 'If-None-Match: "rev-2026-12-23"' \
+  http://127.0.0.1:9091/api/v1/denylist/sync
+curl -X PUT -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"revision":"rev-2026-12-23","entries":[{"ip":"203.0.113.7","ttl_seconds":3600},{"ip":"198.51.100.0/24","ttl_seconds":0}]}' \
+  http://127.0.0.1:9091/api/v1/denylist/sync
+
+# Response cache purge (JSON body: prefix or all, optionally scoped to one listener)
 curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  "http://127.0.0.1:9091/api/v1/cache/purge?prefix=/api/"
+  -d '{"prefix":"/api/"}' http://127.0.0.1:9091/api/v1/cache/purge
+curl -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"all":true,"listener":"edge"}' http://127.0.0.1:9091/api/v1/cache/purge
 ```
 
 ### Metrics
@@ -509,7 +740,7 @@ See [`examples/`](examples/) for 35 ready-to-run configs with test commands:
 | 19 | Body size limit | `19-body-size-limit.yaml` |
 | 20 | Circuit breaker | `20-circuit-breaker.yaml` |
 | 21 | Prometheus metrics | `21-metrics-prometheus.yaml` |
-| 22 | Admin API (+ cache purge) | `22-admin-api.yaml` |
+| 22 | Admin API (+ atomic denylist sync & cache purge) | `22-admin-api.yaml` |
 | 23 | Timeouts | `23-timeouts.yaml` |
 | 24 | Caching (RFC 9111, lock, stale, disk) | `24-caching.yaml` |
 | 25 | Port range | `25-port-range.yaml` |
@@ -557,8 +788,9 @@ core/
     cache_disk.go    — Optional disk cache tier
     errorhtml/       — Styled error pages
   acl/               — Access control lists
-  admin/             — Admin REST API (stats, backends, denylist, cache purge)
+  admin/             — Admin REST API (stats, backends, denylist, atomic ETag sync, cache purge)
   circuitbreaker/    — Circuit breaker state machine
+  denylist/          — Process-wide TTL-aware dynamic IP/CIDR denylist & atomic sync store
   discovery/         — DNS service discovery
   health/            — Active health checks (TCP, HTTP, HTTPS, gRPC)
   metrics/           — Prometheus metrics

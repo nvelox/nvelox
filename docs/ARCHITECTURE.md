@@ -34,7 +34,7 @@ flowchart LR
   nvelox -->|"TCP or UDP, optional PROXY v2"| l4
   nvelox -->|"HTTP and L4 records"| logf
   logf --> ctl
-  ctl -->|"POST and DELETE /api/v1/denylist"| nvelox
+  ctl -->|"PUT /api/v1/denylist/sync, POST/DELETE /api/v1/denylist"| nvelox
   ops -->|"config, certs, SIGHUP"| nvelox
 ```
 
@@ -100,7 +100,7 @@ flowchart LR
 | `lb` | `roundrobin` (default), `weighted` (SWRR), `leastconn` (weighted), `random`, `p2c` and `consistent_hash` (Maglev `M=65537`) over the healthy set, with `backup` failover and `slow_start` | `lb/lb.go` |
 | `core/health`, `core/discovery` | Active TCP, HTTP, HTTPS or gRPC (`grpc.health.v1.Health/Check`) probes. DNS re-resolve that drops private IPs unless `allow_private_ips` is set | `core/health/checker.go`, `core/discovery/dns.go` |
 | `core/denylist` | Process-wide IP and CIDR denylist with TTL | `core/denylist/denylist.go:28-228` |
-| `core/admin` | REST API: stats, backends (`balance`, `server_details`), drain/enable/disable, denylist, cache purge | `core/admin/api.go` |
+| `core/admin` | REST API: stats, backends (`balance`, `server_details`), drain/enable/disable, denylist (`GET`/`POST`/`DELETE /api/v1/denylist` and atomic ETag sync `HEAD`/`PUT /api/v1/denylist/sync`), cache purge (`POST /api/v1/cache/purge`) | `core/admin/api.go` |
 | `core/acl`, `core/middleware` | ACL rules, CIDR lists, per-IP token buckets | `core/acl/acl.go:28-197`, `core/middleware/ipratelimit.go:24-138` |
 | `core/circuitbreaker`, `core/sticky`, `core/passivehealth.go`, `core/connlimit.go` | Per-backend breaker, sticky store, passive failure counting, concurrency cap. The breaker, sticky store and passive health are used on the HTTP path only; the concurrency cap (`max_connections`) also bounds L4 TCP connections and UDP sessions | `core/httpproxy/server.go:595-611`, `core/httpproxy/server.go:696-750`, `core/l4tcp.go`, `core/handler.go` |
 | `core/logging` | Error log, HTTP and L4 access-log formats, log file modes and reopen | `core/logging/logger.go:95-288`, `core/logging/reopen.go` |
@@ -409,7 +409,7 @@ Every HTTP response gets exactly one line, written when the request ends (for a 
 | FastCGI response head | route `fastcgi.timeouts.response_header`, else 60 s, from the end of the request body (504) | `core/httpproxy/fastcgi.go` |
 | FastCGI response head size | 64 KiB, each line included (500 above) | `third_party/gofast/client.go` (`maxResponseHead`) |
 | WebSocket tunnel idle | site `timeouts.idle`, else 120 s | `core/httpproxy/tunnel.go` |
-| Admin API | 5 s headers, 10 s read and write, 30 s idle, 8 KiB headers, 4 KiB body | `core/admin/api.go:145-153`, `core/admin/api.go:48` |
+| Admin API | 5 s headers, 10 s read and write, 30 s idle, 8 KiB headers, 4 KiB body; 16 MiB for `PUT /api/v1/denylist/sync` | `core/admin/api.go:180-188`, `core/admin/api.go:51-54` |
 | Metrics endpoint | 5 s headers, 10 s read and write, 30 s idle, 8 KiB headers | `core/controlplane.go` |
 | Shutdown | admin 5 s, the bind groups together `server.shutdown_timeout` (10 s by default), L4 drain 30 s; the process gives up waiting 50 s after `server.shutdown_timeout` | `core/engine.go`, `main.go` |
 
