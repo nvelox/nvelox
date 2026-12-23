@@ -1,0 +1,688 @@
+10:45:01 results in /home/ubuntu/bench/results/v2.0.0-rc.7
+10:45:19 every listener answers
+10:45:37 180s of load that is not measured
+10:48:37 start: 12 rounds (nvelox nginx), the first 5 also with haproxy envoy traefik caddy nvelox-prev; 10s measured, 3s warm-up
+10:48:51 round 1  origin      http_1k         123930/s  p50 1.02 p99 1.62 ms      
+10:49:05 round 1  haproxy     http_1k          55351/s  p50 2.29 p99 3.59 ms     cpu 395% (origin 201%, load 167%)   21.6 MiB 
+10:49:18 round 1  envoy       http_1k          20486/s  p50 5.89 p99 10.79 ms    cpu 396% (origin  87%, load  74%)   23.6 MiB 
+10:49:32 round 1  traefik     http_1k          19119/s  p50 6.26 p99 20.37 ms    cpu 394% (origin  88%, load  70%)   56.3 MiB 
+10:49:46 round 1  caddy       http_1k          14387/s  p50 8.35 p99 26.34 ms    cpu 390% (origin  68%, load  55%)   33.2 MiB 
+10:50:00 round 1  nvelox-prev http_1k          12265/s  p50 10.22 p99 30.40 ms   cpu 378% (origin  60%, load  50%)   17.0 MiB 
+10:50:14 round 1  nginx       http_1k          70832/s  p50 1.81 p99 2.53 ms     cpu 396% (origin 249%, load 212%)   38.1 MiB 
+10:50:27 round 1  nvelox      http_1k          77254/s  p50 1.66 p99 3.14 ms     cpu 391% (origin 263%, load 227%)    6.1 MiB 
+10:50:41 round 1  envoy       http_64k         13099/s  p50 9.95 p99 16.09 ms    cpu 397% (origin  84%, load  95%)   31.5 MiB 
+10:50:55 round 1  traefik     http_64k         11567/s  p50 10.31 p99 36.48 ms   cpu 394% (origin  76%, load 103%)   60.7 MiB 
+10:51:08 round 1  caddy       http_64k         10450/s  p50 11.47 p99 40.25 ms   cpu 390% (origin  69%, load  93%)   33.8 MiB 
+10:51:22 round 1  nvelox-prev http_64k          8728/s  p50 14.11 p99 46.35 ms   cpu 382% (origin  59%, load  89%)   19.0 MiB 
+10:51:36 round 1  nvelox      http_64k         31631/s  p50 3.89 p99 31.69 ms    cpu 393% (origin 199%, load 216%)    6.5 MiB 
+10:51:50 round 1  nginx       http_64k         19553/s  p50 6.17 p99 21.41 ms    cpu 396% (origin 122%, load 190%)   38.4 MiB 
+10:52:04 round 1  haproxy     http_64k         23180/s  p50 5.38 p99 9.12 ms     cpu 395% (origin 145%, load 177%)   24.2 MiB 
+10:52:17 round 1  traefik     https_1k         17504/s  p50 6.88 p99 21.81 ms    cpu 392% (origin  84%, load  95%)   64.5 MiB 
+10:52:31 round 1  caddy       https_1k         14124/s  p50 8.43 p99 27.08 ms    cpu 390% (origin  68%, load  79%)   39.7 MiB 
+10:52:45 round 1  nvelox-prev https_1k         12042/s  p50 10.74 p99 30.59 ms   cpu 382% (origin  59%, load  69%)   23.6 MiB 
+10:52:58 round 1  nginx       https_1k         50667/s  p50 2.47 p99 3.72 ms     cpu 395% (origin 192%, load 220%)   43.6 MiB 
+10:53:12 round 1  nvelox      https_1k         69146/s  p50 1.81 p99 2.81 ms     cpu 393% (origin 249%, load 286%)   19.0 MiB 
+10:53:26 round 1  haproxy     https_1k         45132/s  p50 2.74 p99 4.45 ms     cpu 396% (origin 167%, load 200%)   27.7 MiB 
+10:53:40 round 1  envoy       https_1k         19037/s  p50 6.23 p99 12.02 ms    cpu 396% (origin  80%, load  97%)   32.2 MiB 
+10:53:53 round 1  nvelox-prev tcp_1k           76130/s  p50 1.60 p99 4.20 ms     cpu 394% (origin 266%, load 226%)   23.6 MiB 
+10:54:07 round 1  nvelox      tcp_1k          107284/s  p50 1.17 p99 1.99 ms     cpu 393% (origin 341%, load 300%)   19.0 MiB 
+10:54:21 round 1  nginx       tcp_1k          109026/s  p50 1.14 p99 1.80 ms     cpu 396% (origin 335%, load 296%)   43.6 MiB 
+10:54:35 round 1  haproxy     tcp_1k           95350/s  p50 1.30 p99 1.94 ms     cpu 396% (origin 302%, load 265%)   27.7 MiB 
+10:54:49 round 1  envoy       tcp_1k           78659/s  p50 1.56 p99 2.83 ms     cpu 396% (origin 261%, load 230%)   32.3 MiB 
+10:55:02 round 1  traefik     tcp_1k           82672/s  p50 1.47 p99 3.93 ms     cpu 393% (origin 286%, load 242%)   45.2 MiB 
+10:55:16 round 1  nvelox-prev http_1k_log      12419/s  p50 10.24 p99 30.22 ms   cpu 379% (origin  61%, load  49%)   19.1 MiB 
+10:55:30 round 1  nginx       http_1k_log      66704/s  p50 1.86 p99 2.80 ms     cpu 396% (origin 233%, load 202%)   43.6 MiB 
+10:55:44 round 1  nvelox      http_1k_log      78154/s  p50 1.64 p99 2.80 ms     cpu 392% (origin 272%, load 230%)   19.0 MiB 
+10:55:57 round 1  haproxy     http_1k_log      49848/s  p50 2.58 p99 3.66 ms     cpu 396% (origin 179%, load 152%)   28.5 MiB 
+10:56:11 round 1  envoy       http_1k_log      19335/s  p50 6.13 p99 11.48 ms    cpu 396% (origin  81%, load  70%)   32.3 MiB 
+10:56:25 round 1  traefik     http_1k_log      14394/s  p50 8.32 p99 26.29 ms    cpu 393% (origin  70%, load  57%)   53.1 MiB 
+10:56:39 round 1  caddy       http_1k_log      13530/s  p50 8.82 p99 28.18 ms    cpu 389% (origin  66%, load  53%)   40.7 MiB 
+10:56:52 round 1  nvelox      h2_m1            74914/s  p50 1.58 p99 2.83 ms     cpu 396% (origin 262%, load 371%)   19.6 MiB 
+10:57:06 round 1  nginx       h2_m1            46472/s  p50 2.59 p99 4.15 ms     cpu 399% (origin 189%, load 278%)   44.6 MiB 
+10:57:19 round 1  haproxy     h2_m1            40955/s  p50 3.12 p99 4.27 ms     cpu 399% (origin 167%, load 239%)   28.9 MiB 
+10:57:33 round 1  envoy       h2_m1            16720/s  p50 7.57 p99 11.13 ms    cpu 400% (origin  77%, load 110%)   33.5 MiB 
+10:57:46 round 1  traefik     h2_m1            12123/s  p50 9.93 p99 27.00 ms    cpu 397% (origin  61%, load 114%)   56.5 MiB 
+10:58:00 round 1  caddy       h2_m1            10087/s  p50 11.80 p99 33.30 ms   cpu 395% (origin  54%, load 100%)   43.8 MiB 
+10:58:14 round 1  nvelox-prev h2_m1             8963/s  p50 13.95 p99 35.75 ms   cpu 389% (origin  48%, load  89%)   22.6 MiB 
+10:58:27 round 1  haproxy     h2_m10           47559/s  p50 26.65 p99 36.34 ms   cpu 399% (origin 190%, load 176%)   40.2 MiB 
+10:58:41 round 1  envoy       h2_m10           20364/s  p50 59.41 p99 92.74 ms   cpu 400% (origin  84%, load  29%)   73.6 MiB 
+10:58:54 round 1  traefik     h2_m10           10938/s  p50 113.88 p99 218.94 ms cpu 397% (origin  79%, load 101%)  358.9 MiB 
+10:59:08 round 1  caddy       h2_m10           10290/s  p50 123.30 p99 248.47 ms cpu 397% (origin  73%, load  96%)  149.4 MiB 
+10:59:21 round 1  nvelox-prev h2_m10            8824/s  p50 140.08 p99 305.26 ms cpu 395% (origin  62%, load  81%)  106.2 MiB 
+10:59:35 round 1  nginx       h2_m10           65679/s  p50 19.07 p99 26.83 ms   cpu 399% (origin 245%, load 214%)   54.6 MiB 
+10:59:48 round 1  nvelox      h2_m10          128103/s  p50 9.75 p99 16.51 ms    cpu 396% (origin 377%, load 205%)   24.5 MiB 
+11:00:02 round 1  envoy       h3_m1             8240/s  p50 15.49 p99 25.52 ms   cpu 400% (origin  38%, load 143%)   75.3 MiB 
+11:00:16 round 1  traefik     h3_m1            10704/s  p50 11.43 p99 29.70 ms   cpu 398% (origin  59%, load 147%)  336.9 MiB 
+11:00:29 round 1  caddy       h3_m1             8504/s  p50 13.90 p99 37.26 ms   cpu 397% (origin  47%, load 119%)   91.3 MiB 
+11:00:43 round 1  nvelox-prev h3_m1             7853/s  p50 15.67 p99 34.84 ms   cpu 394% (origin  44%, load 114%)   82.3 MiB 
+11:00:56 round 1  nvelox      h3_m1            62963/s  p50 1.94 p99 3.90 ms     cpu 396% (origin 232%, load 476%)   53.3 MiB 
+11:01:10 round 1  nginx       h3_m1            39678/s  p50 3.33 p99 4.80 ms     cpu 399% (origin 176%, load 343%)   56.4 MiB 
+11:01:23 round 1  haproxy     h3_m1            35186/s  p50 3.58 p99 5.47 ms     cpu 400% (origin 143%, load 373%)   41.6 MiB 
+11:01:37 round 1  traefik     h3_m10            9714/s  p50 127.65 p99 281.15 ms cpu 397% (origin  80%, load  62%)  376.8 MiB 
+11:01:50 round 1  caddy       h3_m10            8675/s  p50 142.76 p99 311.24 ms cpu 397% (origin  71%, load  56%)  169.9 MiB 
+11:02:04 round 1  nvelox-prev h3_m10            8519/s  p50 143.07 p99 321.52 ms cpu 394% (origin  67%, load  56%)  101.2 MiB 
+11:02:18 round 1  nginx       h3_m10           60706/s  p50 13.85 p99 135.33 ms  cpu 400% (origin 223%, load 290%)   88.4 MiB 
+11:02:31 round 1  nvelox      h3_m10          101455/s  p50 12.17 p99 21.50 ms   cpu 397% (origin 326%, load 240%)   49.9 MiB 
+11:02:45 round 1  haproxy     h3_m10           38649/s  p50 31.13 p99 134.91 ms  cpu 399% (origin 162%, load 255%)   64.3 MiB 
+11:02:58 round 1  envoy       h3_m10            9504/s  p50 80.51 p99 118.46 ms  cpu 400% (origin  42%, load 116%)   87.1 MiB 
+11:03:12 round 1  origin      udp_1024        325138/s  p50 0.35 p99 1.17 ms      
+11:03:25 round 1  traefik     udp_1024         69546/s  p50 1.68 p99 5.81 ms     cpu 334% (origin 169%, load 271%)  286.3 MiB lost=0.11%
+11:03:39 round 1  nvelox-prev udp_1024         60362/s  p50 1.22 p99 2.58 ms     cpu 262% (origin 137%, load 266%)   88.6 MiB lost=0.86%
+11:03:52 round 1  nvelox      udp_1024        173161/s  p50 0.69 p99 1.30 ms     cpu 389% (origin 266%, load 483%)   50.9 MiB 
+11:04:06 round 1  nginx       udp_1024        135689/s  p50 0.90 p99 1.56 ms     cpu 387% (origin 247%, load 455%)   66.9 MiB 
+11:04:19 round 1  envoy       udp_1024        107921/s  p50 1.22 p99 1.82 ms     cpu 400% (origin 206%, load 383%)   87.2 MiB 
+11:04:33 round 1  nvelox-prev udp_64           66799/s  p50 1.89 p99 3.86 ms     cpu 267% (origin 143%, load 276%)   23.7 MiB 
+11:04:47 round 1  nginx       udp_64          158745/s  p50 0.79 p99 1.22 ms     cpu 397% (origin 261%, load 478%)   66.9 MiB 
+11:05:00 round 1  nvelox      udp_64          193932/s  p50 0.60 p99 1.18 ms     cpu 386% (origin 265%, load 497%)   51.0 MiB 
+11:05:14 round 1  envoy       udp_64          115823/s  p50 1.10 p99 1.61 ms     cpu 398% (origin 205%, load 394%)   87.2 MiB 
+11:05:27 round 1  traefik     udp_64           75373/s  p50 1.64 p99 5.92 ms     cpu 330% (origin 173%, load 274%)   95.5 MiB 
+11:05:41 round 2  origin      http_1k         124379/s  p50 1.00 p99 1.58 ms      
+11:05:55 round 2  envoy       http_1k          20499/s  p50 6.08 p99 9.75 ms     cpu 396% (origin  87%, load  73%)   87.2 MiB 
+11:06:08 round 2  traefik     http_1k          18382/s  p50 6.51 p99 21.80 ms    cpu 392% (origin  89%, load  70%)   75.9 MiB 
+11:06:22 round 2  caddy       http_1k          14834/s  p50 7.92 p99 27.01 ms    cpu 389% (origin  72%, load  57%)   69.5 MiB 
+11:06:36 round 2  nvelox-prev http_1k          13455/s  p50 9.48 p99 28.65 ms    cpu 383% (origin  65%, load  53%)   26.8 MiB 
+11:06:50 round 2  nvelox      http_1k          79408/s  p50 1.61 p99 2.52 ms     cpu 393% (origin 275%, load 231%)   25.1 MiB 
+11:07:03 round 2  nginx       http_1k          68769/s  p50 1.74 p99 3.18 ms     cpu 396% (origin 247%, load 207%)   62.9 MiB 
+11:07:17 round 2  haproxy     http_1k          57353/s  p50 2.23 p99 3.33 ms     cpu 396% (origin 205%, load 173%)   63.4 MiB 
+11:07:31 round 2  traefik     http_64k         11762/s  p50 10.14 p99 36.58 ms   cpu 394% (origin  77%, load 104%)   76.9 MiB 
+11:07:45 round 2  caddy       http_64k         10623/s  p50 11.18 p99 39.83 ms   cpu 391% (origin  69%, load  92%)   64.9 MiB 
+11:07:59 round 2  nvelox-prev http_64k          8847/s  p50 14.14 p99 45.27 ms   cpu 385% (origin  59%, load  90%)   28.1 MiB 
+11:08:12 round 2  nginx       http_64k         19033/s  p50 6.79 p99 13.85 ms    cpu 396% (origin 121%, load 188%)   62.9 MiB 
+11:08:26 round 2  nvelox      http_64k         30914/s  p50 4.01 p99 32.37 ms    cpu 392% (origin 194%, load 216%)   25.1 MiB 
+11:08:40 round 2  haproxy     http_64k         24113/s  p50 5.23 p99 8.26 ms     cpu 396% (origin 151%, load 178%)   63.6 MiB 
+11:08:54 round 2  envoy       http_64k         13809/s  p50 8.68 p99 14.26 ms    cpu 396% (origin  89%, load 100%)   92.5 MiB 
+11:09:07 round 2  caddy       https_1k         13269/s  p50 8.85 p99 30.46 ms    cpu 389% (origin  67%, load  75%)   67.6 MiB 
+11:09:21 round 2  nvelox-prev https_1k         12119/s  p50 10.36 p99 32.23 ms   cpu 384% (origin  60%, load  69%)   32.3 MiB 
+11:09:35 round 2  nvelox      https_1k         68409/s  p50 1.84 p99 3.07 ms     cpu 392% (origin 248%, load 284%)   38.2 MiB 
+11:09:48 round 2  nginx       https_1k         51772/s  p50 2.40 p99 3.46 ms     cpu 395% (origin 202%, load 230%)   55.2 MiB 
+11:10:02 round 2  haproxy     https_1k         44462/s  p50 2.76 p99 4.82 ms     cpu 395% (origin 169%, load 202%)   64.1 MiB 
+11:10:16 round 2  envoy       https_1k         18999/s  p50 6.60 p99 10.60 ms    cpu 395% (origin  84%, load  99%)   92.5 MiB 
+11:10:30 round 2  traefik     https_1k         17864/s  p50 6.68 p99 22.20 ms    cpu 391% (origin  83%, load  96%)   74.9 MiB 
+11:10:43 round 2  nginx       tcp_1k          108702/s  p50 1.15 p99 1.92 ms     cpu 396% (origin 342%, load 299%)   54.7 MiB 
+11:10:57 round 2  nvelox      tcp_1k          110020/s  p50 1.12 p99 1.72 ms     cpu 395% (origin 348%, load 303%)   38.3 MiB 
+11:11:11 round 2  haproxy     tcp_1k           87861/s  p50 1.44 p99 2.14 ms     cpu 395% (origin 299%, load 256%)   64.1 MiB 
+11:11:25 round 2  envoy       tcp_1k           78673/s  p50 1.62 p99 2.90 ms     cpu 396% (origin 271%, load 230%)   92.5 MiB 
+11:11:38 round 2  traefik     tcp_1k           82230/s  p50 1.48 p99 3.84 ms     cpu 393% (origin 286%, load 247%)   73.9 MiB 
+11:11:52 round 2  nvelox-prev tcp_1k           75847/s  p50 1.60 p99 4.12 ms     cpu 395% (origin 275%, load 235%)   22.8 MiB 
+11:12:06 round 2  nvelox      http_1k_log      75656/s  p50 1.67 p99 2.67 ms     cpu 393% (origin 274%, load 228%)   27.6 MiB 
+11:12:20 round 2  nginx       http_1k_log      66007/s  p50 1.88 p99 2.88 ms     cpu 396% (origin 239%, load 204%)   54.7 MiB 
+11:12:33 round 2  haproxy     http_1k_log      50746/s  p50 2.54 p99 3.69 ms     cpu 396% (origin 185%, load 160%)   64.1 MiB 
+11:12:47 round 2  envoy       http_1k_log      19680/s  p50 6.38 p99 10.52 ms    cpu 396% (origin  83%, load  71%)   92.5 MiB 
+11:13:01 round 2  traefik     http_1k_log      14383/s  p50 8.31 p99 26.55 ms    cpu 393% (origin  72%, load  58%)   59.6 MiB 
+11:13:15 round 2  caddy       http_1k_log      13676/s  p50 8.69 p99 28.50 ms    cpu 389% (origin  67%, load  55%)   51.5 MiB 
+11:13:28 round 2  nvelox-prev http_1k_log      13079/s  p50 9.79 p99 29.04 ms    cpu 382% (origin  62%, load  53%)   25.5 MiB 
+11:13:42 round 2  haproxy     h2_m1            41902/s  p50 3.03 p99 4.30 ms     cpu 399% (origin 173%, load 249%)   55.5 MiB 
+11:13:55 round 2  envoy       h2_m1            16850/s  p50 7.10 p99 11.97 ms    cpu 400% (origin  76%, load 111%)   92.6 MiB 
+11:14:09 round 2  traefik     h2_m1            12057/s  p50 9.96 p99 28.16 ms    cpu 397% (origin  65%, load 117%)   86.0 MiB 
+11:14:23 round 2  caddy       h2_m1            10330/s  p50 11.35 p99 33.09 ms   cpu 395% (origin  54%, load 100%)   52.9 MiB 
+11:14:36 round 2  nvelox-prev h2_m1             9065/s  p50 13.89 p99 35.28 ms   cpu 390% (origin  49%, load  87%)   33.0 MiB 
+11:14:50 round 2  nginx       h2_m1            49678/s  p50 2.60 p99 3.82 ms     cpu 400% (origin 194%, load 285%)   54.7 MiB 
+11:15:03 round 2  nvelox      h2_m1            71451/s  p50 1.66 p99 3.05 ms     cpu 397% (origin 264%, load 371%)   28.1 MiB 
+11:15:17 round 2  envoy       h2_m10           20759/s  p50 59.98 p99 85.02 ms   cpu 400% (origin  86%, load  31%)   94.3 MiB 
+11:15:30 round 2  traefik     h2_m10           10270/s  p50 123.71 p99 235.58 ms cpu 397% (origin  80%, load  95%)  391.6 MiB 
+11:15:44 round 2  caddy       h2_m10           10406/s  p50 122.21 p99 207.80 ms cpu 397% (origin  68%, load  92%)  148.2 MiB 
+11:15:58 round 2  nvelox-prev h2_m10            8907/s  p50 136.45 p99 329.42 ms cpu 395% (origin  61%, load  82%)  105.7 MiB 
+11:16:11 round 2  nvelox      h2_m10          128703/s  p50 9.63 p99 16.36 ms    cpu 396% (origin 384%, load 194%)   31.2 MiB 
+11:16:25 round 2  nginx       h2_m10           66138/s  p50 17.68 p99 30.75 ms   cpu 400% (origin 245%, load 212%)   55.7 MiB 
+11:16:38 round 2  haproxy     h2_m10           49433/s  p50 25.84 p99 34.58 ms   cpu 399% (origin 195%, load 182%)   55.3 MiB 
+11:16:52 round 2  traefik     h3_m1            10718/s  p50 11.41 p99 30.08 ms   cpu 398% (origin  59%, load 144%)  357.0 MiB 
+11:17:05 round 2  caddy       h3_m1             8486/s  p50 13.91 p99 39.13 ms   cpu 397% (origin  49%, load 124%)  144.0 MiB 
+11:17:19 round 2  nvelox-prev h3_m1             8034/s  p50 15.33 p99 34.58 ms   cpu 394% (origin  44%, load 114%)   88.2 MiB 
+11:17:33 round 2  nginx       h3_m1            40812/s  p50 3.09 p99 4.28 ms     cpu 399% (origin 176%, load 340%)   57.1 MiB 
+11:17:46 round 2  nvelox      h3_m1            64537/s  p50 1.91 p99 3.68 ms     cpu 396% (origin 248%, load 507%)   51.8 MiB 
+11:18:00 round 2  haproxy     h3_m1            34282/s  p50 3.68 p99 5.52 ms     cpu 400% (origin 146%, load 374%)   55.5 MiB 
+11:18:13 round 2  envoy       h3_m1             8214/s  p50 15.31 p99 24.48 ms   cpu 400% (origin  37%, load 141%)   94.4 MiB 
+11:18:27 round 2  caddy       h3_m10            9010/s  p50 137.16 p99 300.26 ms cpu 397% (origin  71%, load  58%)  174.8 MiB 
+11:18:40 round 2  nvelox-prev h3_m10            8860/s  p50 135.99 p99 330.27 ms cpu 394% (origin  66%, load  56%)  109.6 MiB 
+11:18:54 round 2  nvelox      h3_m10          100782/s  p50 12.27 p99 23.10 ms   cpu 395% (origin 336%, load 249%)   54.5 MiB 
+11:19:07 round 2  nginx       h3_m10           60640/s  p50 13.82 p99 134.08 ms  cpu 399% (origin 239%, load 306%)   88.9 MiB 
+11:19:21 round 2  haproxy     h3_m10           39281/s  p50 26.58 p99 178.34 ms  cpu 400% (origin 170%, load 260%)   70.5 MiB 
+11:19:35 round 2  envoy       h3_m10            9449/s  p50 74.69 p99 108.87 ms  cpu 400% (origin  41%, load 116%)   97.9 MiB 
+11:19:48 round 2  traefik     h3_m10            9332/s  p50 135.13 p99 278.20 ms cpu 396% (origin  80%, load  58%)  408.4 MiB 
+11:20:02 round 2  origin      udp_1024        319833/s  p50 0.36 p99 1.27 ms      
+11:20:15 round 2  nvelox-prev udp_1024         60548/s  p50 1.24 p99 2.52 ms     cpu 262% (origin 140%, load 265%)   61.4 MiB lost=0.86%
+11:20:29 round 2  nginx       udp_1024        139682/s  p50 0.86 p99 1.42 ms     cpu 390% (origin 254%, load 469%)   67.0 MiB 
+11:20:42 round 2  nvelox      udp_1024        167960/s  p50 0.67 p99 1.58 ms     cpu 382% (origin 262%, load 480%)   54.5 MiB 
+11:20:56 round 2  envoy       udp_1024        110604/s  p50 1.12 p99 1.87 ms     cpu 400% (origin 208%, load 398%)   97.9 MiB 
+11:21:09 round 2  traefik     udp_1024         68256/s  p50 1.76 p99 6.22 ms     cpu 333% (origin 168%, load 271%)  330.9 MiB lost=0.06%
+11:21:23 round 2  nvelox      udp_64          195609/s  p50 0.60 p99 1.14 ms     cpu 386% (origin 266%, load 495%)   54.6 MiB 
+11:21:37 round 2  nginx       udp_64          156572/s  p50 0.74 p99 1.46 ms     cpu 388% (origin 255%, load 481%)   67.0 MiB 
+11:21:50 round 2  envoy       udp_64          117093/s  p50 1.05 p99 1.69 ms     cpu 399% (origin 208%, load 402%)   97.9 MiB 
+11:22:04 round 2  traefik     udp_64           72621/s  p50 1.70 p99 6.13 ms     cpu 328% (origin 169%, load 286%)  127.6 MiB 
+11:22:17 round 2  nvelox-prev udp_64           64692/s  p50 1.98 p99 4.12 ms     cpu 258% (origin 144%, load 268%)   25.4 MiB 
+11:22:31 round 3  origin      http_1k         123181/s  p50 1.00 p99 1.57 ms      
+11:22:45 round 3  traefik     http_1k          18707/s  p50 6.39 p99 21.45 ms    cpu 393% (origin  89%, load  70%)   79.3 MiB 
+11:22:58 round 3  caddy       http_1k          14462/s  p50 8.14 p99 27.90 ms    cpu 390% (origin  70%, load  58%)   78.5 MiB 
+11:23:12 round 3  nvelox-prev http_1k          13060/s  p50 9.78 p99 29.51 ms    cpu 383% (origin  64%, load  52%)   31.3 MiB 
+11:23:26 round 3  nginx       http_1k          70546/s  p50 1.76 p99 2.67 ms     cpu 396% (origin 247%, load 213%)   63.6 MiB 
+11:23:40 round 3  nvelox      http_1k          79489/s  p50 1.60 p99 2.45 ms     cpu 393% (origin 273%, load 233%)   27.5 MiB 
+11:23:54 round 3  haproxy     http_1k          57512/s  p50 2.21 p99 3.36 ms     cpu 396% (origin 200%, load 172%)   69.4 MiB 
+11:24:07 round 3  envoy       http_1k          20113/s  p50 6.31 p99 9.86 ms     cpu 396% (origin  90%, load  77%)   97.9 MiB 
+11:24:21 round 3  caddy       http_64k         10628/s  p50 11.17 p99 39.47 ms   cpu 390% (origin  72%, load  94%)   70.3 MiB 
+11:24:35 round 3  nvelox-prev http_64k          9361/s  p50 13.28 p99 43.27 ms   cpu 385% (origin  62%, load  94%)   30.9 MiB 
+11:24:49 round 3  nvelox      http_64k         32162/s  p50 3.88 p99 32.18 ms    cpu 392% (origin 199%, load 214%)   27.6 MiB 
+11:25:02 round 3  nginx       http_64k         19116/s  p50 6.48 p99 20.11 ms    cpu 396% (origin 124%, load 189%)   63.6 MiB 
+11:25:16 round 3  haproxy     http_64k         24286/s  p50 5.17 p99 9.71 ms     cpu 396% (origin 154%, load 177%)   69.5 MiB 
+11:25:30 round 3  envoy       http_64k         14022/s  p50 8.84 p99 14.62 ms    cpu 396% (origin  91%, load 100%)   99.4 MiB 
+11:25:44 round 3  traefik     http_64k         11678/s  p50 10.25 p99 36.23 ms   cpu 394% (origin  78%, load 104%)   76.0 MiB 
+11:25:57 round 3  nvelox-prev https_1k         12602/s  p50 9.82 p99 30.36 ms    cpu 385% (origin  63%, load  75%)   33.7 MiB 
+11:26:11 round 3  nginx       https_1k         51698/s  p50 2.40 p99 4.10 ms     cpu 395% (origin 201%, load 231%)   62.7 MiB 
+11:26:25 round 3  nvelox      https_1k         69596/s  p50 1.80 p99 3.12 ms     cpu 392% (origin 250%, load 289%)   39.6 MiB 
+11:26:39 round 3  haproxy     https_1k         44984/s  p50 2.74 p99 4.46 ms     cpu 395% (origin 168%, load 202%)   69.7 MiB 
+11:26:52 round 3  envoy       https_1k         18439/s  p50 6.58 p99 12.01 ms    cpu 396% (origin  82%, load  99%)   99.4 MiB 
+11:27:06 round 3  traefik     https_1k         17740/s  p50 6.76 p99 22.51 ms    cpu 392% (origin  86%, load  97%)   77.9 MiB 
+11:27:20 round 3  caddy       https_1k         14021/s  p50 8.49 p99 27.81 ms    cpu 389% (origin  69%, load  80%)   55.7 MiB 
+11:27:34 round 3  haproxy     tcp_1k           92741/s  p50 1.35 p99 1.97 ms     cpu 396% (origin 300%, load 263%)   69.7 MiB 
+11:27:47 round 3  envoy       tcp_1k           78839/s  p50 1.58 p99 2.60 ms     cpu 396% (origin 262%, load 228%)   99.4 MiB 
+11:28:01 round 3  traefik     tcp_1k           80469/s  p50 1.51 p99 3.87 ms     cpu 394% (origin 278%, load 243%)   77.7 MiB 
+11:28:15 round 3  nvelox-prev tcp_1k           75153/s  p50 1.62 p99 4.14 ms     cpu 395% (origin 262%, load 226%)   22.2 MiB 
+11:28:29 round 3  nvelox      tcp_1k          109601/s  p50 1.15 p99 1.84 ms     cpu 393% (origin 344%, load 300%)   29.9 MiB 
+11:28:42 round 3  nginx       tcp_1k          117212/s  p50 1.06 p99 1.75 ms     cpu 396% (origin 354%, load 314%)   55.6 MiB 
+11:28:56 round 3  haproxy     http_1k_log      54602/s  p50 2.33 p99 3.51 ms     cpu 396% (origin 189%, load 166%)   69.7 MiB 
+11:29:10 round 3  envoy       http_1k_log      19452/s  p50 6.79 p99 11.04 ms    cpu 396% (origin  85%, load  73%)   99.4 MiB 
+11:29:24 round 3  traefik     http_1k_log      14775/s  p50 8.09 p99 26.33 ms    cpu 393% (origin  71%, load  59%)   60.3 MiB 
+11:29:38 round 3  caddy       http_1k_log      13725/s  p50 8.65 p99 28.82 ms    cpu 389% (origin  66%, load  54%)   51.8 MiB 
+11:29:51 round 3  nvelox-prev http_1k_log      13570/s  p50 9.40 p99 28.13 ms    cpu 384% (origin  64%, load  53%)   27.7 MiB 
+11:30:05 round 3  nginx       http_1k_log      62283/s  p50 2.02 p99 3.22 ms     cpu 396% (origin 235%, load 200%)   55.6 MiB 
+11:30:19 round 3  nvelox      http_1k_log      76523/s  p50 1.67 p99 2.76 ms     cpu 393% (origin 269%, load 227%)   30.0 MiB 
+11:30:32 round 3  envoy       h2_m1            16645/s  p50 7.56 p99 11.64 ms    cpu 400% (origin  78%, load 112%)   99.4 MiB 
+11:30:46 round 3  traefik     h2_m1            11864/s  p50 10.05 p99 28.78 ms   cpu 396% (origin  62%, load 110%)   65.7 MiB 
+11:31:00 round 3  caddy       h2_m1            10243/s  p50 11.44 p99 33.99 ms   cpu 396% (origin  55%, load  98%)   54.2 MiB 
+11:31:13 round 3  nvelox-prev h2_m1             9142/s  p50 13.63 p99 35.89 ms   cpu 390% (origin  49%, load  90%)   33.6 MiB 
+11:31:27 round 3  nvelox      h2_m1            75780/s  p50 1.55 p99 2.82 ms     cpu 396% (origin 272%, load 374%)   31.7 MiB 
+11:31:40 round 3  nginx       h2_m1            47655/s  p50 2.65 p99 3.92 ms     cpu 400% (origin 194%, load 281%)   55.6 MiB 
+11:31:54 round 3  haproxy     h2_m1            42351/s  p50 3.00 p99 4.06 ms     cpu 400% (origin 175%, load 247%)   67.8 MiB 
+11:32:07 round 3  traefik     h2_m10           11086/s  p50 112.94 p99 205.98 ms cpu 398% (origin  82%, load 103%)  381.9 MiB 
+11:32:21 round 3  caddy       h2_m10            9911/s  p50 126.37 p99 224.64 ms cpu 397% (origin  70%, load  92%)  149.9 MiB 
+11:32:34 round 3  nvelox-prev h2_m10            8740/s  p50 141.75 p99 305.30 ms cpu 395% (origin  61%, load  84%)  111.0 MiB 
+11:32:48 round 3  nginx       h2_m10           63476/s  p50 19.40 p99 30.84 ms   cpu 400% (origin 240%, load 212%)   57.1 MiB 
+11:33:02 round 3  nvelox      h2_m10          123910/s  p50 9.92 p99 17.31 ms    cpu 396% (origin 382%, load 202%)   33.3 MiB 
+11:33:15 round 3  haproxy     h2_m10           46828/s  p50 27.22 p99 37.15 ms   cpu 399% (origin 192%, load 179%)   59.7 MiB 
+11:33:29 round 3  envoy       h2_m10           20975/s  p50 60.66 p99 82.81 ms   cpu 400% (origin  88%, load  31%)   99.8 MiB 
+11:33:42 round 3  caddy       h3_m1             8669/s  p50 13.57 p99 37.73 ms   cpu 397% (origin  49%, load 124%)  139.2 MiB 
+11:33:56 round 3  nvelox-prev h3_m1             7667/s  p50 16.25 p99 35.43 ms   cpu 394% (origin  44%, load 114%)   73.0 MiB 
+11:34:09 round 3  nvelox      h3_m1            62881/s  p50 1.94 p99 4.11 ms     cpu 396% (origin 244%, load 485%)   70.8 MiB 
+11:34:23 round 3  nginx       h3_m1            41005/s  p50 3.06 p99 4.19 ms     cpu 399% (origin 173%, load 343%)   57.8 MiB 
+11:34:36 round 3  haproxy     h3_m1            35116/s  p50 3.61 p99 5.30 ms     cpu 399% (origin 142%, load 363%)   59.6 MiB 
+11:34:50 round 3  envoy       h3_m1             8370/s  p50 15.36 p99 22.68 ms   cpu 400% (origin  38%, load 139%)   99.9 MiB 
+11:35:04 round 3  traefik     h3_m1            10454/s  p50 11.70 p99 30.11 ms   cpu 398% (origin  57%, load 145%)  342.0 MiB 
+11:35:17 round 3  nvelox-prev h3_m10            8696/s  p50 138.49 p99 322.81 ms cpu 394% (origin  65%, load  56%)  106.9 MiB 
+11:35:31 round 3  nginx       h3_m10           61838/s  p50 13.47 p99 133.50 ms  cpu 400% (origin 231%, load 299%)   88.6 MiB 
+11:35:44 round 3  nvelox      h3_m10          102256/s  p50 12.14 p99 22.88 ms   cpu 396% (origin 336%, load 247%)   56.7 MiB 
+11:35:58 round 3  haproxy     h3_m10           39650/s  p50 30.76 p99 153.54 ms  cpu 400% (origin 168%, load 260%)   72.1 MiB 
+11:36:11 round 3  envoy       h3_m10            9440/s  p50 79.23 p99 116.31 ms  cpu 400% (origin  41%, load 117%)  100.0 MiB 
+11:36:25 round 3  traefik     h3_m10            9680/s  p50 127.60 p99 277.42 ms cpu 397% (origin  81%, load  63%)  415.0 MiB 
+11:36:38 round 3  caddy       h3_m10            8996/s  p50 135.69 p99 299.84 ms cpu 397% (origin  69%, load  58%)  169.4 MiB 
+11:36:52 round 3  origin      udp_1024        326982/s  p50 0.36 p99 1.07 ms      
+11:37:06 round 3  nvelox      udp_1024        170097/s  p50 0.70 p99 1.40 ms     cpu 391% (origin 268%, load 486%)   56.7 MiB 
+11:37:19 round 3  nginx       udp_1024        140178/s  p50 0.86 p99 1.48 ms     cpu 395% (origin 256%, load 475%)   66.7 MiB 
+11:37:33 round 3  envoy       udp_1024        108921/s  p50 1.15 p99 1.81 ms     cpu 400% (origin 210%, load 399%)  100.0 MiB 
+11:37:46 round 3  traefik     udp_1024         70993/s  p50 1.67 p99 5.80 ms     cpu 333% (origin 172%, load 280%)  294.4 MiB lost=0.08%
+11:38:00 round 3  nvelox-prev udp_1024         59907/s  p50 1.25 p99 2.63 ms     cpu 259% (origin 135%, load 265%)   65.3 MiB lost=0.87%
+11:38:13 round 3  envoy       udp_64          119210/s  p50 1.05 p99 1.66 ms     cpu 399% (origin 210%, load 406%)  100.0 MiB 
+11:38:27 round 3  traefik     udp_64           74636/s  p50 1.66 p99 5.90 ms     cpu 329% (origin 172%, load 291%)  143.5 MiB 
+11:38:40 round 3  nvelox-prev udp_64           64989/s  p50 1.94 p99 4.10 ms     cpu 262% (origin 145%, load 271%)   23.4 MiB 
+11:38:54 round 3  nginx       udp_64          158271/s  p50 0.78 p99 1.32 ms     cpu 394% (origin 261%, load 480%)   66.1 MiB 
+11:39:08 round 3  nvelox      udp_64          188295/s  p50 0.61 p99 1.41 ms     cpu 384% (origin 264%, load 493%)   52.3 MiB 
+11:39:21 round 4  origin      http_1k         121541/s  p50 0.99 p99 1.89 ms      
+11:39:35 round 4  caddy       http_1k          14281/s  p50 8.24 p99 28.60 ms    cpu 389% (origin  70%, load  57%)   74.4 MiB 
+11:39:49 round 4  nvelox-prev http_1k          13062/s  p50 9.79 p99 29.18 ms    cpu 382% (origin  64%, load  52%)   28.5 MiB 
+11:40:03 round 4  nvelox      http_1k          76873/s  p50 1.64 p99 2.78 ms     cpu 393% (origin 273%, load 233%)   52.3 MiB 
+11:40:16 round 4  nginx       http_1k          70660/s  p50 1.78 p99 2.74 ms     cpu 396% (origin 251%, load 213%)   57.9 MiB 
+11:40:30 round 4  haproxy     http_1k          56700/s  p50 2.24 p99 3.39 ms     cpu 396% (origin 200%, load 170%)   68.1 MiB 
+11:40:44 round 4  envoy       http_1k          20199/s  p50 6.23 p99 9.46 ms     cpu 396% (origin  89%, load  74%)  100.0 MiB 
+11:40:58 round 4  traefik     http_1k          18560/s  p50 6.45 p99 21.82 ms    cpu 394% (origin  88%, load  70%)   76.6 MiB 
+11:41:11 round 4  nvelox-prev http_64k          9392/s  p50 13.22 p99 43.65 ms   cpu 385% (origin  62%, load  95%)   27.7 MiB 
+11:41:25 round 4  nginx       http_64k         19879/s  p50 6.21 p99 22.79 ms    cpu 396% (origin 123%, load 190%)   57.9 MiB 
+11:41:39 round 4  nvelox      http_64k         32314/s  p50 3.85 p99 31.70 ms    cpu 392% (origin 197%, load 218%)   29.8 MiB 
+11:41:53 round 4  haproxy     http_64k         25492/s  p50 4.93 p99 17.70 ms    cpu 396% (origin 156%, load 184%)   68.1 MiB 
+11:42:06 round 4  envoy       http_64k         13699/s  p50 9.15 p99 14.18 ms    cpu 396% (origin  86%, load  99%)  100.6 MiB 
+11:42:20 round 4  traefik     http_64k         11868/s  p50 10.00 p99 37.06 ms   cpu 394% (origin  78%, load 105%)   81.3 MiB 
+11:42:34 round 4  caddy       http_64k         10566/s  p50 11.26 p99 41.06 ms   cpu 391% (origin  70%, load  93%)   63.4 MiB 
+11:42:48 round 4  nvelox      https_1k         69246/s  p50 1.82 p99 2.92 ms     cpu 393% (origin 250%, load 285%)   40.3 MiB 
+11:43:01 round 4  nginx       https_1k         50902/s  p50 2.44 p99 3.85 ms     cpu 396% (origin 198%, load 227%)   57.8 MiB 
+11:43:15 round 4  haproxy     https_1k         45407/s  p50 2.73 p99 4.38 ms     cpu 395% (origin 170%, load 198%)   68.2 MiB 
+11:43:29 round 4  envoy       https_1k         18680/s  p50 6.94 p99 11.42 ms    cpu 396% (origin  83%, load  96%)  100.6 MiB 
+11:43:43 round 4  traefik     https_1k         17905/s  p50 6.71 p99 21.96 ms    cpu 392% (origin  86%, load  98%)   80.2 MiB 
+11:43:56 round 4  caddy       https_1k         13563/s  p50 8.76 p99 28.79 ms    cpu 390% (origin  66%, load  77%)   65.3 MiB 
+11:44:10 round 4  nvelox-prev https_1k         12387/s  p50 10.13 p99 31.52 ms   cpu 384% (origin  61%, load  72%)   29.2 MiB 
+11:44:24 round 4  envoy       tcp_1k           75727/s  p50 1.66 p99 3.06 ms     cpu 396% (origin 262%, load 224%)  100.6 MiB 
+11:44:38 round 4  traefik     tcp_1k           79401/s  p50 1.53 p99 3.95 ms     cpu 394% (origin 278%, load 241%)   78.0 MiB 
+11:44:51 round 4  nvelox-prev tcp_1k           73801/s  p50 1.65 p99 4.25 ms     cpu 394% (origin 266%, load 230%)   29.1 MiB 
+11:45:05 round 4  nginx       tcp_1k          102936/s  p50 1.24 p99 2.21 ms     cpu 396% (origin 325%, load 294%)   57.7 MiB 
+11:45:19 round 4  nvelox      tcp_1k          109625/s  p50 1.12 p99 2.04 ms     cpu 392% (origin 340%, load 304%)   40.3 MiB 
+11:45:33 round 4  haproxy     tcp_1k           88881/s  p50 1.42 p99 2.06 ms     cpu 396% (origin 298%, load 258%)   68.2 MiB 
+11:45:46 round 4  envoy       http_1k_log      19520/s  p50 6.44 p99 10.63 ms    cpu 396% (origin  84%, load  71%)  100.6 MiB 
+11:46:00 round 4  traefik     http_1k_log      14285/s  p50 8.38 p99 26.75 ms    cpu 393% (origin  70%, load  56%)   62.7 MiB 
+11:46:14 round 4  caddy       http_1k_log      13841/s  p50 8.54 p99 29.06 ms    cpu 391% (origin  68%, load  55%)   64.9 MiB 
+11:46:28 round 4  nvelox-prev http_1k_log      12988/s  p50 9.87 p99 28.82 ms    cpu 383% (origin  62%, load  51%)   26.0 MiB 
+11:46:41 round 4  nvelox      http_1k_log      77162/s  p50 1.64 p99 2.64 ms     cpu 392% (origin 268%, load 227%)   30.1 MiB 
+11:46:55 round 4  nginx       http_1k_log      67836/s  p50 1.86 p99 2.78 ms     cpu 396% (origin 245%, load 206%)   57.7 MiB 
+11:47:09 round 4  haproxy     http_1k_log      51922/s  p50 2.46 p99 3.81 ms     cpu 396% (origin 189%, load 164%)   60.9 MiB 
+11:47:23 round 4  traefik     h2_m1            11960/s  p50 9.99 p99 27.81 ms    cpu 396% (origin  63%, load 111%)   80.8 MiB 
+11:47:36 round 4  caddy       h2_m1            10268/s  p50 11.49 p99 32.97 ms   cpu 395% (origin  56%, load 100%)   62.6 MiB 
+11:47:50 round 4  nvelox-prev h2_m1             9048/s  p50 13.73 p99 36.15 ms   cpu 390% (origin  49%, load  88%)   32.4 MiB 
+11:48:03 round 4  nginx       h2_m1            46645/s  p50 2.64 p99 4.98 ms     cpu 399% (origin 188%, load 276%)   57.7 MiB 
+11:48:17 round 4  nvelox      h2_m1            74489/s  p50 1.59 p99 2.74 ms     cpu 398% (origin 268%, load 370%)   31.5 MiB 
+11:48:30 round 4  haproxy     h2_m1            41321/s  p50 3.08 p99 4.35 ms     cpu 400% (origin 170%, load 242%)   60.9 MiB 
+11:48:44 round 4  envoy       h2_m1            16906/s  p50 7.58 p99 11.47 ms    cpu 400% (origin  78%, load 112%)  100.7 MiB 
+11:48:57 round 4  caddy       h2_m10           10050/s  p50 126.83 p99 222.28 ms cpu 397% (origin  67%, load  92%)  150.2 MiB 
+11:49:11 round 4  nvelox-prev h2_m10            8603/s  p50 140.94 p99 332.36 ms cpu 395% (origin  58%, load  80%)  102.2 MiB 
+11:49:25 round 4  nvelox      h2_m10          127359/s  p50 9.84 p99 16.29 ms    cpu 397% (origin 378%, load 192%)   37.4 MiB 
+11:49:38 round 4  nginx       h2_m10           64735/s  p50 18.60 p99 32.42 ms   cpu 399% (origin 238%, load 210%)   59.1 MiB 
+11:49:52 round 4  haproxy     h2_m10           47482/s  p50 26.72 p99 38.00 ms   cpu 400% (origin 189%, load 175%)   61.1 MiB 
+11:50:05 round 4  envoy       h2_m10           20063/s  p50 59.64 p99 100.81 ms  cpu 400% (origin  87%, load  31%)  100.9 MiB 
+11:50:19 round 4  traefik     h2_m10           10728/s  p50 117.64 p99 207.15 ms cpu 397% (origin  80%, load  99%)  365.5 MiB 
+11:50:32 round 4  nvelox-prev h3_m1             8098/s  p50 14.96 p99 34.17 ms   cpu 394% (origin  46%, load 117%)   84.9 MiB 
+11:50:46 round 4  nginx       h3_m1            40160/s  p50 3.23 p99 4.80 ms     cpu 399% (origin 174%, load 339%)   59.9 MiB 
+11:50:59 round 4  nvelox      h3_m1            63491/s  p50 1.94 p99 3.70 ms     cpu 397% (origin 236%, load 488%)   66.9 MiB 
+11:51:13 round 4  haproxy     h3_m1            33150/s  p50 3.83 p99 5.67 ms     cpu 399% (origin 137%, load 357%)   61.2 MiB 
+11:51:27 round 4  envoy       h3_m1             8170/s  p50 15.46 p99 22.42 ms   cpu 400% (origin  38%, load 141%)  100.9 MiB 
+11:51:40 round 4  traefik     h3_m1            10583/s  p50 11.51 p99 30.59 ms   cpu 398% (origin  57%, load 140%)  147.1 MiB 
+11:51:54 round 4  caddy       h3_m1             8744/s  p50 13.52 p99 36.65 ms   cpu 398% (origin  49%, load 120%)   77.6 MiB 
+11:52:07 round 4  nvelox      h3_m10          100843/s  p50 12.79 p99 23.56 ms   cpu 396% (origin 327%, load 245%)   58.1 MiB 
+11:52:21 round 4  nginx       h3_m10           60567/s  p50 13.80 p99 134.81 ms  cpu 400% (origin 227%, load 297%)   90.3 MiB 
+11:52:34 round 4  haproxy     h3_m10           40954/s  p50 30.04 p99 129.29 ms  cpu 399% (origin 171%, load 263%)   71.1 MiB 
+11:52:48 round 4  envoy       h3_m10            9474/s  p50 75.82 p99 118.82 ms  cpu 400% (origin  41%, load 116%)  101.0 MiB 
+11:53:01 round 4  traefik     h3_m10            9781/s  p50 126.44 p99 269.53 ms cpu 396% (origin  81%, load  63%)  394.6 MiB 
+11:53:15 round 4  caddy       h3_m10            8996/s  p50 136.51 p99 303.09 ms cpu 397% (origin  68%, load  57%)  165.4 MiB 
+11:53:29 round 4  nvelox-prev h3_m10            8762/s  p50 137.49 p99 317.20 ms cpu 394% (origin  63%, load  55%)  102.1 MiB 
+11:53:42 round 4  origin      udp_1024        324404/s  p50 0.36 p99 1.11 ms      
+11:53:56 round 4  envoy       udp_1024        110460/s  p50 1.13 p99 1.71 ms     cpu 400% (origin 210%, load 397%)  101.0 MiB 
+11:54:09 round 4  traefik     udp_1024         67628/s  p50 1.73 p99 6.17 ms     cpu 332% (origin 168%, load 267%)  249.9 MiB lost=0.10%
+11:54:23 round 4  nvelox-prev udp_1024         58905/s  p50 1.27 p99 2.69 ms     cpu 259% (origin 135%, load 265%)   59.2 MiB lost=0.89%
+11:54:36 round 4  nginx       udp_1024        144343/s  p50 0.86 p99 1.46 ms     cpu 398% (origin 263%, load 482%)   69.1 MiB 
+11:54:50 round 4  nvelox      udp_1024        166851/s  p50 0.70 p99 1.48 ms     cpu 385% (origin 260%, load 480%)   56.4 MiB 
+11:55:03 round 4  traefik     udp_64           74018/s  p50 1.67 p99 5.93 ms     cpu 328% (origin 176%, load 288%)  102.2 MiB 
+11:55:17 round 4  nvelox-prev udp_64           67218/s  p50 1.85 p99 4.01 ms     cpu 260% (origin 140%, load 275%)   38.8 MiB 
+11:55:30 round 4  nvelox      udp_64          185555/s  p50 0.61 p99 1.28 ms     cpu 379% (origin 254%, load 483%)   37.8 MiB 
+11:55:44 round 4  nginx       udp_64          154472/s  p50 0.79 p99 1.45 ms     cpu 395% (origin 259%, load 479%)   69.1 MiB 
+11:55:58 round 4  envoy       udp_64          115435/s  p50 1.11 p99 1.60 ms     cpu 400% (origin 208%, load 399%)  101.0 MiB 
+11:56:11 round 5  origin      http_1k         123697/s  p50 1.02 p99 1.60 ms      
+11:56:25 round 5  nvelox-prev http_1k          12875/s  p50 9.91 p99 29.29 ms    cpu 383% (origin  63%, load  51%)   29.4 MiB 
+11:56:39 round 5  nginx       http_1k          69854/s  p50 1.72 p99 3.06 ms     cpu 396% (origin 247%, load 209%)   67.5 MiB 
+11:56:53 round 5  nvelox      http_1k          80021/s  p50 1.58 p99 2.40 ms     cpu 394% (origin 279%, load 235%)   29.2 MiB 
+11:57:06 round 5  haproxy     http_1k          55866/s  p50 2.27 p99 3.62 ms     cpu 395% (origin 203%, load 171%)   69.5 MiB 
+11:57:20 round 5  envoy       http_1k          20152/s  p50 6.32 p99 9.83 ms     cpu 397% (origin  89%, load  74%)  101.0 MiB 
+11:57:34 round 5  traefik     http_1k          18452/s  p50 6.49 p99 21.12 ms    cpu 393% (origin  87%, load  69%)   77.7 MiB 
+11:57:48 round 5  caddy       http_1k          14447/s  p50 8.14 p99 28.73 ms    cpu 390% (origin  69%, load  56%)   76.2 MiB 
+11:58:01 round 5  nvelox      http_64k         31228/s  p50 3.97 p99 32.13 ms    cpu 393% (origin 200%, load 214%)   29.2 MiB 
+11:58:15 round 5  nginx       http_64k         19695/s  p50 6.21 p99 20.86 ms    cpu 396% (origin 126%, load 188%)   64.7 MiB 
+11:58:29 round 5  haproxy     http_64k         24068/s  p50 5.24 p99 8.06 ms     cpu 396% (origin 149%, load 173%)   69.5 MiB 
+11:58:43 round 5  envoy       http_64k         14079/s  p50 8.84 p99 13.81 ms    cpu 396% (origin  89%, load  98%)  101.8 MiB 
+11:58:56 round 5  traefik     http_64k         11705/s  p50 10.18 p99 37.33 ms   cpu 394% (origin  77%, load 103%)   80.2 MiB 
+11:59:10 round 5  caddy       http_64k         10424/s  p50 11.36 p99 40.61 ms   cpu 390% (origin  71%, load  92%)   64.3 MiB 
+11:59:24 round 5  nvelox-prev http_64k          9103/s  p50 13.63 p99 44.95 ms   cpu 386% (origin  60%, load  91%)   29.3 MiB 
+11:59:38 round 5  haproxy     https_1k         45317/s  p50 2.76 p99 4.32 ms     cpu 395% (origin 170%, load 199%)   69.5 MiB 
+11:59:51 round 5  envoy       https_1k         18623/s  p50 6.73 p99 10.08 ms    cpu 396% (origin  84%, load  96%)  101.8 MiB 
+12:00:05 round 5  traefik     https_1k         16697/s  p50 7.13 p99 23.50 ms    cpu 394% (origin  86%, load  96%)   81.1 MiB 
+12:00:19 round 5  caddy       https_1k         13801/s  p50 8.61 p99 28.96 ms    cpu 390% (origin  69%, load  77%)   66.7 MiB 
+12:00:33 round 5  nvelox-prev https_1k         12367/s  p50 10.11 p99 31.43 ms   cpu 385% (origin  61%, load  69%)   32.8 MiB 
+12:00:46 round 5  nginx       https_1k         51522/s  p50 2.40 p99 3.64 ms     cpu 395% (origin 194%, load 221%)   61.1 MiB 
+12:01:00 round 5  nvelox      https_1k         67099/s  p50 1.88 p99 3.06 ms     cpu 392% (origin 244%, load 280%)   40.7 MiB 
+12:01:14 round 5  traefik     tcp_1k           79489/s  p50 1.53 p99 3.99 ms     cpu 393% (origin 282%, load 238%)   80.2 MiB 
+12:01:28 round 5  nvelox-prev tcp_1k           73495/s  p50 1.66 p99 4.24 ms     cpu 395% (origin 258%, load 220%)   31.8 MiB 
+12:01:41 round 5  nvelox      tcp_1k          112074/s  p50 1.10 p99 1.82 ms     cpu 393% (origin 351%, load 309%)   40.8 MiB 
+12:01:55 round 5  nginx       tcp_1k          106988/s  p50 1.18 p99 1.96 ms     cpu 396% (origin 335%, load 294%)   58.5 MiB 
+12:02:09 round 5  haproxy     tcp_1k           88439/s  p50 1.45 p99 2.06 ms     cpu 396% (origin 297%, load 251%)   69.5 MiB 
+12:02:23 round 5  envoy       tcp_1k           78226/s  p50 1.54 p99 2.91 ms     cpu 396% (origin 265%, load 232%)  101.8 MiB 
+12:02:36 round 5  traefik     http_1k_log      14566/s  p50 8.24 p99 26.00 ms    cpu 392% (origin  70%, load  58%)   57.5 MiB 
+12:02:50 round 5  caddy       http_1k_log      13773/s  p50 8.63 p99 29.51 ms    cpu 390% (origin  67%, load  54%)   65.6 MiB 
+12:03:04 round 5  nvelox-prev http_1k_log      13417/s  p50 9.42 p99 28.90 ms    cpu 383% (origin  65%, load  54%)   27.8 MiB 
+12:03:18 round 5  nginx       http_1k_log      67648/s  p50 1.81 p99 2.90 ms     cpu 396% (origin 243%, load 204%)   58.5 MiB 
+12:03:31 round 5  nvelox      http_1k_log      78395/s  p50 1.63 p99 2.98 ms     cpu 391% (origin 274%, load 226%)   30.7 MiB 
+12:03:45 round 5  haproxy     http_1k_log      50483/s  p50 2.54 p99 3.74 ms     cpu 396% (origin 185%, load 160%)   61.5 MiB 
+12:03:59 round 5  envoy       http_1k_log      20203/s  p50 6.15 p99 9.63 ms     cpu 396% (origin  84%, load  71%)  101.8 MiB 
+12:04:13 round 5  caddy       h2_m1            10138/s  p50 11.62 p99 33.50 ms   cpu 396% (origin  55%, load  98%)   64.5 MiB 
+12:04:26 round 5  nvelox-prev h2_m1             9024/s  p50 13.78 p99 35.84 ms   cpu 391% (origin  49%, load  89%)   33.9 MiB 
+12:04:40 round 5  nvelox      h2_m1            74788/s  p50 1.57 p99 2.76 ms     cpu 397% (origin 263%, load 371%)   33.0 MiB 
+12:04:53 round 5  nginx       h2_m1            48289/s  p50 2.63 p99 3.89 ms     cpu 400% (origin 193%, load 284%)   58.5 MiB 
+12:05:07 round 5  haproxy     h2_m1            41209/s  p50 3.09 p99 4.40 ms     cpu 399% (origin 171%, load 248%)   61.5 MiB 
+12:05:20 round 5  envoy       h2_m1            16445/s  p50 7.43 p99 12.68 ms    cpu 400% (origin  79%, load 112%)  101.8 MiB 
+12:05:34 round 5  traefik     h2_m1            11782/s  p50 10.13 p99 29.42 ms   cpu 397% (origin  64%, load 113%)   67.7 MiB 
+12:05:47 round 5  nvelox-prev h2_m10            8981/s  p50 137.30 p99 306.60 ms cpu 395% (origin  59%, load  83%)  112.8 MiB 
+12:06:01 round 5  nginx       h2_m10           65920/s  p50 19.70 p99 27.84 ms   cpu 400% (origin 243%, load 215%)   58.5 MiB 
+12:06:15 round 5  nvelox      h2_m10          130445/s  p50 9.61 p99 15.31 ms    cpu 398% (origin 387%, load 193%)   35.0 MiB 
+12:06:28 round 5  haproxy     h2_m10           47861/s  p50 26.75 p99 35.85 ms   cpu 400% (origin 187%, load 173%)   61.6 MiB 
+12:06:42 round 5  envoy       h2_m10           20764/s  p50 59.61 p99 84.21 ms   cpu 400% (origin  85%, load  29%)  102.4 MiB 
+12:06:55 round 5  traefik     h2_m10           10171/s  p50 124.48 p99 231.20 ms cpu 397% (origin  80%, load  95%)  399.2 MiB 
+12:07:09 round 5  caddy       h2_m10           10154/s  p50 125.06 p99 212.89 ms cpu 397% (origin  70%, load  94%)  144.0 MiB 
+12:07:22 round 5  nvelox      h3_m1            62440/s  p50 1.96 p99 4.08 ms     cpu 396% (origin 240%, load 482%)   53.8 MiB 
+12:07:36 round 5  nginx       h3_m1            40191/s  p50 3.37 p99 4.68 ms     cpu 400% (origin 174%, load 337%)   59.4 MiB 
+12:07:49 round 5  haproxy     h3_m1            34330/s  p50 3.70 p99 5.35 ms     cpu 399% (origin 140%, load 362%)   61.7 MiB 
+12:08:03 round 5  envoy       h3_m1             8148/s  p50 15.59 p99 21.90 ms   cpu 400% (origin  40%, load 140%)  102.4 MiB 
+12:08:16 round 5  traefik     h3_m1            10489/s  p50 11.61 p99 30.79 ms   cpu 398% (origin  56%, load 140%)  329.3 MiB 
+12:08:30 round 5  caddy       h3_m1             8520/s  p50 13.86 p99 37.76 ms   cpu 398% (origin  47%, load 117%)  129.3 MiB 
+12:08:44 round 5  nvelox-prev h3_m1             7840/s  p50 16.71 p99 35.57 ms   cpu 392% (origin  43%, load 111%)   41.1 MiB 
+12:08:57 round 5  haproxy     h3_m10           38929/s  p50 25.91 p99 196.06 ms  cpu 399% (origin 169%, load 258%)   72.4 MiB 
+12:09:11 round 5  envoy       h3_m10            9215/s  p50 85.35 p99 128.87 ms  cpu 400% (origin  42%, load 118%)  102.4 MiB 
+12:09:24 round 5  traefik     h3_m10            9294/s  p50 132.29 p99 278.16 ms cpu 397% (origin  79%, load  62%)  389.8 MiB 
+12:09:38 round 5  caddy       h3_m10            8704/s  p50 141.48 p99 300.36 ms cpu 397% (origin  71%, load  57%)  176.7 MiB 
+12:09:51 round 5  nvelox-prev h3_m10            8406/s  p50 142.79 p99 345.78 ms cpu 393% (origin  65%, load  57%)  118.1 MiB 
+12:10:05 round 5  nginx       h3_m10           58441/s  p50 14.59 p99 137.57 ms  cpu 399% (origin 220%, load 296%)   87.9 MiB 
+12:10:18 round 5  nvelox      h3_m10          102420/s  p50 11.89 p99 22.83 ms   cpu 397% (origin 327%, load 246%)   56.7 MiB 
+12:10:32 round 5  origin      udp_1024        337220/s  p50 0.34 p99 1.02 ms      
+12:10:46 round 5  traefik     udp_1024         67346/s  p50 1.75 p99 6.21 ms     cpu 334% (origin 163%, load 272%)  336.3 MiB lost=0.09%
+12:10:59 round 5  nvelox-prev udp_1024         60063/s  p50 1.24 p99 2.58 ms     cpu 262% (origin 133%, load 268%)   91.8 MiB lost=0.87%
+12:11:13 round 5  nvelox      udp_1024        163942/s  p50 0.71 p99 1.47 ms     cpu 383% (origin 258%, load 478%)   56.7 MiB 
+12:11:26 round 5  nginx       udp_1024        137982/s  p50 0.90 p99 1.46 ms     cpu 395% (origin 252%, load 470%)   67.9 MiB 
+12:11:40 round 5  envoy       udp_1024        109077/s  p50 1.11 p99 1.96 ms     cpu 400% (origin 206%, load 394%)  102.4 MiB 
+12:11:53 round 5  nvelox-prev udp_64           65048/s  p50 1.93 p99 4.06 ms     cpu 263% (origin 142%, load 270%)   41.4 MiB 
+12:12:07 round 5  nginx       udp_64          150335/s  p50 0.82 p99 1.39 ms     cpu 397% (origin 260%, load 475%)   67.9 MiB 
+12:12:20 round 5  nvelox      udp_64          197366/s  p50 0.59 p99 1.14 ms     cpu 384% (origin 264%, load 500%)   56.7 MiB 
+12:12:34 round 5  envoy       udp_64          118002/s  p50 1.07 p99 1.66 ms     cpu 399% (origin 209%, load 401%)  102.4 MiB 
+12:12:48 round 5  traefik     udp_64           77864/s  p50 1.59 p99 5.60 ms     cpu 328% (origin 181%, load 302%)  135.0 MiB 
+12:13:01 round 6  origin      http_1k         123593/s  p50 1.02 p99 1.54 ms      
+12:13:15 round 6  nvelox      http_1k          80298/s  p50 1.58 p99 2.41 ms     cpu 393% (origin 277%, load 236%)   50.0 MiB 
+12:13:29 round 6  nginx       http_1k          69995/s  p50 1.80 p99 2.74 ms     cpu 396% (origin 248%, load 209%)   58.6 MiB 
+12:13:43 round 6  nginx       http_64k         20038/s  p50 6.28 p99 20.35 ms    cpu 396% (origin 129%, load 188%)   58.6 MiB 
+12:13:56 round 6  nvelox      http_64k         31724/s  p50 3.90 p99 32.52 ms    cpu 391% (origin 198%, load 211%)   50.0 MiB 
+12:14:10 round 6  nvelox      https_1k         68679/s  p50 1.82 p99 2.91 ms     cpu 393% (origin 253%, load 289%)   50.0 MiB 
+12:14:24 round 6  nginx       https_1k         49590/s  p50 2.41 p99 4.09 ms     cpu 395% (origin 192%, load 218%)   58.6 MiB 
+12:14:38 round 6  nginx       tcp_1k          108017/s  p50 1.13 p99 1.87 ms     cpu 396% (origin 337%, load 295%)   57.5 MiB 
+12:14:51 round 6  nvelox      tcp_1k          110709/s  p50 1.12 p99 1.99 ms     cpu 392% (origin 348%, load 301%)   44.3 MiB 
+12:15:05 round 6  nvelox      http_1k_log      74196/s  p50 1.69 p99 3.03 ms     cpu 392% (origin 273%, load 229%)   44.3 MiB 
+12:15:19 round 6  nginx       http_1k_log      66501/s  p50 1.88 p99 2.85 ms     cpu 396% (origin 242%, load 202%)   57.5 MiB 
+12:15:32 round 6  nginx       h2_m1            46634/s  p50 2.62 p99 3.97 ms     cpu 400% (origin 191%, load 274%)   57.5 MiB 
+12:15:46 round 6  nvelox      h2_m1            71961/s  p50 1.66 p99 2.80 ms     cpu 398% (origin 258%, load 355%)   44.3 MiB 
+12:16:00 round 6  nvelox      h2_m10          126464/s  p50 9.90 p99 16.46 ms    cpu 397% (origin 381%, load 201%)   44.6 MiB 
+12:16:13 round 6  nginx       h2_m10           63878/s  p50 18.41 p99 31.93 ms   cpu 400% (origin 239%, load 211%)   59.5 MiB 
+12:16:27 round 6  nginx       h3_m1            39987/s  p50 3.07 p99 4.87 ms     cpu 400% (origin 170%, load 336%)   59.9 MiB 
+12:16:40 round 6  nvelox      h3_m1            63509/s  p50 1.90 p99 4.00 ms     cpu 398% (origin 234%, load 481%)   69.3 MiB 
+12:16:54 round 6  nvelox      h3_m10           99402/s  p50 13.20 p99 24.37 ms   cpu 397% (origin 323%, load 241%)   58.6 MiB 
+12:17:07 round 6  nginx       h3_m10           59806/s  p50 14.08 p99 136.38 ms  cpu 399% (origin 226%, load 295%)   88.6 MiB 
+12:17:21 round 6  origin      udp_1024        324861/s  p50 0.36 p99 1.10 ms      
+12:17:34 round 6  nginx       udp_1024        138927/s  p50 0.88 p99 1.42 ms     cpu 390% (origin 259%, load 470%)   72.1 MiB 
+12:17:48 round 6  nvelox      udp_1024        159088/s  p50 0.71 p99 1.70 ms     cpu 378% (origin 249%, load 469%)   56.8 MiB 
+12:18:02 round 6  nvelox      udp_64          193520/s  p50 0.58 p99 1.46 ms     cpu 384% (origin 270%, load 492%)   56.8 MiB 
+12:18:15 round 6  nginx       udp_64          160164/s  p50 0.75 p99 1.32 ms     cpu 396% (origin 263%, load 488%)   71.3 MiB 
+12:18:29 round 7  origin      http_1k         125045/s  p50 1.05 p99 1.64 ms      
+12:18:43 round 7  nginx       http_1k          70901/s  p50 1.81 p99 2.64 ms     cpu 396% (origin 253%, load 218%)   71.3 MiB 
+12:18:56 round 7  nvelox      http_1k          78149/s  p50 1.63 p99 2.51 ms     cpu 393% (origin 275%, load 232%)   56.8 MiB 
+12:19:10 round 7  nvelox      http_64k         31332/s  p50 3.96 p99 32.05 ms    cpu 391% (origin 196%, load 215%)   39.8 MiB 
+12:19:24 round 7  nginx       http_64k         19606/s  p50 6.43 p99 21.68 ms    cpu 396% (origin 123%, load 187%)   71.2 MiB 
+12:19:38 round 7  nginx       https_1k         51687/s  p50 2.46 p99 3.41 ms     cpu 395% (origin 200%, load 228%)   60.9 MiB 
+12:19:52 round 7  nvelox      https_1k         71373/s  p50 1.78 p99 2.59 ms     cpu 394% (origin 257%, load 294%)   45.9 MiB 
+12:20:05 round 7  nvelox      tcp_1k          106546/s  p50 1.19 p99 2.05 ms     cpu 393% (origin 343%, load 310%)   46.1 MiB 
+12:20:19 round 7  nginx       tcp_1k          111314/s  p50 1.13 p99 1.66 ms     cpu 396% (origin 345%, load 304%)   57.6 MiB 
+12:20:33 round 7  nginx       http_1k_log      67206/s  p50 1.86 p99 2.68 ms     cpu 395% (origin 238%, load 207%)   57.6 MiB 
+12:20:47 round 7  nvelox      http_1k_log      78018/s  p50 1.63 p99 2.36 ms     cpu 394% (origin 275%, load 230%)   46.6 MiB 
+12:21:00 round 7  nvelox      h2_m1            74119/s  p50 1.60 p99 2.74 ms     cpu 397% (origin 270%, load 369%)   50.0 MiB 
+12:21:14 round 7  nginx       h2_m1            47693/s  p50 2.62 p99 4.11 ms     cpu 400% (origin 193%, load 282%)   57.6 MiB 
+12:21:27 round 7  nginx       h2_m10           65933/s  p50 19.09 p99 29.79 ms   cpu 400% (origin 242%, load 213%)   57.6 MiB 
+12:21:41 round 7  nvelox      h2_m10          126203/s  p50 9.79 p99 19.44 ms    cpu 396% (origin 379%, load 205%)   50.7 MiB 
+12:21:54 round 7  nvelox      h3_m1            61959/s  p50 1.99 p99 3.71 ms     cpu 397% (origin 234%, load 477%)   63.7 MiB 
+12:22:08 round 7  nginx       h3_m1            37234/s  p50 3.29 p99 5.26 ms     cpu 399% (origin 174%, load 343%)   58.3 MiB 
+12:22:21 round 7  nginx       h3_m10           61272/s  p50 13.63 p99 134.76 ms  cpu 399% (origin 233%, load 300%)   89.1 MiB 
+12:22:35 round 7  nvelox      h3_m10          101597/s  p50 12.42 p99 22.87 ms   cpu 397% (origin 337%, load 249%)   58.2 MiB 
+12:22:49 round 7  origin      udp_1024        326802/s  p50 0.37 p99 1.07 ms      
+12:23:02 round 7  nvelox      udp_1024        167938/s  p50 0.69 p99 1.45 ms     cpu 387% (origin 260%, load 486%)   57.6 MiB 
+12:23:16 round 7  nginx       udp_1024        137523/s  p50 0.94 p99 1.41 ms     cpu 397% (origin 253%, load 469%)   69.2 MiB 
+12:23:29 round 7  nginx       udp_64          154081/s  p50 0.79 p99 1.37 ms     cpu 392% (origin 255%, load 482%)   69.2 MiB 
+12:23:43 round 7  nvelox      udp_64          199369/s  p50 0.60 p99 1.19 ms     cpu 388% (origin 272%, load 500%)   57.6 MiB 
+12:23:57 round 8  origin      http_1k         124177/s  p50 0.97 p99 1.64 ms      
+12:24:10 round 8  nvelox      http_1k          79098/s  p50 1.61 p99 2.52 ms     cpu 393% (origin 271%, load 238%)   57.6 MiB 
+12:24:24 round 8  nginx       http_1k          72082/s  p50 1.76 p99 2.50 ms     cpu 396% (origin 255%, load 220%)   69.2 MiB 
+12:24:38 round 8  nginx       http_64k         19983/s  p50 6.64 p99 20.51 ms    cpu 396% (origin 128%, load 191%)   66.8 MiB 
+12:24:52 round 8  nvelox      http_64k         32205/s  p50 3.88 p99 32.81 ms    cpu 392% (origin 203%, load 220%)   42.0 MiB 
+12:25:05 round 8  nvelox      https_1k         68770/s  p50 1.83 p99 2.69 ms     cpu 394% (origin 254%, load 296%)   45.5 MiB 
+12:25:19 round 8  nginx       https_1k         51073/s  p50 2.55 p99 3.93 ms     cpu 396% (origin 195%, load 226%)   60.7 MiB 
+12:25:33 round 8  nginx       tcp_1k          109154/s  p50 1.15 p99 1.71 ms     cpu 396% (origin 337%, load 297%)   57.6 MiB 
+12:25:47 round 8  nvelox      tcp_1k          113299/s  p50 1.09 p99 1.73 ms     cpu 394% (origin 351%, load 312%)   45.6 MiB 
+12:26:00 round 8  nvelox      http_1k_log      79806/s  p50 1.60 p99 2.21 ms     cpu 395% (origin 273%, load 234%)   45.8 MiB 
+12:26:14 round 8  nginx       http_1k_log      67416/s  p50 1.92 p99 2.80 ms     cpu 396% (origin 240%, load 204%)   57.6 MiB 
+12:26:28 round 8  nginx       h2_m1            48628/s  p50 2.61 p99 3.65 ms     cpu 400% (origin 195%, load 285%)   57.6 MiB 
+12:26:41 round 8  nvelox      h2_m1            74010/s  p50 1.60 p99 2.77 ms     cpu 397% (origin 260%, load 363%)   46.7 MiB 
+12:26:55 round 8  nvelox      h2_m10          130784/s  p50 9.54 p99 15.58 ms    cpu 397% (origin 379%, load 194%)   47.3 MiB 
+12:27:08 round 8  nginx       h2_m10           62029/s  p50 20.31 p99 28.61 ms   cpu 399% (origin 237%, load 210%)   57.8 MiB 
+12:27:22 round 8  nginx       h3_m1            39839/s  p50 3.15 p99 4.21 ms     cpu 400% (origin 171%, load 339%)   58.5 MiB 
+12:27:36 round 8  nvelox      h3_m1            64958/s  p50 1.90 p99 3.60 ms     cpu 398% (origin 240%, load 492%)   70.6 MiB 
+12:27:49 round 8  nvelox      h3_m10          100066/s  p50 12.50 p99 21.42 ms   cpu 398% (origin 326%, load 236%)   58.3 MiB 
+12:28:03 round 8  nginx       h3_m10           59656/s  p50 13.85 p99 137.55 ms  cpu 400% (origin 216%, load 301%)   88.8 MiB 
+12:28:16 round 8  origin      udp_1024        326312/s  p50 0.35 p99 1.21 ms      
+12:28:30 round 8  nginx       udp_1024        142935/s  p50 0.86 p99 1.36 ms     cpu 395% (origin 259%, load 481%)   78.3 MiB 
+12:28:43 round 8  nvelox      udp_1024        171367/s  p50 0.68 p99 1.46 ms     cpu 386% (origin 262%, load 487%)   58.3 MiB 
+12:28:57 round 8  nvelox      udp_64          190920/s  p50 0.60 p99 1.34 ms     cpu 384% (origin 265%, load 496%)   58.3 MiB 
+12:29:10 round 8  nginx       udp_64          159316/s  p50 0.78 p99 1.25 ms     cpu 397% (origin 262%, load 488%)   77.7 MiB 
+12:29:24 round 9  origin      http_1k         120022/s  p50 1.06 p99 1.49 ms      
+12:29:38 round 9  nginx       http_1k          72742/s  p50 1.71 p99 2.59 ms     cpu 396% (origin 250%, load 218%)   77.7 MiB 
+12:29:52 round 9  nvelox      http_1k          76667/s  p50 1.65 p99 2.56 ms     cpu 393% (origin 270%, load 226%)   57.3 MiB 
+12:30:05 round 9  nvelox      http_64k         30881/s  p50 3.98 p99 32.41 ms    cpu 393% (origin 196%, load 221%)   57.3 MiB 
+12:30:19 round 9  nginx       http_64k         19661/s  p50 6.30 p99 14.36 ms    cpu 396% (origin 123%, load 187%)   72.4 MiB 
+12:30:33 round 9  nginx       https_1k         50803/s  p50 2.60 p99 3.88 ms     cpu 395% (origin 192%, load 221%)   63.1 MiB 
+12:30:47 round 9  nvelox      https_1k         68331/s  p50 1.85 p99 2.57 ms     cpu 394% (origin 246%, load 282%)   57.3 MiB 
+12:31:00 round 9  nvelox      tcp_1k          109210/s  p50 1.14 p99 1.80 ms     cpu 393% (origin 342%, load 304%)   57.3 MiB 
+12:31:14 round 9  nginx       tcp_1k          110538/s  p50 1.12 p99 1.90 ms     cpu 396% (origin 345%, load 306%)   57.7 MiB 
+12:31:28 round 9  nginx       http_1k_log      69194/s  p50 1.84 p99 2.74 ms     cpu 396% (origin 240%, load 207%)   57.7 MiB 
+12:31:42 round 9  nvelox      http_1k_log      78072/s  p50 1.63 p99 2.51 ms     cpu 393% (origin 272%, load 230%)   57.3 MiB 
+12:31:55 round 9  nvelox      h2_m1            73600/s  p50 1.62 p99 2.76 ms     cpu 397% (origin 261%, load 366%)   47.4 MiB 
+12:32:09 round 9  nginx       h2_m1            48102/s  p50 2.51 p99 4.11 ms     cpu 399% (origin 192%, load 288%)   57.7 MiB 
+12:32:22 round 9  nginx       h2_m10           63824/s  p50 20.10 p99 28.61 ms   cpu 400% (origin 238%, load 214%)   57.6 MiB 
+12:32:36 round 9  nvelox      h2_m10          129960/s  p50 9.55 p99 16.05 ms    cpu 397% (origin 386%, load 212%)   47.7 MiB 
+12:32:50 round 9  nvelox      h3_m1            63550/s  p50 1.91 p99 3.83 ms     cpu 397% (origin 238%, load 491%)   70.8 MiB 
+12:33:03 round 9  nginx       h3_m1            39478/s  p50 3.19 p99 4.34 ms     cpu 400% (origin 168%, load 339%)   58.3 MiB 
+12:33:17 round 9  nginx       h3_m10           62224/s  p50 13.50 p99 132.88 ms  cpu 399% (origin 233%, load 301%)   89.3 MiB 
+12:33:30 round 9  nvelox      h3_m10          100307/s  p50 12.40 p99 21.64 ms   cpu 398% (origin 320%, load 238%)   59.7 MiB 
+12:33:44 round 9  origin      udp_1024        321491/s  p50 0.36 p99 1.13 ms      
+12:33:57 round 9  nvelox      udp_1024        173667/s  p50 0.69 p99 1.33 ms     cpu 393% (origin 268%, load 487%)   58.1 MiB 
+12:34:11 round 9  nginx       udp_1024        140122/s  p50 0.90 p99 1.39 ms     cpu 398% (origin 259%, load 474%)   66.6 MiB 
+12:34:24 round 9  nginx       udp_64          159144/s  p50 0.78 p99 1.21 ms     cpu 398% (origin 262%, load 488%)   66.6 MiB 
+12:34:38 round 9  nvelox      udp_64          187862/s  p50 0.60 p99 1.33 ms     cpu 380% (origin 260%, load 490%)   58.1 MiB 
+12:34:52 round 10 origin      http_1k         121423/s  p50 1.04 p99 1.50 ms      
+12:35:05 round 10 nvelox      http_1k          77710/s  p50 1.62 p99 2.98 ms     cpu 392% (origin 269%, load 238%)   58.1 MiB 
+12:35:19 round 10 nginx       http_1k          70036/s  p50 1.81 p99 2.55 ms     cpu 396% (origin 246%, load 212%)   66.6 MiB 
+12:35:33 round 10 nginx       http_64k         19580/s  p50 6.52 p99 20.85 ms    cpu 396% (origin 125%, load 187%)   60.5 MiB 
+12:35:47 round 10 nvelox      http_64k         32105/s  p50 3.87 p99 32.49 ms    cpu 391% (origin 193%, load 216%)   54.0 MiB 
+12:36:01 round 10 nvelox      https_1k         72447/s  p50 1.73 p99 3.07 ms     cpu 391% (origin 260%, load 303%)   54.0 MiB 
+12:36:14 round 10 nginx       https_1k         53931/s  p50 2.33 p99 3.38 ms     cpu 395% (origin 200%, load 234%)   57.1 MiB 
+12:36:28 round 10 nginx       tcp_1k          112007/s  p50 1.10 p99 1.70 ms     cpu 395% (origin 345%, load 308%)   57.0 MiB 
+12:36:42 round 10 nvelox      tcp_1k          111618/s  p50 1.12 p99 1.68 ms     cpu 394% (origin 343%, load 309%)   54.0 MiB 
+12:36:56 round 10 nvelox      http_1k_log      78395/s  p50 1.63 p99 2.38 ms     cpu 394% (origin 273%, load 232%)   54.0 MiB 
+12:37:09 round 10 nginx       http_1k_log      66531/s  p50 1.87 p99 2.92 ms     cpu 396% (origin 239%, load 207%)   57.0 MiB 
+12:37:23 round 10 nginx       h2_m1            48525/s  p50 2.46 p99 4.31 ms     cpu 400% (origin 196%, load 283%)   57.0 MiB 
+12:37:36 round 10 nvelox      h2_m1            75038/s  p50 1.58 p99 2.64 ms     cpu 398% (origin 267%, load 374%)   54.0 MiB 
+12:37:50 round 10 nvelox      h2_m10          129899/s  p50 9.60 p99 15.59 ms    cpu 397% (origin 385%, load 201%)   54.3 MiB 
+12:38:04 round 10 nginx       h2_m10           64676/s  p50 19.40 p99 28.44 ms   cpu 399% (origin 241%, load 214%)   57.7 MiB 
+12:38:17 round 10 nginx       h3_m1            40987/s  p50 3.08 p99 4.60 ms     cpu 400% (origin 176%, load 347%)   58.5 MiB 
+12:38:31 round 10 nvelox      h3_m1            64973/s  p50 1.90 p99 3.54 ms     cpu 398% (origin 246%, load 502%)   60.6 MiB 
+12:38:44 round 10 nvelox      h3_m10          100889/s  p50 12.31 p99 21.73 ms   cpu 397% (origin 331%, load 242%)   56.6 MiB 
+12:38:58 round 10 nginx       h3_m10           60605/s  p50 13.63 p99 138.17 ms  cpu 400% (origin 231%, load 308%)   89.0 MiB 
+12:39:11 round 10 origin      udp_1024        318829/s  p50 0.35 p99 1.36 ms      
+12:39:25 round 10 nginx       udp_1024        145319/s  p50 0.85 p99 1.31 ms     cpu 394% (origin 261%, load 479%)   79.2 MiB 
+12:39:38 round 10 nvelox      udp_1024        168447/s  p50 0.69 p99 1.39 ms     cpu 384% (origin 260%, load 480%)   56.2 MiB 
+12:39:52 round 10 nvelox      udp_64          194334/s  p50 0.60 p99 1.23 ms     cpu 384% (origin 272%, load 496%)   56.2 MiB 
+12:40:06 round 10 nginx       udp_64          151645/s  p50 0.81 p99 1.39 ms     cpu 395% (origin 259%, load 469%)   78.4 MiB 
+12:40:19 round 11 origin      http_1k         125621/s  p50 1.01 p99 1.58 ms      
+12:40:33 round 11 nginx       http_1k          68425/s  p50 1.84 p99 2.79 ms     cpu 396% (origin 244%, load 209%)   78.4 MiB 
+12:40:47 round 11 nvelox      http_1k          80942/s  p50 1.55 p99 2.37 ms     cpu 394% (origin 283%, load 241%)   56.2 MiB 
+12:41:01 round 11 nvelox      http_64k         31507/s  p50 3.94 p99 31.81 ms    cpu 393% (origin 196%, load 216%)   56.2 MiB 
+12:41:14 round 11 nginx       http_64k         19466/s  p50 6.53 p99 21.65 ms    cpu 396% (origin 125%, load 187%)   77.5 MiB 
+12:41:28 round 11 nginx       https_1k         50356/s  p50 2.46 p99 3.68 ms     cpu 395% (origin 195%, load 227%)   71.2 MiB 
+12:41:42 round 11 nvelox      https_1k         69410/s  p50 1.83 p99 2.70 ms     cpu 393% (origin 255%, load 290%)   56.2 MiB 
+12:41:56 round 11 nvelox      tcp_1k          108456/s  p50 1.17 p99 1.69 ms     cpu 395% (origin 338%, load 300%)   56.2 MiB 
+12:42:09 round 11 nginx       tcp_1k          106855/s  p50 1.21 p99 2.05 ms     cpu 396% (origin 343%, load 298%)   57.0 MiB 
+12:42:23 round 11 nginx       http_1k_log      66799/s  p50 1.92 p99 2.53 ms     cpu 396% (origin 235%, load 200%)   57.0 MiB 
+12:42:37 round 11 nvelox      http_1k_log      83263/s  p50 1.51 p99 2.18 ms     cpu 395% (origin 288%, load 242%)   46.0 MiB 
+12:42:50 round 11 nvelox      h2_m1            77280/s  p50 1.51 p99 2.61 ms     cpu 398% (origin 272%, load 375%)   46.1 MiB 
+12:43:04 round 11 nginx       h2_m1            46635/s  p50 2.69 p99 4.13 ms     cpu 399% (origin 188%, load 279%)   57.0 MiB 
+12:43:18 round 11 nginx       h2_m10           64677/s  p50 19.32 p99 26.88 ms   cpu 400% (origin 235%, load 209%)   57.2 MiB 
+12:43:31 round 11 nvelox      h2_m10          131643/s  p50 9.43 p99 15.57 ms    cpu 397% (origin 383%, load 196%)   46.1 MiB 
+12:43:45 round 11 nvelox      h3_m1            61601/s  p50 1.96 p99 4.22 ms     cpu 397% (origin 234%, load 485%)   69.7 MiB 
+12:43:58 round 11 nginx       h3_m1            39552/s  p50 3.27 p99 4.31 ms     cpu 400% (origin 170%, load 337%)   57.8 MiB 
+12:44:12 round 11 nginx       h3_m10           58564/s  p50 14.33 p99 139.51 ms  cpu 399% (origin 221%, load 296%)   87.9 MiB 
+12:44:25 round 11 nvelox      h3_m10          102017/s  p50 12.22 p99 21.07 ms   cpu 398% (origin 329%, load 244%)   58.1 MiB 
+12:44:39 round 11 origin      udp_1024        317306/s  p50 0.35 p99 1.33 ms      
+12:44:52 round 11 nvelox      udp_1024        161200/s  p50 0.73 p99 1.52 ms     cpu 381% (origin 256%, load 477%)   58.1 MiB 
+12:45:06 round 11 nginx       udp_1024        137378/s  p50 0.89 p99 1.55 ms     cpu 395% (origin 258%, load 474%)   66.4 MiB 
+12:45:20 round 11 nginx       udp_64          161853/s  p50 0.78 p99 1.18 ms     cpu 398% (origin 264%, load 490%)   66.4 MiB 
+12:45:33 round 11 nvelox      udp_64          191489/s  p50 0.60 p99 1.24 ms     cpu 382% (origin 259%, load 491%)   58.1 MiB 
+12:45:47 round 12 origin      http_1k         122442/s  p50 0.95 p99 1.72 ms      
+12:46:01 round 12 nvelox      http_1k          77911/s  p50 1.63 p99 3.27 ms     cpu 391% (origin 268%, load 230%)   58.1 MiB 
+12:46:14 round 12 nginx       http_1k          68877/s  p50 1.84 p99 2.64 ms     cpu 396% (origin 240%, load 210%)   66.4 MiB 
+12:46:28 round 12 nginx       http_64k         20018/s  p50 6.36 p99 21.78 ms    cpu 396% (origin 127%, load 194%)   66.2 MiB 
+12:46:42 round 12 nvelox      http_64k         31980/s  p50 3.92 p99 31.76 ms    cpu 393% (origin 198%, load 215%)   54.7 MiB 
+12:46:56 round 12 nvelox      https_1k         71134/s  p50 1.77 p99 2.65 ms     cpu 394% (origin 256%, load 296%)   54.7 MiB 
+12:47:09 round 12 nginx       https_1k         49703/s  p50 2.50 p99 3.74 ms     cpu 395% (origin 192%, load 224%)   56.9 MiB 
+12:47:23 round 12 nginx       tcp_1k          103458/s  p50 1.22 p99 2.00 ms     cpu 396% (origin 331%, load 291%)   56.9 MiB 
+12:47:37 round 12 nvelox      tcp_1k          109354/s  p50 1.14 p99 1.73 ms     cpu 395% (origin 342%, load 300%)   54.7 MiB 
+12:47:51 round 12 nvelox      http_1k_log      79265/s  p50 1.60 p99 2.27 ms     cpu 394% (origin 275%, load 234%)   54.7 MiB 
+12:48:04 round 12 nginx       http_1k_log      66594/s  p50 1.90 p99 2.99 ms     cpu 396% (origin 239%, load 206%)   56.9 MiB 
+12:48:18 round 12 nginx       h2_m1            47693/s  p50 2.56 p99 4.01 ms     cpu 400% (origin 194%, load 282%)   56.9 MiB 
+12:48:32 round 12 nvelox      h2_m1            74772/s  p50 1.58 p99 2.68 ms     cpu 398% (origin 265%, load 367%)   54.7 MiB 
+12:48:45 round 12 nvelox      h2_m10          129530/s  p50 9.58 p99 15.72 ms    cpu 398% (origin 380%, load 200%)   54.2 MiB 
+12:48:59 round 12 nginx       h2_m10           64094/s  p50 19.95 p99 26.86 ms   cpu 400% (origin 238%, load 210%)   56.6 MiB 
+12:49:12 round 12 nginx       h3_m1            40025/s  p50 3.04 p99 5.12 ms     cpu 399% (origin 171%, load 342%)   57.6 MiB 
+12:49:26 round 12 nvelox      h3_m1            62924/s  p50 1.96 p99 3.65 ms     cpu 397% (origin 235%, load 478%)   61.0 MiB 
+12:49:39 round 12 nvelox      h3_m10          100062/s  p50 12.47 p99 22.15 ms   cpu 397% (origin 318%, load 239%)   59.8 MiB 
+12:49:53 round 12 nginx       h3_m10           59824/s  p50 13.80 p99 135.56 ms  cpu 400% (origin 227%, load 292%)   88.2 MiB 
+12:50:06 round 12 origin      udp_1024        317562/s  p50 0.36 p99 1.19 ms      
+12:50:20 round 12 nginx       udp_1024        135725/s  p50 0.86 p99 1.44 ms     cpu 382% (origin 245%, load 464%)   72.9 MiB 
+12:50:34 round 12 nvelox      udp_1024        168689/s  p50 0.67 p99 1.56 ms     cpu 385% (origin 265%, load 482%)   57.9 MiB 
+12:50:47 round 12 nvelox      udp_64          191072/s  p50 0.60 p99 1.21 ms     cpu 383% (origin 263%, load 491%)   57.9 MiB 
+12:51:01 round 12 nginx       udp_64          157744/s  p50 0.79 p99 1.24 ms     cpu 398% (origin 264%, load 484%)   70.3 MiB 
+12:51:08 large objects: 3 rounds, 12s measured, 3s warm-up, the proxies freshly started
+12:51:24 round 1  origin         down 1m   x64   12.33 GB/s   
+12:51:39 round 1  nginx          down 1m   x64    1.67 GB/s  cpu 400% 2.39 s/GB   39.4 MiB, sockets 42 MiB 
+12:51:55 round 1  nginx-tuned    down 1m   x64    2.81 GB/s  cpu 399% 1.42 s/GB   40.9 MiB, sockets 39 MiB 
+12:52:11 round 1  haproxy        down 1m   x64    2.64 GB/s  cpu 400% 1.51 s/GB   20.2 MiB, sockets 20 MiB 
+12:52:26 round 1  envoy          down 1m   x64    2.67 GB/s  cpu 400% 1.50 s/GB   58.6 MiB, sockets 13 MiB 
+12:52:42 round 1  traefik        down 1m   x64    2.85 GB/s  cpu 399% 1.40 s/GB   43.0 MiB, sockets 47 MiB 
+12:52:57 round 1  caddy          down 1m   x64    2.55 GB/s  cpu 397% 1.56 s/GB   24.7 MiB, sockets 46 MiB 
+12:53:13 round 1  nvelox-prev    down 1m   x64    2.47 GB/s  cpu 394% 1.60 s/GB   13.8 MiB, sockets 43 MiB 
+12:53:28 round 1  nvelox         down 1m   x64    3.62 GB/s  cpu 397% 1.09 s/GB    4.7 MiB, sockets 38 MiB 
+12:53:44 round 1  origin         down 16m  x16   17.09 GB/s   
+12:53:59 round 1  nginx          down 16m  x16    1.64 GB/s  cpu 400% 2.44 s/GB   37.8 MiB, sockets 191 MiB 
+12:54:15 round 1  nginx-tuned    down 16m  x16    3.74 GB/s  cpu 399% 1.07 s/GB   51.7 MiB, sockets 75 MiB 
+12:54:31 round 1  haproxy        down 16m  x16    2.97 GB/s  cpu 400% 1.34 s/GB   20.2 MiB, sockets 34 MiB 
+12:54:46 round 1  envoy          down 16m  x16    3.26 GB/s  cpu 400% 1.23 s/GB   58.7 MiB, sockets 88 MiB 
+12:55:02 round 1  traefik        down 16m  x16    2.97 GB/s  cpu 393% 1.32 s/GB   43.0 MiB, sockets 178 MiB 
+12:55:17 round 1  caddy          down 16m  x16    2.91 GB/s  cpu 389% 1.34 s/GB   24.0 MiB, sockets 66 MiB 
+12:55:33 round 1  nvelox-prev    down 16m  x16    2.83 GB/s  cpu 390% 1.38 s/GB   13.4 MiB, sockets 42 MiB 
+12:55:48 round 1  nvelox         down 16m  x16    3.66 GB/s  cpu 397% 1.08 s/GB    4.9 MiB, sockets 55 MiB 
+12:56:04 round 1  origin         down 1g   x4    11.08 GB/s   
+12:56:22 round 1  nginx          down 1g   x4     1.65 GB/s  cpu 400% 2.42 s/GB   37.8 MiB, sockets 24 MiB 
+12:56:38 round 1  nginx-tuned    down 1g   x4     3.53 GB/s  cpu 300% 0.85 s/GB   41.6 MiB, sockets 25 MiB 
+12:56:55 round 1  haproxy        down 1g   x4     2.81 GB/s  cpu 399% 1.42 s/GB   20.2 MiB, sockets 2 MiB 
+12:57:11 round 1  envoy          down 1g   x4     2.20 GB/s  cpu 200% 0.91 s/GB   58.7 MiB, sockets 22 MiB 
+12:57:28 round 1  traefik        down 1g   x4     2.95 GB/s  cpu 373% 1.26 s/GB   29.5 MiB, sockets 9 MiB 
+12:57:45 round 1  caddy          down 1g   x4     2.96 GB/s  cpu 373% 1.26 s/GB   19.7 MiB, sockets 19 MiB 
+12:58:01 round 1  nvelox-prev    down 1g   x4     2.79 GB/s  cpu 369% 1.32 s/GB    9.7 MiB, sockets 7 MiB 
+12:58:18 round 1  nvelox         down 1g   x4     3.83 GB/s  cpu 396% 1.04 s/GB    5.0 MiB, sockets 11 MiB 
+12:58:33 round 1  sink           up   16m  x16    8.43 GB/s   
+12:58:49 round 1  nginx          up   16m  x16    1.60 GB/s  cpu 374% 2.34 s/GB   37.8 MiB, sockets 45 MiB 
+12:59:04 round 1  nginx-streamed up   16m  x16    1.80 GB/s  cpu 399% 2.22 s/GB   37.8 MiB, sockets 41 MiB 
+12:59:20 round 1  haproxy        up   16m  x16    2.38 GB/s  cpu 400% 1.68 s/GB   20.2 MiB, sockets 37 MiB 
+12:59:35 round 1  envoy          up   16m  x16    2.91 GB/s  cpu 400% 1.37 s/GB   58.7 MiB, sockets 78 MiB 
+12:59:51 round 1  traefik        up   16m  x16    3.12 GB/s  cpu 393% 1.26 s/GB   32.1 MiB, sockets 43 MiB 
+13:00:07 round 1  caddy          up   16m  x16    2.77 GB/s  cpu 390% 1.41 s/GB   21.1 MiB, sockets 48 MiB 
+13:00:22 round 1  nvelox-prev    up   16m  x16    2.96 GB/s  cpu 386% 1.31 s/GB   10.6 MiB, sockets 59 MiB 
+13:00:38 round 1  nvelox         up   16m  x16    3.54 GB/s  cpu 397% 1.12 s/GB    5.5 MiB, sockets 64 MiB 
+13:00:54 round 1  sink           up   1g   x2     2.92 GB/s   
+13:01:10 round 1  nginx          up   1g   x2     0.64 GB/s  cpu 200% 3.11 s/GB   37.8 MiB, sockets 8 MiB 
+13:01:28 round 1  nginx-streamed up   1g   x2     0.93 GB/s  cpu 199% 2.15 s/GB   37.8 MiB, sockets 2 MiB 
+13:01:45 round 1  haproxy        up   1g   x2     1.10 GB/s  cpu 199% 1.81 s/GB   20.2 MiB, sockets 2 MiB 
+13:02:01 round 1  envoy          up   1g   x2     2.23 GB/s  cpu 200% 0.90 s/GB   58.7 MiB, sockets 12 MiB 
+13:02:17 round 1  traefik        up   1g   x2     1.81 GB/s  cpu 211% 1.16 s/GB   32.1 MiB, sockets 4 MiB 
+13:02:34 round 1  caddy          up   1g   x2     1.75 GB/s  cpu 211% 1.21 s/GB   15.1 MiB, sockets 5 MiB 
+13:02:50 round 1  nvelox-prev    up   1g   x2     1.76 GB/s  cpu 211% 1.20 s/GB   10.6 MiB, sockets 4 MiB 
+13:03:06 round 1  nvelox         up   1g   x2     2.09 GB/s  cpu 194% 0.93 s/GB    5.5 MiB, sockets 6 MiB 
+13:03:22 round 2  origin         down 1m   x64   12.27 GB/s   
+13:03:37 round 2  nginx-tuned    down 1m   x64    2.66 GB/s  cpu 399% 1.50 s/GB   42.1 MiB, sockets 40 MiB 
+13:03:53 round 2  haproxy        down 1m   x64    2.71 GB/s  cpu 400% 1.48 s/GB   20.3 MiB, sockets 25 MiB 
+13:04:08 round 2  envoy          down 1m   x64    2.61 GB/s  cpu 400% 1.53 s/GB   63.0 MiB, sockets 14 MiB 
+13:04:24 round 2  traefik        down 1m   x64    2.81 GB/s  cpu 399% 1.42 s/GB   44.4 MiB, sockets 519 MiB 
+13:04:39 round 2  caddy          down 1m   x64    2.54 GB/s  cpu 396% 1.56 s/GB   25.4 MiB, sockets 43 MiB 
+13:04:55 round 2  nvelox-prev    down 1m   x64    2.51 GB/s  cpu 394% 1.57 s/GB   13.5 MiB, sockets 43 MiB 
+13:05:11 round 2  nvelox         down 1m   x64    3.53 GB/s  cpu 395% 1.12 s/GB    5.6 MiB, sockets 35 MiB 
+13:05:26 round 2  nginx          down 1m   x64    1.61 GB/s  cpu 400% 2.48 s/GB   37.8 MiB, sockets 42 MiB 
+13:05:42 round 2  origin         down 16m  x16   16.97 GB/s   
+13:05:57 round 2  nginx-tuned    down 16m  x16    3.75 GB/s  cpu 399% 1.06 s/GB   51.7 MiB, sockets 68 MiB 
+13:06:13 round 2  haproxy        down 16m  x16    2.97 GB/s  cpu 400% 1.34 s/GB   20.3 MiB, sockets 36 MiB 
+13:06:28 round 2  envoy          down 16m  x16    3.17 GB/s  cpu 400% 1.26 s/GB   63.0 MiB, sockets 78 MiB 
+13:06:44 round 2  traefik        down 16m  x16    2.91 GB/s  cpu 394% 1.36 s/GB   44.4 MiB, sockets 41 MiB 
+13:06:59 round 2  caddy          down 16m  x16    2.88 GB/s  cpu 392% 1.36 s/GB   23.7 MiB, sockets 61 MiB 
+13:07:15 round 2  nvelox-prev    down 16m  x16    2.88 GB/s  cpu 393% 1.36 s/GB   13.4 MiB, sockets 44 MiB 
+13:07:30 round 2  nvelox         down 16m  x16    3.63 GB/s  cpu 398% 1.10 s/GB    5.6 MiB, sockets 61 MiB 
+13:07:46 round 2  nginx          down 16m  x16    1.67 GB/s  cpu 400% 2.39 s/GB   38.0 MiB, sockets 84 MiB 
+13:08:02 round 2  origin         down 1g   x4    13.12 GB/s   
+13:08:18 round 2  nginx-tuned    down 1g   x4     3.50 GB/s  cpu 300% 0.86 s/GB   41.2 MiB, sockets 25 MiB 
+13:08:35 round 2  haproxy        down 1g   x4     2.91 GB/s  cpu 399% 1.37 s/GB   20.3 MiB, sockets 4 MiB 
+13:08:52 round 2  envoy          down 1g   x4     3.08 GB/s  cpu 300% 0.97 s/GB   63.0 MiB, sockets 25 MiB 
+13:09:08 round 2  traefik        down 1g   x4     2.96 GB/s  cpu 379% 1.28 s/GB   28.9 MiB, sockets 12 MiB 
+13:09:24 round 2  caddy          down 1g   x4     2.99 GB/s  cpu 380% 1.27 s/GB   20.9 MiB, sockets 18 MiB 
+13:09:41 round 2  nvelox-prev    down 1g   x4     2.74 GB/s  cpu 360% 1.31 s/GB    9.9 MiB, sockets 7 MiB 
+13:09:57 round 2  nvelox         down 1g   x4     3.78 GB/s  cpu 397% 1.05 s/GB    5.6 MiB, sockets 11 MiB 
+13:10:17 round 2  nginx          down 1g   x4     0.90 GB/s  cpu 200% 2.23 s/GB   37.8 MiB, sockets 22 MiB 
+13:10:33 round 2  sink           up   16m  x16    8.17 GB/s   
+13:10:48 round 2  nginx-streamed up   16m  x16    1.82 GB/s  cpu 398% 2.19 s/GB   37.8 MiB, sockets 35 MiB 
+13:11:04 round 2  haproxy        up   16m  x16    2.30 GB/s  cpu 399% 1.74 s/GB   20.3 MiB, sockets 32 MiB 
+13:11:19 round 2  envoy          up   16m  x16    2.94 GB/s  cpu 400% 1.36 s/GB   63.0 MiB, sockets 75 MiB 
+13:11:35 round 2  traefik        up   16m  x16    3.11 GB/s  cpu 394% 1.27 s/GB   30.5 MiB, sockets 55 MiB 
+13:11:50 round 2  caddy          up   16m  x16    2.99 GB/s  cpu 389% 1.30 s/GB   20.9 MiB, sockets 45 MiB 
+13:12:06 round 2  nvelox-prev    up   16m  x16    2.88 GB/s  cpu 387% 1.34 s/GB   10.7 MiB, sockets 49 MiB 
+13:12:22 round 2  nvelox         up   16m  x16    3.52 GB/s  cpu 397% 1.13 s/GB    5.6 MiB, sockets 64 MiB 
+13:12:37 round 2  nginx          up   16m  x16    1.29 GB/s  cpu 399% 3.09 s/GB   37.8 MiB, sockets 42 MiB 
+13:12:53 round 2  sink           up   1g   x2     2.81 GB/s   
+13:13:11 round 2  nginx-streamed up   1g   x2     0.44 GB/s  cpu 100% 2.25 s/GB   37.8 MiB, sockets 4 MiB 
+13:13:28 round 2  haproxy        up   1g   x2     1.15 GB/s  cpu 200% 1.74 s/GB   20.3 MiB, sockets 3 MiB 
+13:13:44 round 2  envoy          up   1g   x2     2.18 GB/s  cpu 200% 0.92 s/GB   63.0 MiB, sockets 11 MiB 
+13:14:01 round 2  traefik        up   1g   x2     1.72 GB/s  cpu 212% 1.23 s/GB   30.5 MiB, sockets 4 MiB 
+13:14:16 round 2  caddy          up   1g   x2     1.72 GB/s  cpu 212% 1.23 s/GB   20.9 MiB, sockets 5 MiB 
+13:14:33 round 2  nvelox-prev    up   1g   x2     1.72 GB/s  cpu 211% 1.22 s/GB   10.7 MiB, sockets 5 MiB 
+13:14:49 round 2  nvelox         up   1g   x2     2.08 GB/s  cpu 192% 0.92 s/GB    5.7 MiB, sockets 8 MiB 
+13:15:10 round 2  nginx          up   1g   x2     0.33 GB/s  cpu 100% 3.06 s/GB   37.8 MiB, sockets 4 MiB 
+13:15:26 round 3  origin         down 1m   x64   12.15 GB/s   
+13:15:41 round 3  haproxy        down 1m   x64    2.70 GB/s  cpu 399% 1.48 s/GB   20.3 MiB, sockets 28 MiB 
+13:15:57 round 3  envoy          down 1m   x64    2.64 GB/s  cpu 400% 1.52 s/GB   75.1 MiB, sockets 15 MiB 
+13:16:12 round 3  traefik        down 1m   x64    2.78 GB/s  cpu 399% 1.43 s/GB   45.3 MiB, sockets 44 MiB 
+13:16:28 round 3  caddy          down 1m   x64    2.53 GB/s  cpu 396% 1.56 s/GB   25.3 MiB, sockets 42 MiB 
+13:16:43 round 3  nvelox-prev    down 1m   x64    2.50 GB/s  cpu 391% 1.56 s/GB   13.8 MiB, sockets 43 MiB 
+13:16:59 round 3  nvelox         down 1m   x64    3.60 GB/s  cpu 397% 1.10 s/GB    5.7 MiB, sockets 36 MiB 
+13:17:15 round 3  nginx          down 1m   x64    1.64 GB/s  cpu 399% 2.43 s/GB   38.6 MiB, sockets 39 MiB 
+13:17:30 round 3  nginx-tuned    down 1m   x64    2.58 GB/s  cpu 398% 1.55 s/GB   41.0 MiB, sockets 39 MiB 
+13:17:46 round 3  origin         down 16m  x16   16.49 GB/s   
+13:18:01 round 3  haproxy        down 16m  x16    2.87 GB/s  cpu 400% 1.39 s/GB   20.3 MiB, sockets 37 MiB 
+13:18:17 round 3  envoy          down 16m  x16    3.07 GB/s  cpu 400% 1.30 s/GB   75.1 MiB, sockets 88 MiB 
+13:18:32 round 3  traefik        down 16m  x16    2.88 GB/s  cpu 393% 1.37 s/GB   45.3 MiB, sockets 43 MiB 
+13:18:48 round 3  caddy          down 16m  x16    2.79 GB/s  cpu 389% 1.40 s/GB   24.2 MiB, sockets 67 MiB 
+13:19:04 round 3  nvelox-prev    down 16m  x16    2.78 GB/s  cpu 388% 1.40 s/GB   13.3 MiB, sockets 37 MiB 
+13:19:19 round 3  nvelox         down 16m  x16    3.58 GB/s  cpu 397% 1.11 s/GB    5.7 MiB, sockets 57 MiB 
+13:19:35 round 3  nginx          down 16m  x16    1.65 GB/s  cpu 400% 2.42 s/GB   37.6 MiB, sockets 85 MiB 
+13:19:50 round 3  nginx-tuned    down 16m  x16    3.66 GB/s  cpu 398% 1.09 s/GB   51.7 MiB, sockets 70 MiB 
+13:20:06 round 3  origin         down 1g   x4    11.33 GB/s   
+13:20:23 round 3  haproxy        down 1g   x4     2.88 GB/s  cpu 399% 1.39 s/GB   20.3 MiB, sockets 2 MiB 
+13:20:38 round 3  envoy          down 1g   x4     3.06 GB/s  cpu 300% 0.98 s/GB   75.1 MiB, sockets 24 MiB 
+13:20:55 round 3  traefik        down 1g   x4     2.99 GB/s  cpu 386% 1.29 s/GB   29.4 MiB, sockets 9 MiB 
+13:21:10 round 3  caddy          down 1g   x4     2.77 GB/s  cpu 360% 1.30 s/GB   21.4 MiB, sockets 21 MiB 
+13:21:27 round 3  nvelox-prev    down 1g   x4     2.65 GB/s  cpu 349% 1.32 s/GB    7.3 MiB, sockets 10 MiB 
+13:21:44 round 3  nvelox         down 1g   x4     3.77 GB/s  cpu 397% 1.05 s/GB    5.7 MiB, sockets 12 MiB 
+13:22:01 round 3  nginx          down 1g   x4     1.32 GB/s  cpu 300% 2.27 s/GB   37.5 MiB, sockets 23 MiB 
+13:22:17 round 3  nginx-tuned    down 1g   x4     3.42 GB/s  cpu 300% 0.88 s/GB   41.2 MiB, sockets 24 MiB 
+13:22:33 round 3  sink           up   16m  x16    8.17 GB/s   
+13:22:48 round 3  haproxy        up   16m  x16    2.33 GB/s  cpu 400% 1.72 s/GB   20.3 MiB, sockets 38 MiB 
+13:23:04 round 3  envoy          up   16m  x16    2.70 GB/s  cpu 400% 1.48 s/GB   75.1 MiB, sockets 72 MiB 
+13:23:19 round 3  traefik        up   16m  x16    3.06 GB/s  cpu 391% 1.28 s/GB   32.2 MiB, sockets 53 MiB 
+13:23:35 round 3  caddy          up   16m  x16    2.99 GB/s  cpu 389% 1.30 s/GB   21.5 MiB, sockets 57 MiB 
+13:23:50 round 3  nvelox-prev    up   16m  x16    3.01 GB/s  cpu 389% 1.30 s/GB   10.8 MiB, sockets 58 MiB 
+13:24:06 round 3  nvelox         up   16m  x16    3.46 GB/s  cpu 398% 1.15 s/GB    5.8 MiB, sockets 65 MiB 
+13:24:22 round 3  nginx          up   16m  x16    1.59 GB/s  cpu 399% 2.51 s/GB   37.5 MiB, sockets 44 MiB 
+13:24:37 round 3  nginx-streamed up   16m  x16    1.78 GB/s  cpu 398% 2.24 s/GB   37.5 MiB, sockets 41 MiB 
+13:24:53 round 3  sink           up   1g   x2     2.76 GB/s   
+13:25:10 round 3  haproxy        up   1g   x2     1.16 GB/s  cpu 200% 1.72 s/GB   20.3 MiB, sockets 4 MiB 
+13:25:26 round 3  envoy          up   1g   x2     2.24 GB/s  cpu 200% 0.89 s/GB   75.1 MiB, sockets 13 MiB 
+13:25:42 round 3  traefik        up   1g   x2     1.82 GB/s  cpu 211% 1.16 s/GB   32.2 MiB, sockets 4 MiB 
+13:25:59 round 3  caddy          up   1g   x2     1.75 GB/s  cpu 211% 1.20 s/GB   21.5 MiB, sockets 5 MiB 
+13:26:16 round 3  nvelox-prev    up   1g   x2     1.77 GB/s  cpu 211% 1.19 s/GB   10.5 MiB, sockets 5 MiB 
+13:26:31 round 3  nvelox         up   1g   x2     2.11 GB/s  cpu 196% 0.93 s/GB    5.8 MiB, sockets 9 MiB 
+13:26:51 round 3  nginx          up   1g   x2     0.31 GB/s  cpu 100% 3.19 s/GB   37.5 MiB, sockets 3 MiB 
+13:27:08 round 3  nginx-streamed up   1g   x2     0.94 GB/s  cpu 200% 2.13 s/GB   37.5 MiB, sockets 3 MiB 
+13:27:08 slow download: 1 GiB at 20 MiB/s through every proxy, about a minute each
+13:28:01 slow download through nvelox: {"proxy": "nvelox", "summary": true, "cpu_s": 1.336008, "ms": 51932, "client": "1073741824 51.174841"}
+13:28:55 slow download through nginx: {"proxy": "nginx", "summary": true, "cpu_s": 4.187526, "ms": 52219, "client": "1073741824 51.171182"}
+13:29:49 slow download through nginx-tuned: {"proxy": "nginx-tuned", "summary": true, "cpu_s": 3.005905, "ms": 52247, "client": "1073741824 51.170122"}
+13:30:42 slow download through haproxy: {"proxy": "haproxy", "summary": true, "cpu_s": 1.013085, "ms": 51954, "client": "1073741824 51.172376"}
+13:31:36 slow download through envoy: {"proxy": "envoy", "summary": true, "cpu_s": 0.990941, "ms": 51923, "client": "1073741824 51.172913"}
+13:32:30 slow download through traefik: {"proxy": "traefik", "summary": true, "cpu_s": 1.152629, "ms": 51932, "client": "1073741824 51.173007"}
+13:33:23 slow download through caddy: {"proxy": "caddy", "summary": true, "cpu_s": 1.003651, "ms": 51947, "client": "1073741824 51.170819"}
+13:34:17 slow download through nvelox-prev: {"proxy": "nvelox-prev", "summary": true, "cpu_s": 0.986302, "ms": 51943, "client": "1073741824 51.179358"}
+13:34:17 done: bench.sh report /home/ubuntu/bench/results/v2.0.0-rc.7

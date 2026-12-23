@@ -13,30 +13,30 @@ WebSocket and the site features that need Go's `net/http` (response cache, compr
 
 ## Benchmark
 
-nvelox 2.0.0-rc.3 against nginx 1.31.8, HAProxy 3.4.7, Envoy 1.40.2, Traefik 3.7.18, Caddy 2.11.9 and nvelox 1.3.0 as reverse proxies in front of the same origin, each on the same 4 CPU cores, one proxy under load at a time. Measured on 2026-11-18 with the kit in [`bench/`](../bench/); every table and chart below is made from the raw results in [`bench/results/v2.0.0-rc.3/`](../bench/results/v2.0.0-rc.3/), which also holds the full report of the run.
+nvelox 2.0.0-rc.7 against nginx 1.31.8, HAProxy 3.4.7, Envoy 1.40.2, Traefik 3.7.18, Caddy 2.11.9 and nvelox 1.3.0 as reverse proxies in front of the same origin, each on the same 4 CPU cores, one proxy under load at a time. Measured on 2026-12-23 with the kit in [`bench/`](../bench/); every table and chart below is made from the raw results in [`bench/results/v2.0.0-rc.7/`](../bench/results/v2.0.0-rc.7/), which also holds the full report of the run.
 
 ### Summary
 
-- **Requests against nginx:** nvelox was the faster of the two in all 11 tests and in 130 of the 132 rounds. The margin is 1.05x to 1.85x: HTTP/1.1 1.12x with 1 KiB responses and 1.69x with 64 KiB, HTTPS 1.32x, TCP 1.05x, HTTP/2 1.39x and 1.85x, HTTP/3 1.35x and 1.53x, UDP 1.12x and 1.11x.
+- **Requests against nginx:** nvelox was the faster of the two in all 11 tests and in 127 of the 132 rounds (12 of 12 in 10 tests; level at 7 of 12 in TCP relay). The margin is 1.01x to 1.98x: HTTP/1.1 1.12x with 1 KiB responses (1.17x with access log written) and 1.61x with 64 KiB, HTTPS 1.35x, TCP 1.01x, HTTP/2 1.55x and 1.98x, HTTP/3 1.58x and 1.66x, UDP 1.20x and 1.21x.
 - **Requests against every proxy:** of the 7 proxies measured, nvelox served the most requests in all 11 tests.
-- **Latency at full load:** nvelox's median latency was lower than nginx's in all 11 tests, its 99th percentile in 8 of them.
-- **CPU:** nvelox used 5% to 46% less CPU per request than nginx, and the least of all proxies in all 11 tests.
-- **Memory:** nvelox used 4 MiB when idle (nginx: 37 MiB) and at most 64 MiB under load (nginx: 95 MiB); the other proxies between 73 and 374 MiB under load.
-- **Large objects through nvelox:** downloads of 1 MiB 7.91 GB/s (next: HAProxy 3.4.7, 5.52); 16 MiB 6.17 GB/s (next: nginx tuned for large files, 5.69); 1 GiB 5.70 GB/s (faster: nginx tuned for large files, 6.38); uploads of 16 MiB 6.73 GB/s (next: Traefik 3.7.18, 5.41); 1 GiB 3.53 GB/s (next: Envoy 1.40.2, 3.35). In parentheses, the fastest other proxy or nginx setup.
-- **A slow client:** while one client read a 1 GiB file at 20 MiB/s, nvelox let the origin get at most 6 MiB ahead of it and used 3.7 MiB of memory; nginx with its defaults held 981 MiB.
+- **Latency at full load:** nvelox's median latency was lower than nginx's in all 11 tests, its 99th percentile in 9 of them.
+- **CPU:** nvelox used 1.6% to 49.7% less CPU per request than nginx, and the least of all proxies in all 11 tests.
+- **Memory:** nvelox used 4.8 MiB when idle (nginx: 37.3 MiB) and 28 to 57 MiB under load (nginx: 56 to 89 MiB); the other proxies peaked between 71 and 395 MiB under load.
+- **Large objects through nvelox:** downloads of 1 MiB 3.60 GB/s (next: Traefik 3.7.18, 2.81); 16 MiB 3.63 GB/s (faster: nginx tuned for large files, 3.74); 1 GiB 3.78 GB/s (next: nginx tuned for large files, 3.50); uploads of 16 MiB 3.52 GB/s (next: Traefik 3.7.18, 3.11); 1 GiB 2.09 GB/s (faster: Envoy 1.40.2, 2.23). In parentheses, the fastest other proxy or nginx setup.
+- **A slow client:** while one client read a 1 GiB file at 20 MiB/s, nvelox let the origin get at most 7 MiB ahead of it and used 4.3 MiB of memory; nginx with its defaults held 980 MiB.
 
 ### Setting
 
 | Setting | Value |
 |---|---|
-| Machine | 20 vCPU VM, Intel Xeon Gold 6242R 3.1 GHz (VMware), 15.6 GiB RAM, Linux 6.8 |
+| Machine | 20 vCPU VM, AMD EPYC 7401P 24-Core Processor (KVM), 11.7 GiB RAM, Linux 6.8 |
 | Proxy | 4 vCPUs (cpuset). nginx `worker_processes`, HAProxy `nbthread` and Envoy `--concurrency` are set to that; the Go proxies take the count from the CPUs they may run on |
 | Origin | nginx 1.31.8 on 4 other vCPUs, serving static files: 1 KiB and 64 KiB, and 1 MiB, 16 MiB and 1 GiB held in memory for the large-object tests. For UDP, an echo server; for uploads, a sink that reads every body to its end |
 | Load | On the remaining 8 vCPUs, 8 threads. wrk with 128 keep-alive connections for HTTP/1.1, HTTPS and TCP; h2load (nghttp2 with ngtcp2) with 128 connections for HTTP/2 and HTTP/3; for UDP, 128 flows that each keep one datagram in flight; for large objects, a Go client with 2 to 64 connections |
 | Runs | 3 s warm-up, then 10 s measured. 12 rounds of nvelox and nginx, measured back to back; the other proxies in the first 5 rounds. Large objects: 12 s measured, 3 rounds, every proxy in each. The tables show medians |
 | Packaging | Every process in its own Docker container with host networking, everything over 127.0.0.1. nvelox is the release's static binary in `ubuntu:24.04`, running as an unprivileged user |
 | TLS | TLS 1.3 with AES-128-GCM and an ECDSA P-256 certificate, for every proxy |
-| Versions | nvelox 2.0.0-rc.3, nginx 1.31.8, HAProxy 3.4.7, Envoy 1.40.2, Traefik 3.7.18, Caddy 2.11.9, nvelox 1.3.0 |
+| Versions | nvelox 2.0.0-rc.7, nginx 1.31.8, HAProxy 3.4.7, Envoy 1.40.2, Traefik 3.7.18, Caddy 2.11.9, nvelox 1.3.0 |
 
 The tests:
 
@@ -51,129 +51,129 @@ The tests:
 Every proxy keeps a keep-alive pool to the origin and speaks HTTP/1.1 to it. Each runs its stable release from its official image with what a careful operator would set for this job; [`bench/README.md`](../bench/README.md#the-proxies-configuration) lists what differs from each proxy's defaults, and [`bench/conf/`](../bench/conf/) has the files.
 
 <!-- bench:begin -->
-<!-- made by bench/report.py from ../bench/results/v2.0.0-rc.3: do not edit by hand -->
+<!-- made by bench/report.py from ../bench/results/v2.0.0-rc.7: do not edit by hand -->
 
-### nvelox 2.0.0-rc.3 against nginx 1.31.8
+### nvelox 2.0.0-rc.7 against nginx 1.31.8
 
-Both are measured back to back in each of the 12 rounds, so every round gives one ratio. *Ratio* is the median of those ratios; *faster in* counts the rounds in which nvelox was the faster of the two. nvelox was the faster in 130 of the 132 paired measurements.
+Both are measured back to back in each of the 12 rounds, so every round gives one ratio. *Ratio* is the median of those ratios; *faster in* counts the rounds in which nvelox was the faster of the two. nvelox was the faster in 127 of the 132 paired measurements. Level, with the rounds split between the two: TCP relay.
 
-| Test | nvelox 2.0.0-rc.3 | nginx 1.31.8 | Ratio | Faster in | 99th percentile, ms | CPU per request, µs |
+| Test | nvelox 2.0.0-rc.7 | nginx 1.31.8 | Ratio | Faster in | 99th percentile, ms | CPU per request, µs |
 |---|---:|---:|---:|---:|---:|---:|
-| HTTP, 1 KiB | 152,541 | 137,351 | 1.12× | 12 of 12 | 1.26 vs 1.48 | 26.0 vs 28.9 |
-| HTTP, 64 KiB | 64,618 | 37,977 | 1.69× | 12 of 12 | 38.20 vs 36.39 | 61.4 vs 104.6 |
-| HTTPS, 1 KiB | 136,272 | 105,101 | 1.32× | 12 of 12 | 1.45 vs 1.98 | 29.0 vs 37.7 |
-| TCP relay, 1 KiB | 195,829 | 187,289 | 1.05× | 10 of 12 | 1.08 vs 1.10 | 20.2 vs 21.2 |
-| HTTP, 1 KiB, access log written | 152,337 | 131,836 | 1.15× | 12 of 12 | 1.28 vs 1.55 | 26.0 vs 30.1 |
-| HTTP/2, one request at a time | 137,823 | 99,955 | 1.39× | 12 of 12 | 1.52 vs 2.15 | 28.9 vs 40.0 |
-| HTTP/2, ten requests at a time | 220,503 | 119,960 | 1.85× | 12 of 12 | 9.43 vs 16.20 | 18.1 vs 33.3 |
-| HTTP/3, one request at a time | 117,297 | 87,243 | 1.35× | 12 of 12 | 2.04 vs 2.50 | 33.9 vs 45.7 |
-| HTTP/3, ten requests at a time | 180,615 | 116,114 | 1.53× | 12 of 12 | 12.90 vs 61.42 | 22.1 vs 34.4 |
-| UDP, 1,024-byte datagrams | 280,727 | 260,011 | 1.12× | 12 of 12 | 3.57 vs 2.08 | 12.3 vs 14.5 |
-| UDP, 64-byte datagrams | 308,865 | 282,793 | 1.11× | 12 of 12 | 3.51 vs 2.36 | 11.0 vs 13.2 |
+| HTTP, 1 KiB | 78,623 | 70,291 | 1.12× | 12 of 12 | 2.52 vs 2.66 | 49.9 vs 56.3 |
+| HTTP, 64 KiB | 31,678 | 19,634 | 1.61× | 12 of 12 | 32.16 vs 20.86 | 123.8 vs 201.6 |
+| HTTPS, 1 KiB | 69,196 | 50,988 | 1.35× | 12 of 12 | 2.86 vs 3.73 | 56.7 vs 77.6 |
+| TCP relay, 1 KiB | 109,613 | 108,864 | 1.01× | 7 of 12 | 1.81 vs 1.88 | 35.9 vs 36.3 |
+| HTTP, 1 KiB, access log written | 78,113 | 66,752 | 1.17× | 12 of 12 | 2.58 vs 2.82 | 50.3 vs 59.3 |
+| HTTP/2, one request at a time | 74,631 | 47,693 | 1.55× | 12 of 12 | 2.76 vs 4.06 | 53.3 vs 83.8 |
+| HTTP/2, ten requests at a time | 129,116 | 64,677 | 1.98× | 12 of 12 | 16.17 vs 28.61 | 30.7 vs 61.8 |
+| HTTP/3, one request at a time | 63,227 | 40,006 | 1.58× | 12 of 12 | 3.77 vs 4.64 | 62.7 vs 99.9 |
+| HTTP/3, ten requests at a time | 100,866 | 60,586 | 1.66× | 12 of 12 | 22.49 vs 135.44 | 39.2 vs 65.9 |
+| UDP, 1,024-byte datagrams | 168,204 | 139,304 | 1.20× | 12 of 12 | 1.47 vs 1.43 | 22.9 vs 28.2 |
+| UDP, 64-byte datagrams | 192,505 | 158,008 | 1.21× | 12 of 12 | 1.24 vs 1.32 | 19.9 vs 25.0 |
 
 Rates are requests per second (UDP: replies per second), latency and CPU are nvelox vs nginx; all are medians of the rounds.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/ratio-dark.svg"><img alt="nvelox against nginx: the ratio of every round, per test" src="../bench/results/v2.0.0-rc.3/charts/ratio.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/ratio-dark.svg"><img alt="nvelox against nginx: the ratio of every round, per test" src="../bench/results/v2.0.0-rc.7/charts/ratio.svg"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/latency-dark.svg"><img alt="99th percentile latency of nvelox and nginx per test" src="../bench/results/v2.0.0-rc.3/charts/latency.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/latency-dark.svg"><img alt="99th percentile latency of nvelox and nginx per test" src="../bench/results/v2.0.0-rc.7/charts/latency.svg"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/cpu-dark.svg"><img alt="CPU time per request of nvelox and nginx per test" src="../bench/results/v2.0.0-rc.3/charts/cpu.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/cpu-dark.svg"><img alt="CPU time per request of nvelox and nginx per test" src="../bench/results/v2.0.0-rc.7/charts/cpu.svg"></picture>
 
 ### All proxies
 
 Medians of the 5 rounds in which every proxy was measured (the first rounds of the same run). The best of each column is bold.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/lead-dark.svg"><img alt="nvelox and the fastest other proxy, per test" src="../bench/results/v2.0.0-rc.3/charts/lead.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/lead-dark.svg"><img alt="nvelox and the fastest other proxy, per test" src="../bench/results/v2.0.0-rc.7/charts/lead.svg"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/requests-dark.svg"><img alt="Requests per second of every proxy, per test" src="../bench/results/v2.0.0-rc.3/charts/requests.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/requests-dark.svg"><img alt="Requests per second of every proxy, per test" src="../bench/results/v2.0.0-rc.7/charts/requests.svg"></picture>
 
 HTTP/1.1, HTTPS and TCP. Requests per second, median of 5 rounds:
 
 | Proxy | HTTP 1 KiB | HTTP 64 KiB | HTTPS 1 KiB | TCP relay | HTTP, log written |
 |---|---:|---:|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | **153,005** | **63,779** | **133,417** | **195,647** | **153,141** |
-| nginx 1.31.8 | 133,795 | 37,706 | 101,255 | 186,627 | 130,543 |
-| HAProxy 3.4.7 | 108,897 | 41,695 | 87,851 | 168,009 | 97,547 |
-| Envoy 1.40.2 | 37,217 | 23,221 | 34,637 | 128,969 | 35,333 |
-| Traefik 3.7.18 | 30,866 | 19,349 | 29,507 | 124,601 | 22,766 |
-| Caddy 2.11.9 | 21,790 | 15,662 | 20,505 | n/a | 20,267 |
-| nvelox 1.3.0 | 19,588 | 13,129 | 18,875 | 113,252 | 19,421 |
+| **nvelox 2.0.0-rc.7** | **79,408** | **31,631** | **69,146** | **109,625** | **77,162** |
+| nginx 1.31.8 | 70,546 | 19,553 | 51,522 | 108,702 | 66,704 |
+| HAProxy 3.4.7 | 56,700 | 24,113 | 45,132 | 88,881 | 50,746 |
+| Envoy 1.40.2 | 20,199 | 13,809 | 18,680 | 78,659 | 19,520 |
+| Traefik 3.7.18 | 18,560 | 11,705 | 17,740 | 80,469 | 14,394 |
+| Caddy 2.11.9 | 14,447 | 10,566 | 13,801 | n/a | 13,725 |
+| nvelox 1.3.0 | 13,060 | 9,103 | 12,367 | 75,153 | 13,079 |
 
 HTTP/2 and HTTP/3. Requests per second, median of 5 rounds:
 
 | Proxy | HTTP/2, one at a time | HTTP/2, ten at a time | HTTP/3, one at a time | HTTP/3, ten at a time |
 |---|---:|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | **136,183** | **218,186** | **116,137** | **180,223** |
-| nginx 1.31.8 | 96,176 | 116,469 | 86,834 | 115,882 |
-| HAProxy 3.4.7 | 85,805 | 86,313 | 68,015 | 74,604 |
-| Envoy 1.40.2 | 30,166 | 34,050 | 15,382 | 15,504 |
-| Traefik 3.7.18 | 19,804 | 15,064 | 16,618 | 12,867 |
-| Caddy 2.11.9 | 15,280 | 13,743 | 12,881 | 12,058 |
-| nvelox 1.3.0 | 13,059 | 12,446 | 11,602 | 11,967 |
+| **nvelox 2.0.0-rc.7** | **74,788** | **128,103** | **62,963** | **101,455** |
+| nginx 1.31.8 | 47,655 | 65,679 | 40,191 | 60,640 |
+| HAProxy 3.4.7 | 41,321 | 47,559 | 34,330 | 39,281 |
+| Envoy 1.40.2 | 16,720 | 20,759 | 8,214 | 9,449 |
+| Traefik 3.7.18 | 11,960 | 10,728 | 10,583 | 9,680 |
+| Caddy 2.11.9 | 10,243 | 10,154 | 8,520 | 8,996 |
+| nvelox 1.3.0 | 9,048 | 8,824 | 7,853 | 8,696 |
 
 UDP. Replies per second, median of 5 rounds:
 
 | Proxy | UDP 1,024 B | UDP 64 B |
 |---|---:|---:|
-| **nvelox 2.0.0-rc.3** | **276,401** | **309,362** |
-| nginx 1.31.8 | 259,510 | 282,358 |
-| Envoy 1.40.2 | 203,783 | 220,420 |
-| Traefik 3.7.18 | 109,581 (0.33% lost) | 120,843 |
-| nvelox 1.3.0 | 91,548 (0.59% lost) | 99,515 |
+| **nvelox 2.0.0-rc.7** | **167,960** | **193,932** |
+| nginx 1.31.8 | 139,682 | 156,572 |
+| Envoy 1.40.2 | 109,077 | 117,093 |
+| Traefik 3.7.18 | 68,256 (0.09% lost) | 74,636 |
+| nvelox 1.3.0 | 60,063 (0.87% lost) | 65,048 |
 
 ### CPU and memory of every proxy
 
 CPU time per request is the proxy's CPU time (user and kernel) over the measured window, divided by the requests it served; microseconds (UDP: per reply), median of the same 5 rounds. The lowest of each column is bold.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/cpu-all-dark.svg"><img alt="CPU time per request of every proxy, per test" src="../bench/results/v2.0.0-rc.3/charts/cpu-all.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/cpu-all-dark.svg"><img alt="CPU time per request of every proxy, per test" src="../bench/results/v2.0.0-rc.7/charts/cpu-all.svg"></picture>
 
 HTTP/1.1, HTTPS and TCP. CPU per request, µs:
 
 | Proxy | HTTP 1 KiB | HTTP 64 KiB | HTTPS 1 KiB | TCP relay | HTTP, log written |
 |---|---:|---:|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | **25.9** | **62.1** | **29.6** | **20.2** | **25.9** |
-| nginx 1.31.8 | 29.7 | 105.3 | 39.1 | 21.3 | 30.4 |
-| HAProxy 3.4.7 | 36.5 | 95.2 | 45.0 | 23.6 | 40.7 |
-| Envoy 1.40.2 | 106.8 | 171.1 | 114.5 | 30.8 | 112.5 |
-| Traefik 3.7.18 | 121.0 | 194.2 | 126.6 | 30.0 | 167.1 |
-| Caddy 2.11.9 | 166.3 | 226.1 | 175.7 | n/a | 176.1 |
-| nvelox 1.3.0 | 182.9 | 261.4 | 191.4 | 33.4 | 183.9 |
+| **nvelox 2.0.0-rc.7** | **49.5** | **124.3** | **56.8** | **35.9** | **50.9** |
+| nginx 1.31.8 | 56.1 | 202.5 | 76.7 | 36.4 | 59.3 |
+| HAProxy 3.4.7 | 69.8 | 164.2 | 87.7 | 44.6 | 78.1 |
+| Envoy 1.40.2 | 196.3 | 287.0 | 211.8 | 50.4 | 203.0 |
+| Traefik 3.7.18 | 212.2 | 336.4 | 221.0 | 49.0 | 272.9 |
+| Caddy 2.11.9 | 270.2 | 370.2 | 282.8 | n/a | 283.3 |
+| nvelox 1.3.0 | 293.6 | 423.7 | 311.7 | 52.6 | 292.2 |
 
 HTTP/2 and HTTP/3. CPU per request, µs:
 
 | Proxy | HTTP/2, one at a time | HTTP/2, ten at a time | HTTP/3, one at a time | HTTP/3, ten at a time |
 |---|---:|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | **29.2** | **18.3** | **34.2** | **22.1** |
-| nginx 1.31.8 | 41.5 | 34.3 | 45.9 | 34.5 |
-| HAProxy 3.4.7 | 46.5 | 46.2 | 58.6 | 53.5 |
-| Envoy 1.40.2 | 132.6 | 117.4 | 259.9 | 257.8 |
-| Traefik 3.7.18 | 191.6 | 253.2 | 232.4 | 299.2 |
-| Caddy 2.11.9 | 238.0 | 279.9 | 297.1 | 318.0 |
-| nvelox 1.3.0 | 273.0 | 300.7 | 322.1 | 313.8 |
+| **nvelox 2.0.0-rc.7** | **53.0** | **30.9** | **62.9** | **39.1** |
+| nginx 1.31.8 | 83.8 | 60.8 | 99.4 | 65.8 |
+| HAProxy 3.4.7 | 96.7 | 84.0 | 116.3 | 101.7 |
+| Envoy 1.40.2 | 239.2 | 192.7 | 486.9 | 422.8 |
+| Traefik 3.7.18 | 331.3 | 370.5 | 376.4 | 409.6 |
+| Caddy 2.11.9 | 386.2 | 390.8 | 466.7 | 441.6 |
+| nvelox 1.3.0 | 431.2 | 447.4 | 499.9 | 453.1 |
 
 UDP. CPU per request, µs:
 
 | Proxy | UDP 1,024 B | UDP 64 B |
 |---|---:|---:|
-| **nvelox 2.0.0-rc.3** | **12.5** | **11.2** |
-| nginx 1.31.8 | 14.5 | 13.2 |
-| Envoy 1.40.2 | 19.5 | 18.0 |
-| nvelox 1.3.0 | 24.3 | 22.8 |
-| Traefik 3.7.18 | 26.8 | 23.9 |
+| **nvelox 2.0.0-rc.7** | **23.0** | **19.9** |
+| nginx 1.31.8 | 28.2 | 25.0 |
+| Envoy 1.40.2 | 36.6 | 34.1 |
+| nvelox 1.3.0 | 43.5 | 39.9 |
+| Traefik 3.7.18 | 48.7 | 44.1 |
 
 *Memory under load* is the proxy's own memory (anonymous memory of its cgroup, the peak of each measurement), the lowest and the highest test median. *Idle* is 10 seconds of the freshly started proxy with no traffic.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/memory-dark.svg"><img alt="Memory of every proxy, idle and under load" src="../bench/results/v2.0.0-rc.3/charts/memory.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/memory-dark.svg"><img alt="Memory of every proxy, idle and under load" src="../bench/results/v2.0.0-rc.7/charts/memory.svg"></picture>
 
 | Proxy | Memory under load, MiB | Idle memory, MiB | Idle CPU, % of one core | Threads or processes under load |
 |---|---:|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | 27 to 64 | 4.2 | 0.03 | 19 |
-| nginx 1.31.8 | 84 to 95 | 37.1 | 0.00 | 5 |
-| HAProxy 3.4.7 | 60 to 73 | 19.4 | 0.00 | 5 |
-| Envoy 1.40.2 | 98 to 99 | 16.7 | 0.33 | 14 |
-| Traefik 3.7.18 | 58 to 374 | 15.8 | 0.00 | 12 |
-| Caddy 2.11.9 | 57 to 169 | 10.2 | 0.01 | 11 |
-| nvelox 1.3.0 | 25 to 110 | 3.9 | 0.00 | 14 |
+| **nvelox 2.0.0-rc.7** | 28 to 57 | 4.8 | 0.01 | 20 |
+| nginx 1.31.8 | 56 to 89 | 37.3 | 0.00 | 5 |
+| HAProxy 3.4.7 | 60 to 71 | 19.5 | 0.01 | 5 |
+| Envoy 1.40.2 | 98 to 100 | 17.0 | 0.32 | 14 |
+| Traefik 3.7.18 | 60 to 395 | 15.4 | 0.00 | 12 |
+| Caddy 2.11.9 | 52 to 170 | 10.2 | 0.01 | 11 |
+| nvelox 1.3.0 | 24 to 107 | 3.9 | 0.01 | 12 |
 
 ### Large objects
 
@@ -183,65 +183,65 @@ nginx is measured twice in each direction. With its defaults it buffers: a respo
 
 | Downloads | 1 MiB, 64 connections | 16 MiB, 16 connections | 1 GiB, 4 connections |
 |---|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | **7.91 (0.50)** | **6.17 (0.65)** | 5.70 (0.70) |
-| HAProxy 3.4.7 | 5.52 (0.72) | 5.22 (0.77) | 4.35 (0.92) |
-| Traefik 3.7.18 | 5.16 (0.75) | 4.83 (0.78) | 3.77 (0.86) |
-| Caddy 2.11.9 | 4.49 (0.82) | 4.49 (0.83) | 3.76 (0.86) |
-| nginx 1.31.8, tuned for large files | 4.37 (0.91) | 5.69 (0.70) | **6.38 (0.61)** |
-| Envoy 1.40.2 | 4.25 (0.94) | 4.52 (0.88) | 3.85 (0.72) |
-| nvelox 1.3.0 | 4.16 (0.83) | 4.51 (0.83) | 3.43 (0.95) |
-| nginx 1.31.8, defaults | 2.95 (1.35) | 2.70 (1.48) | 1.40 (1.42) |
-| *the origin alone* | *21.22* | *22.56* | *12.91* |
+| **nvelox 2.0.0-rc.7** | **3.60 (1.10)** | 3.63 (1.10) | **3.78 (1.05)** |
+| Traefik 3.7.18 | 2.81 (1.42) | 2.91 (1.36) | 2.96 (1.28) |
+| HAProxy 3.4.7 | 2.70 (1.48) | 2.97 (1.34) | 2.88 (1.39) |
+| nginx 1.31.8, tuned for large files | 2.66 (1.50) | **3.74 (1.07)** | 3.50 (0.86) |
+| Envoy 1.40.2 | 2.64 (1.52) | 3.17 (1.26) | 3.06 (0.97) |
+| Caddy 2.11.9 | 2.54 (1.56) | 2.88 (1.36) | 2.96 (1.27) |
+| nvelox 1.3.0 | 2.50 (1.57) | 2.83 (1.38) | 2.74 (1.32) |
+| nginx 1.31.8, defaults | 1.64 (2.43) | 1.65 (2.42) | 1.32 (2.27) |
+| *the origin alone* | *12.27* | *16.97* | *11.33* |
 
 | Uploads | 16 MiB, 16 connections | 1 GiB, 2 connections |
 |---|---:|---:|
-| **nvelox 2.0.0-rc.3** | **6.73 (0.59)** | **3.53 (0.55)** |
-| Traefik 3.7.18 | 5.41 (0.70) | 2.88 (0.70) |
-| Caddy 2.11.9 | 5.29 (0.71) | 2.87 (0.71) |
-| nvelox 1.3.0 | 5.25 (0.72) | 2.82 (0.72) |
-| Envoy 1.40.2 | 5.11 (0.78) | 3.35 (0.59) |
-| HAProxy 3.4.7 | 3.86 (1.04) | 2.30 (0.87) |
-| nginx 1.31.8, streaming | 3.00 (1.33) | 1.63 (1.23) |
-| nginx 1.31.8, buffering (its default) | 2.41 (1.66) | 0.52 (2.02) |
-| *the sink alone* | *13.18* | *4.44* |
+| **nvelox 2.0.0-rc.7** | **3.52 (1.13)** | 2.09 (0.93) |
+| Traefik 3.7.18 | 3.11 (1.27) | 1.81 (1.16) |
+| Caddy 2.11.9 | 2.99 (1.30) | 1.75 (1.21) |
+| nvelox 1.3.0 | 2.96 (1.31) | 1.76 (1.20) |
+| Envoy 1.40.2 | 2.91 (1.37) | **2.23 (0.90)** |
+| HAProxy 3.4.7 | 2.33 (1.72) | 1.15 (1.74) |
+| nginx 1.31.8, streaming | 1.80 (2.22) | 0.93 (2.15) |
+| nginx 1.31.8, buffering (its default) | 1.59 (2.51) | 0.33 (3.11) |
+| *the sink alone* | *8.17* | *2.81* |
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/large-dark.svg"><img alt="Large downloads and uploads: gigabytes per second of every proxy" src="../bench/results/v2.0.0-rc.3/charts/large.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/large-dark.svg"><img alt="Large downloads and uploads: gigabytes per second of every proxy" src="../bench/results/v2.0.0-rc.7/charts/large.svg"></picture>
 
 What the proxies held while they did this: for each figure the highest of the tests' medians (the proxies are freshly started before these tests).
 
 | Proxy | Own memory, MiB | Kernel socket buffers, MiB | Temp files (in memory here), MiB |
 |---|---:|---:|---:|
-| **nvelox 2.0.0-rc.3** | 5 | 60 | none |
-| nginx 1.31.8 (the four setups) | 52 | 71 | 2029 |
-| HAProxy 3.4.7 | 20 | 46 | none |
-| Envoy 1.40.2 | 69 | 92 | none |
-| Traefik 3.7.18 | 47 | 50 | none |
-| Caddy 2.11.9 | 25 | 73 | none |
-| nvelox 1.3.0 | 14 | 50 | none |
+| **nvelox 2.0.0-rc.7** | 6 | 64 | none |
+| nginx 1.31.8 (the four setups) | 52 | 85 | 2044 |
+| HAProxy 3.4.7 | 20 | 37 | none |
+| Envoy 1.40.2 | 63 | 88 | none |
+| Traefik 3.7.18 | 44 | 53 | none |
+| Caddy 2.11.9 | 25 | 66 | none |
+| nvelox 1.3.0 | 14 | 58 | none |
 
 **A client that reads slowly.** One 1 GiB download read at 20 MiB/s through each proxy, freshly started. A proxy that reads from the origin only as fast as its client takes the data holds a few megabytes; one that buffers holds the file.
 
 | Proxy | Origin ahead of the client, at most | Own memory, at most | Temp files, at most | CPU for the whole download |
 |---|---:|---:|---:|---:|
-| Caddy 2.11.9 | 5 MiB | 12.5 MiB | none | 1.03 s |
-| nvelox 1.3.0 | 5 MiB | 2.2 MiB | none | 1.00 s |
-| HAProxy 3.4.7 | 5 MiB | 19.1 MiB | none | 0.96 s |
-| **nvelox 2.0.0-rc.3** | 6 MiB | 3.7 MiB | none | 1.23 s |
-| nginx 1.31.8, tuned for large files | 7 MiB | 37.5 MiB | none | 2.18 s |
-| Traefik 3.7.18 | 7 MiB | 14.1 MiB | none | 1.13 s |
-| Envoy 1.40.2 | 8 MiB | 17.8 MiB | none | 1.30 s |
-| nginx 1.31.8, defaults | 981 MiB (the whole file after 2 s) | 36.4 MiB | 1,019 MiB | 3.10 s |
+| HAProxy 3.4.7 | 5 MiB | 19.1 MiB | none | 1.01 s |
+| Caddy 2.11.9 | 5 MiB | 12.4 MiB | none | 1.00 s |
+| Traefik 3.7.18 | 6 MiB | 14.5 MiB | none | 1.15 s |
+| nvelox 1.3.0 | 6 MiB | 2.3 MiB | none | 0.99 s |
+| **nvelox 2.0.0-rc.7** | 7 MiB | 4.3 MiB | none | 1.34 s |
+| Envoy 1.40.2 | 7 MiB | 17.3 MiB | none | 0.99 s |
+| nginx 1.31.8, tuned for large files | 9 MiB | 37.4 MiB | none | 3.01 s |
+| nginx 1.31.8, defaults | 980 MiB (the whole file after 2 s) | 36.5 MiB | 1,019 MiB | 4.19 s |
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.3/charts/slow-dark.svg"><img alt="A slow client: what each proxy holds ahead of the client" src="../bench/results/v2.0.0-rc.3/charts/slow.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../bench/results/v2.0.0-rc.7/charts/slow-dark.svg"><img alt="A slow client: what each proxy holds ahead of the client" src="../bench/results/v2.0.0-rc.7/charts/slow.svg"></picture>
 
 <!-- bench:end -->
 
 ### Reading these numbers
 
 - Everything ran on one VM over the loopback interface, with no network in between. The numbers show what the proxies cost in CPU, not what a network link allows.
-- The VM's speed changes from minute to minute: the origin alone served 200,000 to 291,000 requests per second at the start of the rounds. So nvelox and nginx are compared within each round, and the tables give medians. Numbers from different days are not comparable.
+- The VM's speed changes from minute to minute: the origin alone served 120,022 to 125,621 requests per second at the start of the rounds. So nvelox and nginx are compared within each round, and the tables give medians. Numbers from different days are not comparable.
 - The origin itself was above 85% of its cores in TCP relay (behind nginx and nvelox); HTTP/2, ten at a time (behind nvelox). There it may have held the proxy back, so nvelox's lead in those tests may be larger than measured.
-- The run's own checks (how busy the origin and the load generator were, proxies that did not use their cores, errors, lost datagrams) are in [`REPORT.md`](../bench/results/v2.0.0-rc.3/REPORT.md#checks-on-the-test-setup), with every round.
+- The run's own checks (how busy the origin and the load generator were, proxies that did not use their cores, errors, lost datagrams) are in [`REPORT.md`](../bench/results/v2.0.0-rc.7/REPORT.md#checks-on-the-test-setup), with every round.
 - WebSocket and the site features that run through Go's `net/http` (response cache, compression, static files, FastCGI and a few more) are not measured here.
 
 ### Measuring it yourself

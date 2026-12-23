@@ -16,7 +16,7 @@ set -u
 K=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 W=${WORK:-$K/.work}
 
-NVELOX_VERSION=${NVELOX_VERSION:-v2.0.0-rc.3}   # the release under test
+NVELOX_VERSION=${NVELOX_VERSION:-v2.0.0-rc.7}   # the release under test
 PREV_VERSION=${PREV_VERSION:-v1.3.0}            # the earlier release, as a reference
 NVELOX_BIN=${NVELOX_BIN:-}                      # a binary of your own instead of the release under test
 ORIGIN_CPUS=${ORIGIN_CPUS:-4-7}
