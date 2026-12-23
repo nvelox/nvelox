@@ -1,0 +1,8 @@
+{"container": "nvbench-nvelox", "idle_cpu_pct": 0.007032425955584848, "anon_mib": 4.7578125, "current_mib": 5.56640625, "threads": 15}
+{"container": "nvbench-nginx", "idle_cpu_pct": 0.0, "anon_mib": 37.33203125, "current_mib": 38.640625, "threads": 5}
+{"container": "nvbench-haproxy", "idle_cpu_pct": 0.0053542333980021, "anon_mib": 19.453125, "current_mib": 25.43359375, "threads": 5}
+{"container": "nvbench-envoy", "idle_cpu_pct": 0.31687871614071383, "anon_mib": 17.046875, "current_mib": 18.14453125, "threads": 14}
+{"container": "nvbench-traefik", "idle_cpu_pct": 0.0, "anon_mib": 15.41796875, "current_mib": 16.30078125, "threads": 9}
+{"container": "nvbench-traefik-log", "idle_cpu_pct": 0.0, "anon_mib": 15.21875, "current_mib": 16.04296875, "threads": 9}
+{"container": "nvbench-caddy", "idle_cpu_pct": 0.005184416293960989, "anon_mib": 10.17578125, "current_mib": 10.88671875, "threads": 9}
+{"container": "nvbench-nvelox-prev", "idle_cpu_pct": 0.008061317821245698, "anon_mib": 3.85546875, "current_mib": 4.48828125, "threads": 10}

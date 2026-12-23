@@ -9,7 +9,7 @@ reverse proxy in front of the same origin, and only one proxy is under load at a
 
 ## The published run
 
-[`results/v2.0.0-rc.3/`](results/v2.0.0-rc.3/) is the run the documentation quotes:
+[`results/v2.0.0-rc.7/`](results/v2.0.0-rc.7/) is the run the documentation quotes:
 
 | File | What it holds |
 |---|---|
@@ -38,7 +38,7 @@ SLOW=0` leaves them out).
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `NVELOX_VERSION` | `v2.0.0-rc.3` | the release under test, downloaded from GitHub and checked against its checksum |
+| `NVELOX_VERSION` | `v2.0.0-rc.7` | the release under test, downloaded from GitHub and checked against its checksum |
 | `NVELOX_BIN` | | a binary of your own to test instead of the release |
 | `PREV_VERSION` | `v1.3.0` | the earlier release, as a reference |
 | `ORIGIN_CPUS`, `PROXY_CPUS`, `LOAD_CPUS` | `4-7`, `8-11`, `12-19` | the CPUs of the origin, of the proxy under test and of the load generator |
