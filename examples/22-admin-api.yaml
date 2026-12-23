@@ -9,17 +9,19 @@
 ##
 ## Requests must name the bind address in the Host header (call
 ## http://127.0.0.1:9091/..., or http://<bind-ip>:9091/... for a non-loopback
-## bind), POST requests need "Content-Type: application/json", and browser
-## cross-site requests are refused. Bound to anything but loopback, keep the
-## port firewalled to the hosts that manage nvelox.
+## bind), POST and PUT requests need "Content-Type: application/json", and
+## browser cross-site requests are refused. Bound to anything but loopback,
+## keep the port firewalled to the hosts that manage nvelox.
 ##
 ## Endpoints:
 ##   GET  /api/v1/stats
 ##   GET  /api/v1/backends                     (includes balance + server_details)
 ##   POST /api/v1/backends/<name>/drain?server=<addr>
 ##   POST /api/v1/backends/<name>/enable?server=<addr>
-##   POST /api/v1/cache/purge[?prefix=/path]   (purges memory + disk cache entries)
-##   GET/POST/DELETE /api/v1/denylist
+##   POST /api/v1/backends/<name>/disable?server=<addr>
+##   POST /api/v1/cache/purge                  (JSON: {"prefix":"/path"} or {"all":true,"listener":"web"})
+##   GET/POST/DELETE /api/v1/denylist          (single-entry runtime IP/CIDR blocks)
+##   HEAD/PUT /api/v1/denylist/sync            (atomic full-table sync with ETag / If-None-Match 304)
 version: "2"
 logging:
   level: "debug"
