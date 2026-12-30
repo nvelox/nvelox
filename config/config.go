@@ -30,8 +30,9 @@ type Config struct {
 	Logging LoggingConfig `yaml:"logging"`
 	// The Prometheus metrics endpoint.
 	Metrics MetricsConfig `yaml:"metrics,omitempty"`
-	// The admin API: statistics, the backends and their servers, and the
-	// denylist, changed at run time.
+	// The admin API: statistics, backends and their servers, cache purge,
+	// and the runtime denylist (including atomic ETag sync via
+	// HEAD/PUT /api/v1/denylist/sync), changed at run time.
 	Admin AdminConfig `yaml:"admin,omitempty"`
 	// Tracing is not built yet: a configuration that sets any of its keys
 	// is refused at load.
